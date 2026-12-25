@@ -7,15 +7,14 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, fmt};
 
-use scribe_common::config::{AgentApiConfig, UpdateConfig};
 use scribe_common::error::ScribeError;
 use scribe_common::macos_launchd::{self, LaunchdSlot};
 use scribe_common::socket::server_socket_path;
 
 use scribe_server::{
-    agent_api, beads_board, config, env_store, git_ref_watcher, github_ci, handoff, ipc_server,
-    releases, session_manager, state_dump, terminal_image_sharing, updater, workspace_manager,
-    workspace_transfer,
+    agent_api, beads_board, config, env_store, fd_budget, git_ref_watcher, github_ci, handoff,
+    ipc_server, releases, session_manager, state_dump, terminal_image_sharing, updater,
+    workspace_manager, workspace_transfer,
 };
 
 /// How long process exit waits on outstanding blocking work before it
@@ -106,8 +105,9 @@ fn main() -> Result<(), ScribeError> {
     // redirects it to a state-dir `upgrade.log`, while the macOS LaunchAgents
     // send stdout and stderr to `/dev/null`.
     // Mirror tracing into a file under the state dir so the successor's logs
-    // survive; stdout stays active because the postinst watchdog greps it for
-    // "IPC server listening".
+    // survive; stdout stays active because the postinst watchdog falls back
+    // to grepping it for "IPC server listening" when it finds no
+    // `upgrade-status` file.
     let log_file = if upgrade_mode { open_server_log_file() } else { None };
     let (file, log_path) = match log_file {
         Some((file, path)) => (Some(file), Some(path)),
@@ -122,6 +122,11 @@ fn main() -> Result<(), ScribeError> {
             warn!("could not open state-dir log file; upgrade-mode logs go to stdio only");
         }
     }
+
+    // Before any session can exist: lift the open-file soft limit to what the
+    // session cap needs and log the budget. The managers size their cap from
+    // whatever limit this leaves the process with.
+    fd_budget::raise_nofile_limit_for_sessions();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -179,7 +184,10 @@ fn open_server_log_file() -> Option<(std::fs::File, std::path::PathBuf)> {
 async fn run_normal_server(launchd_slot: Option<LaunchdSlot>) -> Result<(), ScribeError> {
     info!("scribe-server starting (normal mode)");
 
-    let cfg = config::load_config()?;
+    // Never fails on the file: a `config.toml` that cannot be applied starts
+    // the server on the fail-closed fallback instead of leaving none running.
+    let config = Arc::new(config::CurrentConfig::load_at_startup());
+    let cfg = config.get();
 
     // Spec 020: mirror `terminal.images.enabled` into the process-wide master
     // switch before anything can advertise a capability. Nothing is latched
@@ -197,14 +205,17 @@ async fn run_normal_server(launchd_slot: Option<LaunchdSlot>) -> Result<(), Scri
     );
 
     let session_manager = {
-        let sm = session_manager::SessionManager::with_scrollback(
-            usize::try_from(cfg.scrollback_lines).unwrap_or(usize::MAX),
-        );
+        let sm = session_manager::SessionManager::with_session_defaults(
+            session_manager::SessionDefaults::from(&*cfg),
+        )
+        .with_session_cap(fd_budget::session_cap());
         sm.set_shell_integration_enabled(cfg.shell_integration_enabled);
+        sm.set_program_resume_policy(cfg.program_resume.clone());
         Arc::new(sm)
     };
-    let workspace_manager =
-        Arc::new(RwLock::new(workspace_manager::WorkspaceManager::new(cfg.workspace_roots)));
+    let workspace_manager = Arc::new(RwLock::new(workspace_manager::WorkspaceManager::new(
+        cfg.workspace_roots.clone(),
+    )));
 
     // Acquire the server socket with singleton enforcement. The lock guard must
     // live until the server shuts down to hold the advisory flock.
@@ -230,8 +241,7 @@ async fn run_normal_server(launchd_slot: Option<LaunchdSlot>) -> Result<(), Scri
         workspace_manager,
         (lock_guard, listener),
         ServerLoopConfig {
-            update: cfg.update,
-            agent_api: cfg.agent_api,
+            config,
             launchd_slot,
             restored_ci_windows: Vec::new(),
             recovered_sessions,
@@ -302,7 +312,12 @@ async fn run_upgrade_receiver(
 ) -> Result<(), ScribeError> {
     info!("scribe-server starting (upgrade mode)");
 
-    let cfg = config::load_config()?;
+    // Nothing before the handoff below may fail on the config file. A receiver
+    // that exits here never connects to the old server, the installer then
+    // cold-restarts it, and every running session is lost over a typo; so a
+    // file that cannot be applied yields the fail-closed fallback instead.
+    let config = Arc::new(config::CurrentConfig::load_at_startup());
+    let cfg = config.get();
 
     // Spec 020: the successor decides its own image policy from the file it
     // just read, before restoring any handed-off session state.
@@ -323,18 +338,22 @@ async fn run_upgrade_receiver(
         "handoff received — reconstructing sessions"
     );
 
-    // Reconstruct managers from handoff state.
-    let scrollback = usize::try_from(cfg.scrollback_lines).unwrap_or(usize::MAX);
-
-    let session_manager =
-        Arc::new(session_manager::SessionManager::restore_from_handoff(&state, fds, scrollback)?);
+    // Reconstruct managers from handoff state. Each restored session starts
+    // from the config this process loaded, exactly as a fresh one would.
+    //
+    // The create cap never drops a restored session: every handed-off session
+    // is kept (up to `MAX_SESSIONS`), and only fresh creates wait for room.
+    let session_manager = Arc::new(
+        session_manager::SessionManager::restore_at_startup(&state, fds, &config)
+            .with_session_cap(fd_budget::session_cap()),
+    );
     // Read back from the manager rather than from the payload: the restore
     // admits at most `MAX_SESSIONS` sessions, and a workspace tree that still
     // named a refused one would advertise a session nothing can attach to.
     let live_sessions = session_manager.pending_session_ids().await;
     let workspace_manager =
         Arc::new(RwLock::new(workspace_manager::WorkspaceManager::restore_from_handoff(
-            cfg.workspace_roots,
+            cfg.workspace_roots.clone(),
             &state.workspaces,
             state.workspace_tree,
             &state.windows,
@@ -357,8 +376,7 @@ async fn run_upgrade_receiver(
         workspace_manager,
         (lock_guard, listener),
         ServerLoopConfig {
-            update: cfg.update,
-            agent_api: cfg.agent_api,
+            config,
             launchd_slot,
             restored_ci_windows,
             // The handed-off sessions are alive — there is nothing to recover,
@@ -380,8 +398,9 @@ async fn run_upgrade_receiver(
 /// `_lock_guard` must live until the server shuts down to hold the advisory
 /// flock.
 struct ServerLoopConfig {
-    update: UpdateConfig,
-    agent_api: AgentApiConfig,
+    /// The config this process loaded at startup, and the cell every later
+    /// `ConfigReloaded` replaces.
+    config: Arc<config::CurrentConfig>,
     launchd_slot: Option<LaunchdSlot>,
     restored_ci_windows: Vec<github_ci::HandoffCiWindow>,
     /// Per-launch session content recovered from the previous process's state
@@ -393,6 +412,16 @@ struct ServerLoopConfig {
     restored_transfer_ledger: Vec<workspace_transfer::TransferLedgerEntry>,
 }
 
+/// Why `run_server_loop`'s select ended, which decides how the process leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopExit {
+    /// A successor acknowledged the handoff and owns the sessions now: defuse
+    /// the PTYs and leave the socket and the children alone.
+    HandoffCompleted,
+    /// This process is ending and its sessions end with it.
+    Shutdown,
+}
+
 #[allow(clippy::too_many_lines, reason = "server setup remains one ordered startup transaction")]
 async fn run_server_loop(
     session_manager: Arc<session_manager::SessionManager>,
@@ -401,13 +430,13 @@ async fn run_server_loop(
     config: ServerLoopConfig,
 ) -> Result<(), ScribeError> {
     let ServerLoopConfig {
-        update,
-        agent_api,
+        config,
         launchd_slot,
         restored_ci_windows,
         recovered_sessions,
         restored_transfer_ledger,
     } = config;
+    let cfg = config.get();
     let live_sessions = ipc_server::new_live_session_registry();
     let workspace_transfers = workspace_transfer::restored_transfer_gate(restored_transfer_ledger);
     let window_shares = ipc_server::new_window_shares();
@@ -432,7 +461,8 @@ async fn run_server_loop(
 
     // Spawn the background updater. The handle is passed into the IPC server
     // so that TriggerUpdate / DismissUpdate messages can reach it.
-    let updater_handle = Arc::new(updater::spawn_updater(Arc::clone(&window_shares), update));
+    let updater_handle =
+        Arc::new(updater::spawn_updater(Arc::clone(&window_shares), cfg.update.clone()));
 
     // No-op unless this process came up from an upgrade.
     tokio::spawn(updater::announce_upgrade_completion(Arc::clone(&window_shares)));
@@ -450,9 +480,10 @@ async fn run_server_loop(
 
     // T035: seed the cached `terminal.env_persistence.enabled` value so
     // the very first `ConfigReloaded` can compare against the real
-    // startup value (not the `false` default). Load failure fails safe
-    // to `false` — the feature is disabled by default (FR-009).
-    env_store.seed_last_enabled(load_env_persistence_seed());
+    // startup value (not the `false` default). It comes from the same
+    // snapshot everything else at startup was built from, as the reload
+    // transition's value does.
+    env_store.seed_last_enabled(cfg.env_persistence.enabled);
 
     // Sweep env envelopes no window snapshot still names. Spawned rather than
     // awaited: it walks the state tree and talks to the OS keystore, and a slow
@@ -486,8 +517,10 @@ async fn run_server_loop(
         Arc::clone(&live_sessions),
         Arc::clone(&git_ref_watcher),
     );
+    ipc_server::spawn_env_store_sweeper(Arc::clone(&env_store), Arc::clone(&live_sessions));
     ipc_server::spawn_program_resume_sweeper(Arc::clone(&live_sessions));
     let server_state = ipc_server::IpcServerState {
+        config,
         session_manager: Arc::clone(&session_manager),
         workspace_manager: Arc::clone(&workspace_manager),
         beads_boards: beads_board::BeadsBoardCache::default(),
@@ -501,7 +534,7 @@ async fn run_server_loop(
         env_store: Arc::clone(&env_store),
         remote_control: Arc::clone(&remote_control),
         git_ref_watcher: Arc::clone(&git_ref_watcher),
-        agent_api: agent_api::AgentApiState::new(agent_api),
+        agent_api: agent_api::AgentApiState::new(cfg.agent_api.clone()),
         recovered_sessions: Arc::new(std::sync::Mutex::new(recovered_sessions)),
         workspace_transfers: Arc::clone(&workspace_transfers),
         mirror_streams: Arc::default(),
@@ -533,10 +566,12 @@ async fn run_server_loop(
     // tailscaled cannot delay local serving; the server is never restarted.
     tokio::spawn(ipc_server::remote_supervisor(Arc::clone(&remote_control), server_state.clone()));
 
-    // Debian postinst treats this exact line as successful hot-reload. Emit it
-    // only after handoff restoration and session activation have succeeded,
-    // immediately before the already-bound listener starts accepting. Normal
-    // startup reaches the same readiness point through this shared path.
+    // Readiness is reported only after handoff restoration and session
+    // activation have succeeded, immediately before the already-bound listener
+    // starts accepting. Normal startup reaches the same point through this
+    // shared path. Debian postinst reads it from the `upgrade-status` file,
+    // which does not depend on the log level; the exact log line below is its
+    // fallback when that file could not be written, so keep the wording.
     if let Some(slot) = launchd_slot
         && let Err(error) =
             macos_launchd::record_active_slot(scribe_common::app::current_identity(), slot)
@@ -549,51 +584,52 @@ async fn run_server_loop(
     {
         warn!(%error, slot = slot.name(), "failed to start inactive launchd cleanup");
     }
+    updater::post_upgrade::installer_status().serving();
     info!("IPC server listening");
 
-    let handoff_triggered = tokio::select! {
+    // Every arm but the handoff one means "shut down": checkpoint, stop the
+    // readers, hang the children up. The handoff arm resolves only for a
+    // handoff the successor acknowledged — a refused attempt or a broken
+    // listener never reaches it — and `handoff::hand_off_to_peer` has no
+    // suspension point once the payload is on the wire, so a signal arm
+    // cannot win this select after a receiver has been given the PTYs.
+    let exit = tokio::select! {
         result = ipc_server::start_ipc_server(listener, server_state) => {
             result?;
-            false
+            LoopExit::Shutdown
         }
-        result = handoff::run_handoff_listener(
+        () = handoff::run_handoff_listener(
             Arc::clone(&workspace_manager),
             Arc::clone(&live_sessions),
             github_ci_tracker,
             Arc::clone(&workspace_transfers),
         ) => {
-            match result {
-                Ok(()) => {
-                    info!("handoff complete — shutting down old server");
-                }
-                Err(e) => {
-                    warn!("handoff listener error: {e}");
-                }
-            }
-            true
+            info!("handoff complete — shutting down old server");
+            LoopExit::HandoffCompleted
         }
         result = tokio::signal::ctrl_c() => {
             result.map_err(|e| ScribeError::Io { source: e })?;
             info!("received shutdown signal");
-            false
+            LoopExit::Shutdown
         }
         () = wait_for_sigterm() => {
             // systemd stop, launchd job removal, and reboot all deliver
             // SIGTERM; handling it turns every ordinary service stop into the
             // same dump-then-exit path as Ctrl+C instead of a silent kill.
             info!("received SIGTERM");
-            false
+            LoopExit::Shutdown
         }
     };
 
     dump_task.abort();
-    if handoff_triggered {
+    if exit == LoopExit::HandoffCompleted {
         // Defuse Pty objects so the old server's exit doesn't send SIGHUP to
         // child processes. alacritty_terminal::Pty::drop() explicitly calls
         // kill(child_pid, SIGHUP) — the new server already has the master fds.
-        // The readers are deliberately left running: the new server owns these
-        // children now, so nothing here may cancel a reader into the exit
-        // funnel and report their sessions dead. No final dump either: the
+        // The readers stay parked where the handoff paused them before its
+        // snapshot: the new server owns these children now, so nothing here
+        // may resume a reader into the shared PTY or cancel one into the exit
+        // funnel and report its session dead. No final dump either: the
         // successor owns these sessions now and writes its own, so a stale
         // dump from this side could only shadow a fresher one.
         ipc_server::defuse_for_handoff(&live_sessions).await;
@@ -663,19 +699,6 @@ fn cleanup_socket(path: &Path) {
         && e.kind() != std::io::ErrorKind::NotFound
     {
         warn!(?path, "failed to remove socket on shutdown: {e}");
-    }
-}
-
-/// Load the startup value of `terminal.env_persistence.enabled` for the
-/// env-store seed, falling back to `false` (disabled) on load failure so the
-/// feature stays off by default per FR-009.
-fn load_env_persistence_seed() -> bool {
-    match scribe_common::config::load_config() {
-        Ok(cfg) => cfg.terminal.env_persistence.enabled,
-        Err(e) => {
-            warn!(error = %e, "failed to load config for env_persistence seed; defaulting to false");
-            false
-        }
     }
 }
 

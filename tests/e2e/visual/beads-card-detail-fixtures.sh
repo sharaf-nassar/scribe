@@ -1,5 +1,7 @@
 #!/bin/bash
 # e2e-timeout: 90
+# e2e-env: SCRIBE_SHARE_TAP=1
+# e2e-docker: -v ./.impeccable/mocks/beads-card-detail.html:/mocks/beads-card-detail.html:ro
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: Docker E2E only" >&2; exit 99; }
 # @lat: [[test#Test Harness#Visual E2E Tests#Beads card-detail fixtures]]
 set -euo pipefail

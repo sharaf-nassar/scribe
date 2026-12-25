@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { createServer } from "node:net";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const extensionPath = resolve(here, "../../../dist/pi-extension.ts");
@@ -192,6 +194,83 @@ function assertFixedArgv(entries) {
     assert.equal(entry.argv[2], "--payload-stdin");
     assert.doesNotThrow(() => JSON.parse(entry.stdin));
   }
+}
+
+// The real helper, when one has been built: `SCRIBE_REAL_HOOK_HELPER`, or
+// the workspace's own debug or release binary.
+function realHelperPath() {
+  const candidates = [
+    process.env.SCRIBE_REAL_HOOK_HELPER,
+    resolve(here, "../../../target/debug/scribe-hook-helper"),
+    resolve(here, "../../../target/release/scribe-hook-helper"),
+  ];
+  return candidates.find((candidate) => candidate && existsSync(candidate));
+}
+
+// The fake helper records what the extension sends; only the real one decides
+// what the server gets. It exits 0 and prints nothing whether or not it
+// accepted an invocation, so acceptance is observed where the server would
+// see it: a frame arriving on the hook socket. Every distinct invocation the
+// tests above recorded is replayed, which pins the extension's event tokens,
+// state strings and required payload keys against the helper that ships.
+async function assertRealHelperAccepts(entries) {
+  const real = realHelperPath();
+  if (!real) {
+    assert.notEqual(
+      process.env.SCRIBE_REQUIRE_REAL_HOOK_HELPER,
+      "1",
+      "no scribe-hook-helper binary found; build it or set SCRIBE_REAL_HOOK_HELPER",
+    );
+    console.log("pi-extension harness: scribe-hook-helper is not built; acceptance replay skipped");
+    return;
+  }
+
+  const socketPath = join(tempDir, "real.sock");
+  let frames = 0;
+  const server = createServer((socket) => {
+    socket.on("error", () => {});
+    // Closing is the acknowledgement the helper waits for.
+    socket.once("data", () => {
+      frames += 1;
+      socket.destroy();
+    });
+  });
+  await new Promise((resolvePromise, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, resolvePromise);
+  });
+
+  const distinct = new Map();
+  for (const entry of entries) distinct.set(JSON.stringify([entry.argv, entry.stdin]), entry);
+  try {
+    for (const entry of distinct.values()) {
+      let accepted = false;
+      // The helper gives itself 100 ms to deliver; a loaded machine can eat
+      // that once, so a miss is retried before it counts as a rejection.
+      for (let attempt = 0; attempt < 3 && !accepted; attempt += 1) {
+        const before = frames;
+        await new Promise((resolvePromise) => {
+          const child = spawn(real, entry.argv, {
+            stdio: ["pipe", "ignore", "ignore"],
+            env: { SCRIBE_HOOK_SOCK: socketPath, SCRIBE_SESSION_ID: randomUUID() },
+          });
+          child.once("error", resolvePromise);
+          child.once("close", resolvePromise);
+          child.stdin.on("error", () => {});
+          child.stdin.end(entry.stdin);
+        });
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, 20));
+        accepted = frames > before;
+      }
+      assert.ok(
+        accepted,
+        `scribe-hook-helper dropped \`${entry.argv.join(" ")}\` with payload ${entry.stdin}`,
+      );
+    }
+  } finally {
+    await new Promise((resolvePromise) => server.close(resolvePromise));
+  }
+  console.log(`pi-extension harness: real helper accepted ${distinct.size} distinct invocations`);
 }
 
 function assertNoPermissionPrompt(entries) {
@@ -1366,6 +1445,7 @@ try {
   allStarts.push(...await testAbsentEnvironmentHelperAndChildSuppression());
   assertFixedArgv(allStarts);
   assertNoPermissionPrompt(allStarts);
+  await assertRealHelperAccepts(allStarts);
   console.log("pi-extension harness: ok");
 } finally {
   restoreEnv();

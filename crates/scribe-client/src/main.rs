@@ -1,11 +1,14 @@
 //! GPUI Scribe client over Scribe's frozen local IPC protocol.
 
 mod ipc_bridge;
+mod key_router;
 mod mirror_size;
 mod mirror_window;
+mod pane_geometry;
 mod pane_shell;
 mod project_tabs;
 mod remote_connection;
+mod session_focus;
 mod session_lifecycle;
 mod sync_frames;
 mod terminal;
@@ -39,11 +42,12 @@ use scribe_client::ai_indicator::AiStateTracker;
 use scribe_client::animation::AnimationSettings;
 use scribe_client::app_shortcuts::{self, CloseWindow, Quit};
 use scribe_client::beads_board::{
-    BEADS_BOARD_GRIP, BeadsBoardColors, BeadsBoardRender, BeadsBoards, BoardStrip, FlowHoverSource,
-    HoverSource, LaneHoverSource,
+    BEADS_BOARD_GRIP, BeadsBoardColors, BeadsBoardRender, BeadsBoards, BoardStrip, HoverSource,
+    commit_card_drop,
 };
 use scribe_client::beads_board_a2::{self, RailState};
-use scribe_client::beads_flow::{FlowBandControl, FlowNodeControl};
+use scribe_client::beads_flow::FlowBandControl;
+use scribe_client::beads_focus::{BoardFocus, BoardFocusSync};
 use scribe_client::beads_panel::{
     BeadsEditor, BeadsEditorKeyRoute, BeadsPanels, PanelLayer, PanelLayerInputs, PanelWriteIntent,
 };
@@ -51,6 +55,7 @@ use scribe_client::bell::{BellController, BellEvent};
 use scribe_client::button::stop_activation_key;
 use scribe_client::chrome_metadata::{ChromeMetadata, ResumeWord, SessionChrome};
 use scribe_client::ci_bar::{self, CiBarColors, CiBarModel, CiRunBars};
+use scribe_client::client_mode::ClientMode;
 use scribe_client::clipboard::{
     self, ArboardClipboard, BridgeJob, ClipboardBackend as _, ClipboardBridge, ClipboardPrompt,
     FocusGate,
@@ -77,12 +82,12 @@ use scribe_client::drag_drop::dropped_path_insertion;
 use scribe_client::gpui_image_lifecycle::GpuiImageCache;
 use scribe_client::input::{self, KeyInput, KeyState, KittyFlags, TerminalMode};
 use scribe_client::keybindings::{
-    KeyAction, LayoutAction, OverlayChord, any_matches, translate_key_action,
+    KeyAction, LayoutAction, OverlayChord, TestSeamChords, any_matches, translate_key_action,
     translate_overlay_chord,
 };
 use scribe_client::lan::{LanChrome, LanConnectOutcome, LanEnvSummary};
 use scribe_client::lan_approval::{LanApprovalAction, LanApprovalDialog};
-use scribe_client::lan_dial::{self, LanDialer};
+use scribe_client::lan_dial::{self, LanDialErrorKind, LanDialer};
 use scribe_client::layout::{FocusDirection, PaneId, Rect, SplitDirection};
 use scribe_client::link_feedback::{
     AnnotationColors, AnnotationLayout, OpenOutcome, OpenTarget, classify_open_failure,
@@ -112,7 +117,7 @@ use scribe_client::restore_replay::{
     grid_for_rect, prepare_replay, round_positive_f32_to_u16,
 };
 use scribe_client::restore_state::{
-    AiResumeMode, LaunchBinding, LaunchKind, RestoreStore, WindowRestoreState,
+    AiResumeMode, IndexWait, LaunchBinding, LaunchKind, RestoreStore, WindowRestoreState,
 };
 use scribe_client::scrollbar::{
     ScrollbarDrag, ScrollbarHandle, ScrollbarLayout, ScrollbarStyle, hit_test_scrollbar,
@@ -168,18 +173,18 @@ use scribe_client::zoom::ZoomState;
 use scribe_client::{
     smart_selection::CompiledSmartSelection,
     tab_bar::{
-        GroupBadge, TabBarColors, TabData, TabShown, accent_tab_tone, context_suffix, flash_blend,
-        px_units, reorder_target_index, workspace_pill_label,
+        GroupBadge, TabBarColors, TabData, TabShown, accent_tab_tone, context_suffix, px_units,
+        reorder_target_index, workspace_pill_label,
     },
     tab_drop_motion::{GapSlot, TabDropMotion, TabDropTarget},
     tab_session::{TabAddress, TabEntry, TabSessions, WorkspaceTabs},
     titlebar::{
-        GHOST_LIFT, StandaloneBadge, TAB_DRAG_ANIMATION_MS, TAB_MAX_WIDTH, TAB_MIN_WIDTH,
-        TAB_RUN_INSET, TAB_WIDTH, TabActivationSource, TabDrag, TabDragGhost, TitlebarDropPreview,
-        TitlebarEvent, TitlebarView, TitlebarWorkspaceDragSource, agent_active_glyph,
-        beads_graph_icon, drag_placeholder, drop_gap, focus_mark, magnifier_icon, narrowed_slot,
-        new_window_chip, open_tab_edge, project_header, project_range, tab_device_glyph,
-        tab_foreground, tab_min_width, tab_surface, workspace_pill_dot,
+        DropGaps, GHOST_LIFT, StandaloneBadge, StripSlot, TAB_DRAG_ANIMATION_MS, TAB_MAX_WIDTH,
+        TAB_MIN_WIDTH, TAB_RUN_INSET, TAB_WIDTH, TabActivationSource, TabCellState, TabContent,
+        TabDrag, TabDragGhost, TitlebarDropPreview, TitlebarEvent, TitlebarView,
+        TitlebarWorkspaceDragSource, magnifier_icon, narrowed_slot, new_window_chip, open_tab_edge,
+        project_pill, project_pill_beads, project_pill_label, project_range, strip_slots, tab_cell,
+        tab_foreground, tab_hover_tone,
     },
 };
 use scribe_common::agent::{
@@ -193,7 +198,7 @@ use scribe_common::{
         SmartSelectionConfig, StatusBarStatsConfig, TerminalPromptBarConfig, load_config,
         save_config,
     },
-    framing::{read_message, write_message},
+    framing::{Frame, Undecodable, read_frame, read_message, write_message},
     ids::{SessionId, WindowId, WorkspaceId, new_launch_id},
     protocol::{
         AutomationAction, CiRunDetails, CiRunState, ClientMessage, ClipboardDecision,
@@ -218,15 +223,19 @@ use tokio::{
 
 use crate::{
     ipc_bridge::{
-        ActionCompletion, CoalescedBatch, InboundEvent, InboundReceiver, InboundSender, IpcSink,
-        OUTBOUND_QUEUE_FRAMES, OutboundReceiver, OutboundSender, PaneOp, PendingCreate,
-        SessionLaunch, SinkError, WriteOutcome, inbound_channel, outbound_channel, run_drain,
-        write_or_tear,
+        ActionCompletion, BatchReport, CoalescedBatch, InboundEvent, InboundReceiver,
+        InboundSender, IpcSink, OUTBOUND_QUEUE_FRAMES, OutboundReceiver, OutboundSender, PaneOp,
+        PendingCreate, SessionLaunch, SinkError, WriteOutcome, inbound_channel, outbound_channel,
+        run_drain, write_or_tear,
     },
+    key_router::{KeyRouting, KeyboardOwner},
+    pane_geometry::{PaneGeometry, ReaderGeometry},
     pane_shell::{
         BoardReservation, ClosedPane, PANE_CARD_MARGIN, PanePlacement, PaneShell, RegionGeometry,
         SnapshotSources, WorkspaceInfo, WorkspaceInfoOutcome,
     },
+    remote_connection::LinkEnd,
+    session_focus::{AttachIntent, SessionFocus, Settled},
     session_lifecycle::{JumpDirection, PromptMarks},
     sync_frames::present_next_burst,
     terminal::{
@@ -242,43 +251,10 @@ use crate::{
 
 const CLIENT_USAGE: &str = "Usage: scribe-client [--settings]";
 
-#[derive(Debug, PartialEq, Eq)]
-enum ClientAction {
-    Run,
-    Help,
-    Version,
-    Unknown(String),
-}
-
-fn parse_client_args<'a>(input: impl IntoIterator<Item = &'a str>) -> ClientAction {
-    let items = input.into_iter().collect::<Vec<_>>();
-    if items.contains(&"--help") {
-        return ClientAction::Help;
-    }
-    if items.contains(&"--version") {
-        return ClientAction::Version;
-    }
-
-    for flag in &items {
-        if !is_known_client_argument(flag) {
-            return ClientAction::Unknown((*flag).to_owned());
-        }
-    }
-    ClientAction::Run
-}
-
-fn is_known_client_argument(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--settings"
-            | "--vulkan-probe"
-            | "--terminal-image-renderer-probe"
-            | restore_replay::RESTORE_CHILD_ARG
-            | server_lifecycle::FINISH_UPDATE_RESTART_ARG
-    ) || scribe_common::macos_launchd::LaunchdSlot::registration_from_args([flag]).is_some()
-        || scribe_common::macos_launchd::LaunchdSlot::inactive_unregistration_from_args([flag])
-            .is_some()
-        || server_lifecycle::client_relaunch_request([flag]).is_some()
+/// Read what this process was started to do. `main` calls it once, and every
+/// later step asks the [`ClientMode`] it returns instead of the arguments.
+fn parse_client_args<'a>(input: impl IntoIterator<Item = &'a str>) -> ClientMode {
+    ClientMode::from_args(input)
 }
 
 fn write_client_stdout(message: &str) {
@@ -293,24 +269,23 @@ fn write_client_stderr(message: &str) {
     drop(stderr.write_all(b"\n"));
 }
 
-fn client_argument_exit() -> Option<std::process::ExitCode> {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
-    match parse_client_args(args.iter().map(String::as_str)) {
-        ClientAction::Run => None,
-        ClientAction::Help => {
+fn client_argument_exit(mode: &ClientMode) -> Option<std::process::ExitCode> {
+    match mode {
+        ClientMode::Help => {
             write_client_stdout(CLIENT_USAGE);
             Some(std::process::ExitCode::SUCCESS)
         }
-        ClientAction::Version => {
+        ClientMode::Version => {
             write_client_stdout(&format!("scribe-client {}", env!("CARGO_PKG_VERSION")));
             Some(std::process::ExitCode::SUCCESS)
         }
-        ClientAction::Unknown(argument) => {
+        ClientMode::Unknown(argument) => {
             write_client_stderr(&format!(
                 "error: unrecognized argument '{argument}'\n\n{CLIENT_USAGE}"
             ));
             Some(std::process::ExitCode::from(2))
         }
+        _ => None,
     }
 }
 
@@ -838,7 +813,87 @@ fn native_titlebar(remote: Option<&RemoteTarget>) -> TitlebarOptions {
     TitlebarOptions { title: Some(title), ..Default::default() }
 }
 
+/// What a server agreed to in `Welcome` that gates work this client SENDS.
+///
+/// Only these are forgotten before the next `Hello`. A request queued during
+/// an outage is written after the handshake, so a stale `true` would send the
+/// next server a frame it never agreed to. The other answers in `Welcome`
+/// are deliberately left with their owners until the next `Welcome` replaces
+/// them: clipboard gating only admits inbound frames, and nothing arrives
+/// before `Welcome`; clearing the Beads capabilities closes every open panel
+/// and discards the in-flight writes a reconnect has to reconcile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ConnectionCaps(u8);
+
+/// One capability in [`ConnectionCaps`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cap {
+    /// Structured Pi provider metadata on a launch.
+    PiProvider,
+    /// Workspace tear-out into a new window.
+    WorkspaceTransfer,
+    /// Moving a workspace into an existing window.
+    WorkspaceMove,
+    /// Cross-window tab moves and single-tab tear-out.
+    TabTransfer,
+}
+
+impl ConnectionCaps {
+    const fn bit(cap: Cap) -> u8 {
+        1 << cap as u8
+    }
+
+    /// These capabilities with `cap` set to what `Welcome` answered for it.
+    const fn with(self, cap: Cap, granted: bool) -> Self {
+        if granted { Self(self.0 | Self::bit(cap)) } else { Self(self.0 & !Self::bit(cap)) }
+    }
+
+    /// Whether this connection's `Welcome` confirmed `cap`.
+    const fn has(self, cap: Cap) -> bool {
+        self.0 & Self::bit(cap) != 0
+    }
+}
+
+/// Everything this window holds only on the word of one connection.
+///
+/// A field belongs here when the next connection's server may never have
+/// said it. It is not reset field by field: [`begin_connection`] replaces the
+/// whole value, so a field added here cannot be left behind by a redial.
+#[derive(Debug, Default)]
+struct ConnectionScoped {
+    /// False until this connection's `Welcome` confirms each one.
+    caps: ConnectionCaps,
+    /// Sessions with a server-owned agent activity lease, driving the leading
+    /// tab indicator until the server sends its post-dwell clear transition.
+    /// The server sends edges, so a set carried across a redial keeps an
+    /// indicator lit for a lease whose clear this window never saw, until the
+    /// session exits. Starting empty is right whether or not the new
+    /// connection's server replays its live leases: a replayed edge arrives
+    /// after `SessionList` and relights exactly the tabs still working.
+    agent_activity: HashSet<SessionId>,
+    /// Latched by the first create answer or refusal on this connection that
+    /// names its request (`create_launch_id`). A server that names its
+    /// answers names all of them, so from then on a session it reports
+    /// without a launch id is not one of this window's answers (an attach
+    /// acknowledgement, a peer's session in a shared window, a session moved
+    /// in from another window) and nothing may be paired with it by arrival
+    /// order. Until then, and on every connection to a server that names
+    /// nothing, arrival order is all there is.
+    names_answers: bool,
+    /// Why this machine's server is on its fail-closed config fallback: the
+    /// one sanitized line its `Welcome` carried, shown as the status bar's
+    /// config warning. There is no frame for "the fallback ended". A
+    /// `Welcome` without the line says so on the next connection, and
+    /// [`TerminalView::apply_config_reload`] drops it once this window has
+    /// read the same file successfully and told the server to do likewise.
+    config_fallback: Option<String>,
+}
+
 /// Shared handles for the IPC thread and foreground GPUI view.
+///
+/// The connection reader holds a clone of this whole struct ([`ReaderCtx`]),
+/// not a field-by-field copy, so a new reader-to-view channel is added here
+/// and in [`prepare_window_backend`] and nowhere else.
 #[derive(Clone)]
 struct Shared {
     remote_target: Option<Arc<RemoteTarget>>,
@@ -852,15 +907,16 @@ struct Shared {
     /// `PtyOutput` the reader lets through. A split window streams several
     /// panes at once, so this replaces the single-attached-session gate.
     attached: Arc<Mutex<HashSet<SessionId>>>,
-    /// Actionable warning/error shown in the existing window status bar. Empty
-    /// means routine healthy state, which leaves the normal path visible.
-    status: Arc<Mutex<String>>,
     generation: Arc<RedrawSignal>,
     /// The session in the focused pane: what keystrokes reach and what the
-    /// status bar, prompt bar, and tab-context suffix describe.
-    active_session: Arc<Mutex<Option<SessionId>>>,
-    /// The focused pane's live grid, republished by [`TerminalView::publish_pane_sizes`]
-    /// whenever the measured layout or the cell metrics move.
+    /// status bar, prompt bar, and tab-context suffix describe. The view is
+    /// its only writer; the reader posts the session it attached as an intent
+    /// the reconcile pass settles. See [`SessionFocus`].
+    focus: SessionFocus,
+    /// The reader's side of the view's pane geometry: the focused pane's live
+    /// grid, republished by [`TerminalView::publish_pane_sizes`] whenever the
+    /// measured layout or the cell metrics move, and the sessions whose attach
+    /// announced no grid.
     ///
     /// The IPC reader attaches on its own thread and cannot measure anything, so
     /// it used to carry the nominal [`COLUMNS`]x[`ROWS`] startup box for the
@@ -868,8 +924,9 @@ struct Shared {
     /// grid before the next redraw drove it back, which is a shrink and a regrow
     /// the foreground process sees as two `SIGWINCH`es. An attach is always
     /// "show this session in the focused pane", so the focused pane's own grid
-    /// is the geometry it should carry.
-    focused_size: Arc<Mutex<TerminalSize>>,
+    /// is the geometry it should carry. See [`ReattachPane`] for why a Codex
+    /// pane announces no grid and is deferred to the next publish instead.
+    geometry: ReaderGeometry,
     /// Ordered tab strip. The IPC reader rebuilds it from `SessionList` /
     /// `SessionCreated` / `SessionExited`; the key-dispatch path moves its
     /// selection for the `next_tab` / `prev_tab` / `select_tab_N` shortcuts.
@@ -879,20 +936,12 @@ struct Shared {
     /// The user asked for a displaced window back: the next handshake claims
     /// it with `takeover`, once.
     reclaim: Arc<AtomicBool>,
-    /// Whether the connected server negotiated structured Pi provider metadata.
-    /// False until each connection's `Welcome` confirms support.
-    pi_provider: Arc<AtomicBool>,
-    /// Whether the server accepted this client's workspace-transfer support.
-    /// False until each connection's `Welcome` confirms support.
-    workspace_transfer: Arc<AtomicBool>,
+    /// What this window holds only on the word of the connection it is on:
+    /// the capabilities `Welcome` negotiated and the server's agent-activity
+    /// edges. [`begin_connection`] replaces it whole before every `Hello`.
+    connection: Arc<Mutex<ConnectionScoped>>,
     /// Correlated tear-out request, retry, and foreground-open state.
     workspace_transfers: Arc<Mutex<WorkspaceTransfers>>,
-    /// Whether the server accepted this client's existing-window move support.
-    /// False until each connection's `Welcome` confirms support.
-    workspace_move: Arc<AtomicBool>,
-    /// Whether the server accepted cross-window tab moves and single-tab
-    /// tear-out. False until each connection's `Welcome` confirms support.
-    tab_transfer: Arc<AtomicBool>,
     /// Correlated existing-window move request and refusal state.
     workspace_moves: Arc<Mutex<WorkspaceMoves>>,
     /// Set by the IPC reader once the server has answered this connection's
@@ -907,9 +956,6 @@ struct Shared {
     /// AI state + prompt history driving the prompt bar and the tab context %.
     ai: Arc<Mutex<AiChrome>>,
     ai_launch_origin: Arc<Mutex<HashMap<SessionId, bool>>>,
-    /// Sessions with a server-owned agent activity lease, driving the leading
-    /// tab indicator until the server sends its post-dwell clear transition.
-    agent_activity: Arc<Mutex<HashSet<SessionId>>>,
     /// Server-reported terminal chrome (CWD, git branch, session context, env
     /// health, workspace names) driving the status bar's metadata segments.
     chrome_metadata: Arc<Mutex<ChromeMetadata>>,
@@ -942,6 +988,10 @@ struct Shared {
     /// attention request, so the reader only records the session that belled and
     /// the lifecycle tick drains the queue on the thread that owns the window.
     bells: Arc<Mutex<Vec<SessionId>>>,
+    /// Server errors that name no create, taken off the wire by the IPC reader
+    /// and not yet shown. A toast is view state, so the reader parks the text
+    /// ([`park_server_error`]) and the lifecycle tick raises it.
+    server_errors: Arc<Mutex<Vec<String>>>,
     /// AI transitions the IPC reader has taken off the wire and the foreground
     /// has not yet run through the [`NotificationCenter`] gate. Queued for the
     /// same reason bells are: the decision needs the window's focus state and
@@ -952,12 +1002,6 @@ struct Shared {
     /// dispatcher's own output thread, drained by the lifecycle tick — raising
     /// the window and selecting a tab are both foreground-only.
     notification_focus: Arc<Mutex<Vec<SessionId>>>,
-    /// Sessions whose cached pane grid [`reattach_visible_sessions`] left
-    /// deliberately unannounced, so [`TerminalView::publish_pane_sizes`] must
-    /// forget what it last sent and publish the real grid again. The reader
-    /// cannot reach `pane_sizes` — it lives on the view — so it parks the ids
-    /// here instead. See [`ReattachPane`] for why a Codex pane takes this route.
-    deferred_grids: Arc<Mutex<Vec<SessionId>>>,
     /// Latest `SearchResults` reply. The IPC reader stores it; the find
     /// overlay adopts it on the next redraw and the paint path highlights the
     /// on-screen spans it names.
@@ -968,8 +1012,9 @@ struct Shared {
     /// and its answer leaves through `IpcSink::lan_approval_decision`.
     lan: Arc<Mutex<LanChrome>>,
     /// Per-session OSC 133 command records. The coalescing drain anchors each
-    /// `PromptMark` against the grid it has just advanced; the key path reads
-    /// them back to resolve the three mark-relative jumps.
+    /// `PromptMark` against the grid it has just advanced; the reader shifts
+    /// them on a `TrimScrollback`; the key path reads them back to resolve the
+    /// three mark-relative jumps.
     prompt_marks: Arc<Mutex<PromptMarks>>,
     /// `WorkspaceInfo` updates the reader has taken off the wire and the GPUI
     /// thread has not yet folded onto the window's regions. The reader cannot
@@ -1005,6 +1050,45 @@ struct Shared {
     beads_boards: Arc<Mutex<BeadsBoards>>,
     /// Read-only issue panels and their parked detail requests.
     beads_panels: Arc<Mutex<BeadsPanels>>,
+}
+
+impl Shared {
+    /// What this connection's `Welcome` agreed to. Everything is off until it
+    /// has, and for a store a panic poisoned.
+    fn caps(&self) -> ConnectionCaps {
+        self.connection.lock().map(|connection| connection.caps).unwrap_or_default()
+    }
+
+    /// Whether this connection's server has named a create answer, so that
+    /// pairing by arrival order is over for it; see
+    /// [`ConnectionScoped::names_answers`].
+    fn names_answers(&self) -> bool {
+        self.connection.lock().is_ok_and(|connection| connection.names_answers)
+    }
+
+    /// Latch [`ConnectionScoped::names_answers`].
+    fn note_named_answer(&self) {
+        if let Ok(mut connection) = self.connection.lock() {
+            connection.names_answers = true;
+        }
+    }
+
+    /// [`ConnectionScoped::config_fallback`], copied out so the connection
+    /// lock is never held across a status-bar build.
+    fn config_fallback(&self) -> Option<String> {
+        self.connection.lock().ok().and_then(|connection| connection.config_fallback.clone())
+    }
+
+    /// Drop [`ConnectionScoped::config_fallback`], repainting if it was set.
+    fn clear_config_fallback(&self) {
+        let cleared = self
+            .connection
+            .lock()
+            .is_ok_and(|mut connection| connection.config_fallback.take().is_some());
+        if cleared {
+            self.generation.bump();
+        }
+    }
 }
 
 /// Spec-027 agent capability prompt handoff between the IPC reader and the GPUI
@@ -1093,6 +1177,90 @@ const TOAST_TTL: Duration = Duration::from_millis(2600);
 /// Newest toasts win; older ones drop off the top of the stack.
 const MAX_TOASTS: usize = 3;
 
+/// The transient bottom-right toast stack.
+///
+/// Each toast carries an id from a counter that never repeats, and the timer
+/// that takes a toast down removes that id only, so a newer toast can never be
+/// taken down by an older toast's expiry.
+#[derive(Debug, Default)]
+struct Toasts {
+    /// `(id, message)`, newest last, at most [`MAX_TOASTS`].
+    shown: Vec<(u64, String)>,
+    seq: u64,
+}
+
+impl Toasts {
+    /// Add a toast, returning the id its removal timer names.
+    fn push(&mut self, message: String) -> u64 {
+        self.seq += 1;
+        self.shown.push((self.seq, message));
+        if self.shown.len() > MAX_TOASTS {
+            self.shown.remove(0);
+        }
+        self.seq
+    }
+
+    /// Take down the toast `id` names, if it is still up.
+    fn expire(&mut self, id: u64) {
+        self.shown.retain(|(toast_id, _)| *toast_id != id);
+    }
+
+    /// Whether a toast with exactly this message is up.
+    fn is_showing(&self, message: &str) -> bool {
+        self.shown.iter().any(|(_, shown)| shown == message)
+    }
+
+    /// The toasts that are up, oldest first.
+    fn iter(&self) -> std::slice::Iter<'_, (u64, String)> {
+        self.shown.iter()
+    }
+}
+
+/// The `[terminal]` settings the view keeps a derived copy of and that have
+/// no reload-plan flag.
+///
+/// They are cheap to swap, so the view is built with one of these and a
+/// config reload replaces it whole through the same
+/// [`TerminalSettings::from_config`]. A new setting of this kind is a field
+/// and a line there, and it cannot be derived at start-up yet missed on reload.
+struct TerminalSettings {
+    /// Which system-stat segments the status bar shows.
+    stats: StatusBarStatsConfig,
+    /// Warn/danger bands and per-band colours for the AI context-window meter.
+    context_thresholds: AiContextThresholds,
+    /// The `terminal.prompt_bar` config: enabled flag and strip position.
+    prompt_bar: TerminalPromptBarConfig,
+    /// Compiled `terminal.smart_selection` rules. A right-click resolves its
+    /// menu rows against these.
+    smart_selection: CompiledSmartSelection,
+}
+
+impl TerminalSettings {
+    fn from_config(config: &ConfigRuntime) -> Self {
+        let terminal = &config.config().config.terminal;
+        Self {
+            stats: terminal.status_bar_stats.clone(),
+            context_thresholds: terminal.ai_session.context_thresholds.clone(),
+            prompt_bar: terminal.prompt_bar.clone(),
+            smart_selection: compile_smart_selection(&terminal.smart_selection),
+        }
+    }
+}
+
+/// Every palette the view derives from the theme.
+///
+/// [`TerminalView::theme_palettes`] is the one derivation. The constructor
+/// and the theme branch of a config reload both destructure its result field
+/// by field, so a palette added here does not compile until both store it.
+struct ThemePalettes {
+    chrome: ChromeColors,
+    status_colors: StatusBarColors,
+    terminal_colors: GridPalette,
+    scrollbar_style: ScrollbarStyle,
+    prompt_colors: PromptBarColors,
+    highlight_colors: MatchHighlightColors,
+}
+
 /// How often the foreground refreshes the X11 active-window guard. Short enough
 /// that a compositor overlay opening while the user is idle is noticed before
 /// their next keystroke, long enough that the `_NET_ACTIVE_WINDOW` round-trip
@@ -1151,38 +1319,35 @@ impl GridPalette {
 
 /// The window's overlay-scrollbar state.
 ///
-/// Grouped rather than left as three loose view fields for the same reason
-/// [`ClipboardSurfaces`] is: the drag is only ever meaningful against one of
-/// the per-session records, and the palette is what every one of them paints
-/// with, so all three belong to each other.
+/// Grouped rather than left as loose view fields for the same reason
+/// [`ClipboardSurfaces`] is: the palette is what every per-session record
+/// paints with, so they belong to each other. Which thumb the pointer is
+/// dragging is a pointer gesture and lives in [`GridDrag::ScrollbarThumb`].
 struct ScrollbarSurfaces {
     /// Per-session fade / hover / drag state. Keyed by session rather than by
     /// pane because the fade belongs to the scrollback being scrolled: moving a
     /// session between panes carries its thumb with it, and a pane with no
     /// session has nothing to scroll.
     panes: HashMap<SessionId, ScrollbarHandle>,
-    /// The session whose thumb the pointer is dragging, if any. Held here
-    /// rather than inferred from the pointer so a drag that wanders off the hit
-    /// zone — or off the pane entirely — still resolves against the scrollbar
-    /// it started on.
-    drag: Option<SessionId>,
     /// Theme-derived thumb and command-tick palette, rebuilt on a theme reload.
     style: ScrollbarStyle,
 }
 
 impl ScrollbarSurfaces {
-    /// Start with no panes and no drag, painting with `style`.
+    /// Start with no panes, painting with `style`.
     fn new(style: ScrollbarStyle) -> Self {
-        Self { panes: HashMap::new(), drag: None, style }
+        Self { panes: HashMap::new(), style }
     }
 }
 
-/// Whether the pointer is currently dragging out a selection over the grid.
+/// The gesture a left press over the grid started, held until its release.
 ///
-/// A two-variant enum rather than a bool because the view already carries the
-/// `prompt_bar` and annotation-demo state, and a third loose bool is exactly
-/// the shape that stops reading as a state machine.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// One enum rather than a flag per gesture: a press is claimed by exactly one
+/// of these, pointer motion is routed by it, and
+/// [`TerminalView::end_grid_gesture`] takes it on the release wherever the
+/// button comes up. A forwarded mouse report and a Beads board gesture are
+/// tracked beside it (see [`PointerState`]).
+#[derive(Clone, Copy)]
 enum GridDrag {
     /// No button is down over the grid; pointer motion is just a hover.
     Idle,
@@ -1195,6 +1360,45 @@ enum GridDrag {
     /// A jump-to-bottom press is held until release so the terminal control
     /// can paint its pressed state without forwarding a mouse report.
     JumpButton(SessionId),
+    /// A pane divider is being dragged.
+    PaneDivider(DividerDrag),
+    /// A workspace-region divider is being dragged.
+    WorkspaceDivider(WorkspaceDividerDrag),
+    /// The scrollbar thumb of this session's pane is being dragged. Named by
+    /// session so a drag that wanders off the hit zone, or off the pane, still
+    /// resolves against the scrollbar it started on.
+    ScrollbarThumb(SessionId),
+}
+
+/// Button presses forwarded to a mouse-tracking application, each owed a
+/// release.
+///
+/// A release is sent for a button only while it is in `held`, so a release
+/// whose press went elsewhere (a focus click, a chrome control, a Shift-press
+/// selection) never reaches the application, and one button's release never
+/// ends another's press.
+#[derive(Default)]
+struct ForwardedButtons {
+    /// The session the presses went to. Their releases go there too, even
+    /// after the focus has moved to another pane.
+    session: Option<SessionId>,
+    /// Held buttons, oldest first. Motion reports carry the newest.
+    held: Vec<MouseButton>,
+    /// The last cell that session was told about, by a press or by a drag
+    /// report. A release that lands off its pane is reported here. Kept apart
+    /// from the focused pane's motion de-duplication cell, which another
+    /// pane's motion overwrites once the focus has moved.
+    cell: Option<(u16, u16)>,
+}
+
+/// One forwarded button's release, as much as is known about it.
+struct ForwardedRelease {
+    button: MouseButton,
+    /// Where the button came up, or `None` when no release event was seen.
+    position: Option<Point<Pixels>>,
+    modifiers: gpui::Modifiers,
+    /// The last cell the application was told about.
+    last_cell: Option<(u16, u16)>,
 }
 
 /// Revision-guarded click geometry retained across the opener wait.
@@ -1318,6 +1522,56 @@ struct PendingOsc8Open {
     origin: Osc8ActivationOrigin,
 }
 
+/// What the open modal's answer is owed to.
+///
+/// Stored with the dialog rather than beside it, so the reply a choice is
+/// routed with is by construction the one that dialog was raised for, and
+/// [`TerminalView::open_dialog`] cannot put another dialog in the slot without
+/// first looking at what the one already there still owes.
+enum ModalReply {
+    /// The outcome alone says what to do: the close confirmation, and the
+    /// visual-test seam's clipboard dialog.
+    Plain,
+    /// A risky paste. The gate holds the exact bytes and their target.
+    Paste,
+    /// Which update flow the confirmation resolves, so the chosen
+    /// [`UpdateAction`] routes to install-vs-restart.
+    Update(UpdateDialogKind),
+    /// The link the disallowed-scheme dialog is asking about. Ctrl+click
+    /// retains its grid anchor so "Open Anyway" stays on the observed path;
+    /// context-menu activation remains fire-and-forget.
+    Osc8(PendingOsc8Open),
+    /// `request_id` of the LAN device approval, correlating the choice back to
+    /// the connection the server is holding open.
+    LanApproval(u64),
+    /// The OSC 52 request the server parked until its `request_id` resolves.
+    Clipboard(ClipboardPrompt),
+    /// The agent capability prompt: the `prompt_id` the response must echo and
+    /// the capability an `Always*` choice persists.
+    AgentConsent(PromptId, AgentCapability),
+}
+
+impl ModalReply {
+    /// Whether the server is holding a peer, a PTY program or an agent's call
+    /// open until this reply is sent. Such a dialog may only leave the screen
+    /// by being answered or by the server withdrawing it.
+    const fn is_server_held(&self) -> bool {
+        matches!(self, Self::LanApproval(_)) || self.is_consent()
+    }
+
+    /// Whether this answers a consent prompt raised over the session's own
+    /// connection, which a replaced remote connection voids.
+    const fn is_consent(&self) -> bool {
+        matches!(self, Self::Clipboard(_) | Self::AgentConsent(..))
+    }
+}
+
+/// The modal on screen together with what its answer is owed to.
+struct OpenModal {
+    view: Entity<DialogView>,
+    reply: ModalReply,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Osc8HoverCell {
     session_id: SessionId,
@@ -1390,6 +1644,60 @@ fn prepare_pane_bounds(
     }
 }
 
+/// The pane publications one frame paints from, frozen by
+/// [`TerminalView::capture_pane_frames`].
+///
+/// A frame reads every pane exactly once, here, so output that arrives while
+/// the frame is being assembled cannot give two parts of it different grid
+/// states, and a paint never queues behind a VTE parse. It is a value the
+/// frame owns and hands to whatever paints from it, so which read a helper
+/// uses, this one or the live publication, is in its signature rather than in
+/// when it happens to be called. A pane with no publication yet stays absent
+/// for the whole frame.
+#[derive(Default)]
+struct FrameSnapshot {
+    /// The session in the pane the shell focuses: where this frame paints the
+    /// cursor, the IME anchor, the selection and a Ctrl-hovered link. It is
+    /// the layout's answer, not [`TerminalView::focused_session`]'s, so the
+    /// frame is consistent with the focus ring it draws.
+    focused: Option<SessionId>,
+    frames: HashMap<SessionId, Arc<PaneFrame>>,
+}
+
+impl FrameSnapshot {
+    /// The frozen publication of one session's pane.
+    fn frame(&self, session_id: SessionId) -> Option<&Arc<PaneFrame>> {
+        self.frames.get(&session_id)
+    }
+
+    /// The frozen publication of the focused pane.
+    fn focused_frame(&self) -> Option<&Arc<PaneFrame>> {
+        self.frame(self.focused?)
+    }
+
+    /// The grid one session's pane paints this frame.
+    fn content(&self, session_id: SessionId) -> Option<Arc<Content>> {
+        self.frame(session_id).map(|frame| frame_content(frame))
+    }
+
+    /// The focused pane's selection projected onto the painted viewport.
+    ///
+    /// Served from the published projection, so the spans and the cells they
+    /// mark come out of the same grid state and neither read waits on a parse.
+    fn selection_spans(&self) -> Vec<SelectionSpan> {
+        self.focused_frame().map(|frame| frame.selection_spans.clone()).unwrap_or_default()
+    }
+}
+
+/// The painted grid of one publication.
+fn frame_content(frame: &PaneFrame) -> Arc<Content> {
+    debug_assert!(
+        frame.image_scene.definitions.len()
+            <= usize::try_from(ImageLimits::V1.max_images_per_session).unwrap_or(usize::MAX)
+    );
+    Arc::clone(&frame.content)
+}
+
 /// Everything the *focused* pane alone gets for one frame.
 ///
 /// The platform has one input-method slot and one focused shell cursor.
@@ -1397,6 +1705,14 @@ fn prepare_pane_bounds(
 struct FocusedPanePaint {
     ime: ImePaint,
     cursor: CursorPaint,
+}
+
+/// What one frame hands the grid band: the publications it paints from and
+/// the two inputs resolved against them before any element is built.
+struct GridPaint<'a> {
+    frame: &'a FrameSnapshot,
+    ime: ImePaint,
+    link: Option<LinkUnderlinePaint>,
 }
 
 struct LinkUnderlinePaint {
@@ -1450,7 +1766,7 @@ impl ColdStart {
     }
 
     /// Claim one restore entry and load the claimed window's geometry.
-    fn resolve() -> Self {
+    fn resolve(restore_child: bool) -> Self {
         let Some((snapshot, remaining)) = RestoreStore::new().claim_first_window() else {
             return Self::for_window(None);
         };
@@ -1463,7 +1779,7 @@ impl ColdStart {
         // A fanned-out child claims exactly one entry and must never fan out
         // again: otherwise one crashed multi-window session would spawn windows
         // without bound.
-        let siblings = if restore_replay::is_restore_child(std::env::args()) {
+        let siblings = if restore_child {
             tracing::info!("restore child — not fanning out further windows");
             0
         } else {
@@ -1662,6 +1978,34 @@ fn retained_session_binding(
     }
 }
 
+/// Take the binding queued by the request a session answers.
+///
+/// A launch id the server reported for the session — echoed on its
+/// `SessionCreated`, or listed in a `SessionList` — picks exactly the binding
+/// queued under it, wherever it sits, and nothing when this window queued none
+/// for it (a reattach, a session another client made). So a request that was
+/// refused or never answered leaves an inert binding behind instead of handing
+/// its launch to the next session.
+///
+/// With no reported id, `in_arrival_order` decides. Against a server that has
+/// named nothing, arrival order is all there is and the session takes the
+/// oldest binding. Against one that names its answers
+/// ([`ConnectionScoped::names_answers`]) a session without an id is not one of
+/// this window's answers and takes none: popping for it handed an in-flight
+/// create's binding to a peer's session, and the create's own session then
+/// rebuilt a second binding under the same launch id.
+fn take_requested_binding(
+    requested: &mut VecDeque<LaunchBinding>,
+    launch_id: Option<&str>,
+    in_arrival_order: bool,
+) -> Option<LaunchBinding> {
+    let Some(launch_id) = launch_id else {
+        return if in_arrival_order { requested.pop_front() } else { None };
+    };
+    let index = requested.iter().position(|binding| binding.launch_id == launch_id)?;
+    requested.remove(index)
+}
+
 fn retained_ai_ref(
     ai: Option<&(AiProvider, Option<String>)>,
 ) -> Option<(AiProvider, Option<&str>)> {
@@ -1702,9 +2046,10 @@ struct RestoreRuntime {
     /// a shell binding.
     bindings: HashMap<SessionId, LaunchBinding>,
     /// Bindings for sessions this window has asked for but not yet been given,
-    /// oldest first. `CreateSession` carries no id, so the answering
-    /// `SessionCreated` is matched by the FIFO order the single ordered writer
-    /// channel guarantees — the same rule `pending_workspaces` follows.
+    /// oldest first. A session whose launch id the server reported takes the
+    /// binding queued under that id; only one with no reported id falls back
+    /// to the FIFO order the single ordered writer channel guarantees. See
+    /// [`take_requested_binding`].
     requested: VecDeque<LaunchBinding>,
     /// This window's server-assigned id, adopted from `Welcome`. Nothing can be
     /// persisted before it arrives: both files are keyed by it.
@@ -1734,13 +2079,8 @@ struct RestoreRuntime {
     /// once — and only if — this window's own replay confirms the server is
     /// cold. Zeroed on the way out so a redial cannot spawn them twice.
     siblings: usize,
-    /// The saved position still to be re-applied to the live window, with the
-    /// state to re-assert it under, taken by the first paint. `None` once
-    /// applied, or when nothing was persisted.
-    pending_position: Option<((i32, i32), WindowState)>,
-    /// Where that move was aiming, and when it was asked for. Kept until the
-    /// request has had time to be answered and the placement has been checked.
-    position_target: Option<((i32, i32), Instant)>,
+    /// How far the saved position has got on its way back to the live window.
+    position: PositionRestore,
     /// The monitor the saved position was captured on, for that check. `None`
     /// when the record names no monitor, which makes the check unanswerable.
     monitor: Option<String>,
@@ -1748,20 +2088,9 @@ struct RestoreRuntime {
     /// taken by the first paint. `None` once applied, or when the record was
     /// not captured minimized.
     pending_minimize: Option<WindowState>,
-    /// The maximized or fullscreen state the restored window still has to be
-    /// asserted into, taken by the first paint. `None` once applied, or for a
-    /// record whose state owns no `_NET_WM_STATE` atoms.
-    pending_state: Option<WindowState>,
-    /// Where that assert is aiming, when the last `_NET_WM_STATE_ADD` went
-    /// out, and how many have gone out. A client message sent before the
-    /// window manager has managed the window is dropped rather than queued —
-    /// EWMH 5.7 addresses mapped windows — and Mutter takes long enough to
-    /// map that the first-paint assert can lose that race. Kept until the
-    /// live state reads back as the one asserted, re-asserting on the same
-    /// [`RESTORE_DEBOUNCE`] the position verify waits, and given up after
-    /// [`STATE_ASSERT_ATTEMPTS`] so a window manager that refuses the state
-    /// is argued with a bounded number of times rather than looped against.
-    state_target: Option<StateAssert>,
+    /// How far the saved maximized or fullscreen state has got on its way
+    /// back to the live window.
+    state: StateRestore,
     /// The virtual desktop the restored window still has to be sent back to,
     /// taken by the first paint. `None` once applied, or when the record names
     /// no desktop.
@@ -1826,11 +2155,58 @@ const STATE_ASSERT_ATTEMPTS: u8 = 4;
 
 /// One in-flight window-state assert: what was asked, when the last add went
 /// out, and how many have gone out.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StateAssert {
     state: WindowState,
     asked_at: Instant,
     attempts: u8,
+}
+
+/// A restored window's saved position on its way back.
+///
+/// One value rather than a "still to apply" and an "asked for" slot, so the
+/// move is in exactly one stage and "is it still in flight" has one answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PositionRestore {
+    /// Still to be re-applied to the live window by the first paint, with the
+    /// state to re-assert it under.
+    Pending((i32, i32), WindowState),
+    /// Where the move was aiming and when it was asked for. Kept until the
+    /// request has had time to be answered and the placement has been checked.
+    Moved((i32, i32), Instant),
+    /// Applied and checked, not applicable here, or nothing was persisted.
+    Done,
+}
+
+impl PositionRestore {
+    const fn in_flight(self) -> bool {
+        !matches!(self, Self::Done)
+    }
+}
+
+/// A restored window's saved maximized or fullscreen state on its way back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateRestore {
+    /// Still to be asserted by the first paint.
+    Pending(WindowState),
+    /// Where the assert is aiming, when the last `_NET_WM_STATE_ADD` went out,
+    /// and how many have gone out. A client message sent before the window
+    /// manager has managed the window is dropped rather than queued — EWMH 5.7
+    /// addresses mapped windows — and Mutter takes long enough to map that the
+    /// first-paint assert can lose that race. Kept until the live state reads
+    /// back as the one asserted, re-asserting on the same [`RESTORE_DEBOUNCE`]
+    /// the position verify waits, and given up after
+    /// [`STATE_ASSERT_ATTEMPTS`] so a window manager that refuses the state is
+    /// argued with a bounded number of times rather than looped against.
+    Asserted(StateAssert),
+    /// Landed, given up, or the record's state owns no `_NET_WM_STATE` atoms.
+    Done,
+}
+
+impl StateRestore {
+    const fn in_flight(self) -> bool {
+        !matches!(self, Self::Done)
+    }
 }
 
 /// How far a restored window's placement has got, which is what decides whether
@@ -1857,9 +2233,8 @@ enum RestorePlacement {
 impl RestorePlacement {
     /// Advance the placement and report whether the restore has converged.
     ///
-    /// `restore_pending` is true while [`RestoreRuntime::pending_position`],
-    /// [`RestoreRuntime::position_target`], [`RestoreRuntime::pending_state`],
-    /// or [`RestoreRuntime::state_target`] still hold work — a capture taken
+    /// `restore_pending` is [`RestoreRuntime::placement_pending`]: the saved
+    /// position or the saved state is still in flight — a capture taken
     /// while the state assert is in flight is the windowed reading the assert
     /// exists to undo, and persisting it demotes the record to windowed.
     /// [`TerminalView::verify_restored_position`] runs immediately before every
@@ -1891,12 +2266,10 @@ impl RestoreRuntime {
             // A window opened without a record has no placement to reach, so it
             // persists the bounds it came up at from the first capture.
             placement: RestorePlacement::Settled,
-            pending_position: None,
-            position_target: None,
+            position: PositionRestore::Done,
             monitor: None,
             pending_minimize: None,
-            pending_state: None,
-            state_target: None,
+            state: StateRestore::Done,
             pending_desktop: None,
             assigned_geometry: if restore_geometry.is_none() {
                 AssignedGeometry::Unread
@@ -1919,7 +2292,7 @@ impl RestoreRuntime {
             // A record with only a state to reach keeps the placement open
             // too: persisting the pre-assert reading would demote the record
             // to windowed exactly the way a pre-move reading misplaced one.
-            if runtime.pending_position.is_some() || runtime.pending_state.is_some() {
+            if runtime.placement_pending() {
                 runtime.placement = RestorePlacement::Restoring;
             }
         }
@@ -1967,24 +2340,25 @@ impl RestoreRuntime {
         // maximized" into "unmaximize". See [`monitor::assert_window_state`].
         // Minimized is not here — `pending_minimize` owns it, and the state a
         // minimized window unminimizes into is asserted the same way.
-        self.pending_state = matches!(
-            WindowGeometry::effective_state(&geometry),
-            WindowState::Maximized | WindowState::Fullscreen
-        )
-        .then(|| WindowGeometry::effective_state(&geometry));
+        self.state = match WindowGeometry::effective_state(&geometry) {
+            state @ (WindowState::Maximized | WindowState::Fullscreen) => {
+                StateRestore::Pending(state)
+            }
+            _ => StateRestore::Done,
+        };
         // A maximized or fullscreen window has a placement too: the window
         // manager owns its size, but the monitor it fills follows the origin,
         // and that origin is exactly the hint Mutter ignores. It is re-asserted
         // with the state lifted around the move (see `apply_saved_position`).
-        self.pending_position = geometry
-            .restore_origin()
-            .map(|origin| (origin, WindowGeometry::effective_state(&geometry)));
+        self.position = geometry.restore_origin().map_or(PositionRestore::Done, |origin| {
+            PositionRestore::Pending(origin, WindowGeometry::effective_state(&geometry))
+        });
         // The nil-UUID placeholder legacy records carry is not a connector name
         // and can never match one; verifying against it would warn on every
         // such start.
         self.monitor = self
-            .pending_position
-            .is_some()
+            .position
+            .in_flight()
             .then(|| geometry.monitor_name.clone())
             .flatten()
             .filter(|name| name != NIL_MONITOR_ID);
@@ -1998,11 +2372,42 @@ impl RestoreRuntime {
     /// [`x11_creation_bounds`] strips the state so GPUI emits no toggle — and
     /// the real state is asserted after the map, so every bounds reading
     /// taken while this holds describes a transient layout the assert exists
-    /// to replace. Both fields clear on a bounded schedule: the assert lands,
-    /// or [`STATE_ASSERT_ATTEMPTS`] gives up. Position, desktop, and minimize
+    /// to replace. It clears on a bounded schedule: the assert lands, or
+    /// [`STATE_ASSERT_ATTEMPTS`] gives up. Position, desktop, and minimize
     /// restores do not move the window's size and are deliberately not here.
-    fn size_restore_in_flight(&self) -> bool {
-        self.pending_state.is_some() || self.state_target.is_some()
+    const fn size_restore_in_flight(&self) -> bool {
+        self.state.in_flight()
+    }
+
+    /// Whether the restore still has a placement to reach: the saved position
+    /// or the saved state is queued or awaiting the window manager's answer.
+    ///
+    /// The one predicate geometry capture gates on. A reading taken while it
+    /// holds is the placement the restore is trying to undo.
+    const fn placement_pending(&self) -> bool {
+        self.position.in_flight() || self.state.in_flight()
+    }
+
+    /// Advance [`RestorePlacement`] against what is still pending and report
+    /// whether the restore has converged, so bounds changes are the user's.
+    fn placement_settled(&mut self) -> bool {
+        let pending = self.placement_pending();
+        self.placement.settled(pending)
+    }
+
+    /// Whether a cold-restart replay still has restored panes to fill.
+    const fn is_replaying(&self) -> bool {
+        self.replaying
+    }
+
+    /// A replay dispatched its launches; `launched` is whether there were any.
+    const fn begin_replay(&mut self, launched: bool) {
+        self.replaying = launched;
+    }
+
+    /// Every restored pane has adopted one of the replay's answers.
+    const fn finish_replay(&mut self) {
+        self.replaying = false;
     }
 
     /// Note that the persisted snapshot no longer matches the live layout.
@@ -2026,10 +2431,6 @@ struct ClipboardSurfaces {
     /// menu — is requested through it, and it decides whether the bytes go
     /// straight to the pane or park behind the confirmation modal.
     gate: Entity<PasteGate>,
-    /// The OSC 52 request the open clipboard modal is answering, so its choice
-    /// can be correlated back to the `request_id` the server is holding. The
-    /// dialog owns its own copy for display; this is the reply copy.
-    pending_prompt: Option<ClipboardPrompt>,
 }
 
 /// The window's desktop-notification surfaces, grouped because neither half is
@@ -2057,14 +2458,16 @@ struct NotificationSurfaces {
 struct PointerState {
     clicks: MouseClickState,
     drag: GridDrag,
-    /// Divider drag captured from the grid overlay.
-    divider_drag: Option<DividerDrag>,
-    /// Workspace-region divider drag captured from the grid overlay.
-    workspace_divider_drag: Option<WorkspaceDividerDrag>,
-    /// The button currently forwarded to the application, or `None` when no
-    /// forwarded press is outstanding. Mode 1002 gates drag motion on it, and
-    /// the reported Cb carries this exact button rather than a hardcoded Left.
-    report_button: Option<MouseButton>,
+    /// The presses forwarded to a mouse-tracking application that it is still
+    /// owed a release for. Mode 1002 gates drag motion on them, and the
+    /// reported Cb carries the newest of them rather than a hardcoded Left.
+    reported: ForwardedButtons,
+    /// Whether some button came up while a press was still recorded as held.
+    ///
+    /// From then on a motion event's `pressed_button` says nothing about the
+    /// held button: the Wayland backend keeps one pressed-button slot and
+    /// clears it on any button's release. Cleared once nothing is held.
+    release_while_held: bool,
     /// The cell the last motion report named, for xterm's "reported only if the
     /// pointer has moved to a different character cell" de-duplication.
     report_cell: Option<(u16, u16)>,
@@ -2089,7 +2492,7 @@ impl ClipboardSurfaces {
     /// Open a live host clipboard handle around an already-subscribed paste
     /// gate, with no OSC 52 prompt in flight.
     fn new(gate: Entity<PasteGate>) -> Self {
-        Self { handle: ArboardClipboard::new(), gate, pending_prompt: None }
+        Self { handle: ArboardClipboard::new(), gate }
     }
 }
 
@@ -2098,9 +2501,8 @@ impl Default for PointerState {
         Self {
             clicks: MouseClickState::new(),
             drag: GridDrag::Idle,
-            divider_drag: None,
-            workspace_divider_drag: None,
-            report_button: None,
+            reported: ForwardedButtons::default(),
+            release_while_held: false,
             report_cell: None,
             prompt_hover: None,
             jump_hover: None,
@@ -2262,70 +2664,37 @@ struct TerminalView {
     beads_colors: BeadsBoardColors,
     /// Window-exclusive native input owner for one armed Beads passage.
     beads_editor: Entity<BeadsEditor>,
-    /// Which system-stat segments the status bar shows, from config.
-    stats_config: StatusBarStatsConfig,
-    /// Transient bottom-right toast stack: `(id, message)` newest last, capped
-    /// at [`MAX_TOASTS`]. A per-toast timer owns removal.
-    toasts: Vec<(u64, String)>,
-    /// Monotonic toast id source, so a timer only ever removes its own toast.
-    toast_seq: u64,
+    /// The `[terminal]` settings with no reload-plan flag, replaced whole on a
+    /// config reload.
+    settings: TerminalSettings,
+    /// Transient bottom-right toast stack. A per-toast timer owns removal.
+    toasts: Toasts,
     /// Font metrics the terminal grid paints with, rebuilt on a font reload
     /// and on every zoom step.
     font: GridFont,
     /// Live font-scale step from the `zoom_in` / `zoom_out` / `zoom_reset`
     /// chords, folded into [`Self::font`] on top of `appearance.font_size`.
     zoom: ZoomState,
-    /// Compiled `terminal.smart_selection` rules, rebuilt on a config reload.
-    /// A right-click resolves its menu rows against these.
-    smart_selection: CompiledSmartSelection,
     /// Pixel height of the focused pane's split-scroll pin on its last frame.
     split_scroll: SplitScrollState,
-    /// Where each pane painted its grid last frame, filled in by that pane's
-    /// own grid canvas so a pointer position can be lowered onto a cell.
-    ///
-    /// Keyed by session because the pointer gestures that need a rect do not
-    /// all belong to the focused pane: the wheel and the overlay scrollbar act
-    /// on whichever pane is under the pointer, and a split window paints their
-    /// rects side by side. One sink per pane is the only thing that keeps a hit
-    /// test agreeing with what paint actually drew.
-    pane_bounds: HashMap<SessionId, GridBounds>,
+    /// The rects paint measured for the grid area and each pane, and the grid
+    /// each session's server side was last told. See [`PaneGeometry`].
+    geometry: PaneGeometry,
     /// Overlay-scrollbar fade/hover state and the in-flight thumb drag.
     scrollbars: ScrollbarSurfaces,
-    /// Pixel rect of the whole grid *area* — every pane plus the dividers
-    /// between them — as of the last painted frame, recorded by the measuring
-    /// canvas in [`Self::render_grid`]. This is what a pane's cell count is
-    /// divided out of, so a font change re-lays the grid into the window it
-    /// actually has instead of a box derived from the font itself.
-    grid_area: GridBounds,
-    /// Grid-area size the pane geometry was last published for, so a window
-    /// resize (or a chrome band appearing) republishes exactly once.
-    published_grid_area: Option<(f32, f32)>,
     /// Theme-derived prompt-bar palette, resolved once at view creation.
     prompt_colors: PromptBarColors,
-    /// Warn/danger bands and per-band colours for the AI context-window meter.
-    context_thresholds: AiContextThresholds,
-    /// The `terminal.prompt_bar` config: enabled flag and strip position.
-    prompt_bar: TerminalPromptBarConfig,
     /// The window's live pane and workspace split layout. Every pane action
     /// mutates it and the render pass resolves it into the grid area's panes.
     shell: PaneShell,
-    /// The grid geometry last published to the server for each pane's session,
-    /// so a redraw only re-sends `Resize` when a split actually changed a
-    /// pane's size.
-    pane_sizes: HashMap<SessionId, TerminalSize>,
     /// One projected-GPU-bounded source cache shared by every pane in this view.
     image_cache: Rc<RefCell<GpuiImageCache>>,
     pane_content_views: HashMap<PaneId, Entity<terminal_element::PaneContentView>>,
-    render_frames: Option<HashMap<SessionId, Arc<PaneFrame>>>,
-    render_focused_session: Option<SessionId>,
     last_chrome_frame: Instant,
     visible_ai_sessions: HashMap<WorkspaceId, Vec<SessionId>>,
     /// This frame's AI border colour per region, read again by the tab
     /// bridges so a squared pane corner carries the border through.
     ai_borders: HashMap<WorkspaceId, gpui::Rgba>,
-    /// Geometry of the focused pane, which is where a new tab or a split's
-    /// session opens. Starts at the whole window and shrinks with the layout.
-    focused_pane_size: TerminalSize,
     /// The split trees this view recently put on the wire, newest last, so a
     /// repaint that left the topology alone does not re-report it. Bounded at
     /// [`Self::REPORTED_TREE_HISTORY`]; empty until the first report. Kept as
@@ -2349,6 +2718,10 @@ struct TerminalView {
     /// tab row when the shared model actually changed.
     rendered_tabs: TabSessions,
     tab_projects: HashMap<SessionId, PathBuf>,
+    /// Tabs whose directory was known when `tab_projects` was computed. The
+    /// others are missing from it because nothing has placed them yet, not
+    /// because they are outside every root.
+    placed_tabs: HashSet<SessionId>,
     project_revision: Option<u64>,
     project_badges: HashMap<PathBuf, GroupBadge>,
     project_selections: HashSet<SessionId>,
@@ -2436,36 +2809,25 @@ struct TerminalView {
     /// The modal dialog overlay, present only while a modal is open. The spike
     /// wires two representative dialogs (close + clipboard) so the visual E2E
     /// can screenshot the ported modal chrome and its focus/button behaviour;
-    /// the update confirmation on top of them is a live surface.
-    dialog: Option<Entity<DialogView>>,
+    /// the update confirmation on top of them is a live surface. Carries what
+    /// its answer is owed to ([`ModalReply`]), so the two cannot drift apart.
+    dialog: Option<OpenModal>,
     /// Can cover a pending prompt without resolving it or reclaiming a displaced window.
     disconnect_dialog: Option<Entity<DialogView>>,
-    /// Which update flow the open modal is confirming, so the resolved
-    /// [`UpdateAction`] routes to install-vs-restart. `None` whenever the open
-    /// modal is not an update confirmation.
-    update_dialog_kind: Option<UpdateDialogKind>,
-    /// OSC 8 URI and activation origin held while the disallowed-scheme dialog
-    /// is up. Ctrl+click retains its grid anchor so "Open Anyway" stays on the
-    /// observed path; context-menu activation remains fire-and-forget.
-    pending_osc8_open: Option<PendingOsc8Open>,
     /// Per-pane observed opener waits and failed-open annotations.
     link_feedback: LinkFeedback,
     /// Cell-granularity bare-hover preview for explicit OSC 8 spans.
     osc8_hover: Osc8Hover,
-    /// `request_id` of the LAN device approval the open modal is answering, so
-    /// the resolved choice can be correlated back to the held connection. The
-    /// dialog owns its own copy for display; this is the reply copy.
-    pending_lan_approval: Option<u64>,
-    /// The agent capability prompt the open modal is answering: the `prompt_id`
-    /// the response must echo and the capability an `Always*` choice persists.
-    /// The dialog owns its own copy for display; this is the reply copy.
-    pending_agent_prompt: Option<(PromptId, AgentCapability)>,
-    /// Host clipboard handle, paste gate, and the OSC 52 prompt in flight.
+    /// Host clipboard handle and paste gate.
     clipboard: ClipboardSurfaces,
     /// Click classification and drag state behind terminal text selection.
     pointer: PointerState,
     /// Next state for the Ctrl+Shift+U failed-link annotation visual-test seam.
     annotation_demo: AnnotationDemo,
+    /// Whether the visual-test seam chords are claimed, read once from
+    /// `SCRIBE_VISUAL_TEST_SEAMS`. Off on an ordinary launch, where those
+    /// chords belong to the terminal application.
+    test_seam_chords: TestSeamChords,
     /// Workspace board painted this frame and whether it is pinned.
     visible_beads_boards: Vec<(WorkspaceId, bool)>,
     /// One cached strip view per visible workspace board. The entity is what
@@ -2477,32 +2839,12 @@ struct TerminalView {
     /// The issue-detail twin of `beads_strip_views`: one cached overlay view
     /// per workspace with an open panel, diffed and mounted the same way.
     beads_panel_views: HashMap<WorkspaceId, Entity<PanelLayer>>,
-    /// Focus and activation for every Flow node currently painted, held here
-    /// so a node keeps one focus handle across frames. Pinned GPUI registers
-    /// only mounted handles, so a per-frame handle would reset Tab order on
+    /// Every visible board's stable Tab stops -- collapsed-lane controls,
+    /// rows, the Flow band's exit controls and Flow nodes -- held across
+    /// frames because GPUI drops an unmounted handle's Tab-stop registration,
+    /// so a fresh handle every frame would reset focus and Tab order on
     /// every repaint.
-    flow_node_controls: HashMap<WorkspaceId, HashMap<String, FlowNodeControl>>,
-    /// Stable Tab stops for each visible workspace's Blocked/Done collapsed-
-    /// lane control -- (blocked, done) -- for the same reason
-    /// `flow_node_controls` is cached rather than rebuilt: GPUI drops an
-    /// unmounted handle's Tab-stop registration, so a fresh handle every
-    /// frame would reset focus and Tab order on every repaint. One handle
-    /// per queue serves that queue's tab, its hover/focus-open drawer, and
-    /// the pinned lane's own unpin control across all three paint states.
-    lane_tab_focus: HashMap<WorkspaceId, (FocusHandle, FocusHandle)>,
-    /// Stable Tab stops for each visible Flow strip's `← LANES`/`LANES` exit
-    /// controls -- (back, lanes) -- for the same reason `lane_tab_focus` is
-    /// cached rather than rebuilt.
-    flow_band_focus: HashMap<WorkspaceId, (FocusHandle, FocusHandle)>,
-    /// The Flow node that held keyboard focus as of the last frame, per
-    /// workspace, so `sync_flow_focus` can tell a still-focused node from a
-    /// newly focused one and scroll only on the transition (A3-I6).
-    flow_focused_node: HashMap<WorkspaceId, String>,
-    /// Stable Tab stops for every Backlog/Ready/In-progress row, keyed by
-    /// issue id, for the same reason `lane_tab_focus` is cached rather than
-    /// rebuilt: a fresh handle every frame would reset Tab order and drop an
-    /// armed keyboard move's own focus on every repaint (A2-I6).
-    row_focus: HashMap<WorkspaceId, HashMap<String, FocusHandle>>,
+    board_focus: BoardFocus,
     /// Visible CI stacks measured against their owning regions.
     ci_regions: Vec<CiRegionFrame>,
     /// Stable tab stops for each region's toggle plus owner-only actions.
@@ -2513,13 +2855,11 @@ struct TerminalView {
     /// window id (so: X11 sessions only). Suppresses keystrokes while a
     /// compositor overlay covers the window without sending a focus event.
     x11_focus: Option<X11FocusGuard>,
-    /// Pair a swallowed press with its release even after focus/modifiers change.
-    swallowed_suspend_z: bool,
+    /// Key-routing state that outlives one event: the presses a PTY is owed a
+    /// release for, and the owner an IME composition started under.
+    keys: KeyRouting,
     /// Floating windows mirroring one of this window's pane sessions.
     mirrors: Vec<mirror_window::TabMirror>,
-    /// The session a paste waiting on the confirmation gate is bound for, when
-    /// a tab mirror rather than the focused pane asked for it.
-    paste_target: Option<SessionId>,
     /// IME composition state, handed to the platform by the focused pane's
     /// paint pass. Owning it here (rather than per pane) matches the platform:
     /// a window has exactly one input handler, and it belongs to whichever pane
@@ -2837,6 +3177,16 @@ struct PendingDropFocus {
 /// How long a drop waits for its destination list before giving up focusing.
 const DROP_FOCUS_WINDOW: Duration = Duration::from_secs(5);
 
+/// One region's tab band in window coordinates; see
+/// [`TerminalView::window_tab_bands`].
+#[derive(Debug, Clone, Copy)]
+struct WindowTabBand {
+    workspace_id: WorkspaceId,
+    rect: Rect,
+    /// The band is the region's own bar, not a span of the titlebar.
+    lower: bool,
+}
+
 struct RegionBarData {
     /// The region this bar belongs to, keyed by its (server) workspace.
     workspace_id: WorkspaceId,
@@ -2949,13 +3299,14 @@ impl TerminalView {
     /// Runs before [`Self::capture_geometry`] so the same frame records where
     /// the window actually landed rather than where it started.
     fn apply_saved_position(&mut self, window: &Window) {
-        let Some(((x, y), state)) = self.restore.pending_position.take() else { return };
-        if monitor::apply_saved_position(window, x, y, state) {
-            self.restore.position_target = Some(((x, y), Instant::now()));
+        let PositionRestore::Pending((x, y), state) = self.restore.position else { return };
+        self.restore.position = if monitor::apply_saved_position(window, x, y, state) {
             tracing::info!(x, y, ?state, "moving the restored window back to its saved position");
+            PositionRestore::Moved((x, y), Instant::now())
         } else {
             tracing::debug!(x, y, "no X11 window to reposition; keeping WM placement");
-        }
+            PositionRestore::Done
+        };
     }
 
     /// Put a restored window back into the maximized or fullscreen state its
@@ -2970,14 +3321,14 @@ impl TerminalView {
     /// idempotent, so doing it after a move that already restored the state
     /// costs one ignored client message.
     fn apply_saved_window_state(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if let Some(state) = self.restore.pending_state.take() {
-            if monitor::assert_window_state(window, state) {
+        if let StateRestore::Pending(state) = self.restore.state {
+            self.restore.state = if monitor::assert_window_state(window, state) {
                 tracing::info!(?state, "asserting the restored window's saved state");
-                self.restore.state_target =
-                    Some(StateAssert { state, asked_at: Instant::now(), attempts: 1 });
+                StateRestore::Asserted(StateAssert { state, asked_at: Instant::now(), attempts: 1 })
             } else {
                 tracing::debug!(?state, "no X11 window state to assert; keeping what the WM chose");
-            }
+                StateRestore::Done
+            };
             return;
         }
         self.verify_restored_state(window, cx);
@@ -2997,7 +3348,8 @@ impl TerminalView {
     /// bounds the argument, and the give-up is logged so a refusing window
     /// manager is visible rather than silent.
     fn verify_restored_state(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(StateAssert { state, asked_at, attempts }) = self.restore.state_target else {
+        let StateRestore::Asserted(StateAssert { state, asked_at, attempts }) = self.restore.state
+        else {
             return;
         };
         if asked_at.elapsed() < RESTORE_DEBOUNCE {
@@ -3019,13 +3371,16 @@ impl TerminalView {
             return;
         }
         monitor::assert_window_state(window, state);
-        self.restore.state_target =
-            Some(StateAssert { state, asked_at: Instant::now(), attempts: attempts + 1 });
+        self.restore.state = StateRestore::Asserted(StateAssert {
+            state,
+            asked_at: Instant::now(),
+            attempts: attempts + 1,
+        });
     }
 
     /// Release deferred pane sizing on either an observed landing or bounded give-up.
     fn complete_restored_state(&mut self, observed: WindowState, cx: &mut Context<Self>) -> bool {
-        let Some(StateAssert { state, attempts, .. }) = self.restore.state_target else {
+        let StateRestore::Asserted(StateAssert { state, attempts, .. }) = self.restore.state else {
             return false;
         };
         if observed == state {
@@ -3040,7 +3395,7 @@ impl TerminalView {
         } else {
             return false;
         }
-        self.restore.state_target = None;
+        self.restore.state = StateRestore::Done;
         // A quiet cursor-hidden pane may have no other frame deadline.
         cx.notify();
         true
@@ -3144,11 +3499,13 @@ impl TerminalView {
     /// enforcing something real, and arguing with it is how a placement loop
     /// starts. It is logged instead, so the give-up is explicit.
     fn verify_restored_position(&mut self, window: &Window) {
-        let (want_x, want_y) = match self.restore.position_target {
-            Some((target, asked_at)) if asked_at.elapsed() >= RESTORE_DEBOUNCE => target,
+        let (want_x, want_y) = match self.restore.position {
+            PositionRestore::Moved(target, asked_at) if asked_at.elapsed() >= RESTORE_DEBOUNCE => {
+                target
+            }
             _ => return,
         };
-        self.restore.position_target = None;
+        self.restore.position = PositionRestore::Done;
         // The same root-relative reading capture persists: GPUI's cached
         // origin is raw `ConfigureNotify` data and can still hold a
         // frame-shifted value long after the window manager answered the move
@@ -3203,12 +3560,7 @@ impl TerminalView {
     /// the baseline, so a restore that landed on the wrong monitor leaves the
     /// record it was aiming at intact for the next start to try again from.
     fn capture_geometry(&mut self, window: &Window, cx: &App) {
-        let settled = self.restore.placement.settled(
-            self.restore.pending_position.is_some()
-                || self.restore.position_target.is_some()
-                || self.restore.pending_state.is_some()
-                || self.restore.state_target.is_some(),
-        );
+        let settled = self.restore.placement_settled();
         // RandR connector name where available; GPUI's X11 display uuid is a
         // nil placeholder and must never be persisted (see `monitor`).
         let monitor = monitor::persisted_monitor_name(window, cx);
@@ -3250,14 +3602,8 @@ impl TerminalView {
         if self.shared.remote_target.is_some() {
             return;
         }
-        let (board_pins, lane_pins, board_heights, board_text_scale) = self
-            .shared
-            .beads_boards
-            .lock()
-            .map(|boards| {
-                (boards.pinned(), boards.lane_pinned(), boards.heights(), boards.text_scale_steps())
-            })
-            .unwrap_or_default();
+        let board_furniture =
+            self.shared.beads_boards.lock().map(|boards| boards.furniture()).unwrap_or_default();
         let geometry = geometry_from_bounds(
             monitor::window_origin_is_exposed(window).then_some(bounds.origin),
             bounds.size,
@@ -3274,15 +3620,11 @@ impl TerminalView {
         // brings the new level through the same equality check that arms the
         // debounce for a move or a resize, and there is no second write path.
         .at_zoom(self.zoom.level())
-        // Pinned boards ride the same capture as the zoom level: a pin is
-        // per-window state the user chose, and the record is the only place it
-        // survives a quit.
-        .with_pinned_boards(board_pins)
-        // Pinned lanes, non-default heights, and text scale ride the same
-        // capture: all are board furniture restored with this window.
-        .with_pinned_lanes(lane_pins)
-        .with_board_heights(board_heights)
-        .at_board_text_scale(board_text_scale);
+        // Board furniture (pins, pinned lanes, non-default heights, text
+        // scale) rides the same capture as the zoom level: it is per-window
+        // state the user chose, and the record is the only place it survives
+        // a quit.
+        .with_boards(board_furniture);
         if !geometry_size_is_sane(&geometry) || self.restore.geometry.as_ref() == Some(&geometry) {
             return;
         }
@@ -3369,6 +3711,13 @@ impl TerminalView {
         crate::terminal_element::set_retained_gpu_bases(
             config.config().config.appearance.retained_gpu_bases,
         );
+        // Before the first pane is minted in the common case, and applied to
+        // any the reader already minted otherwise.
+        apply_scrollback_capacity(
+            &shared.panes,
+            &shared.prompt_marks,
+            &config.config().config.terminal,
+        );
         shared.process_shutdown.register_view();
         let bounds_observer = Self::start_geometry_tracking(window, cx);
         let activation_observer = cx.observe_window_activation(window, TerminalView::on_activation);
@@ -3377,8 +3726,14 @@ impl TerminalView {
         let notifications = Self::start_notifications(&shared, &config, window, cx);
         let drivers =
             Self::start_drivers(Arc::clone(&shared.generation), config.signal(), window, cx);
-        let (chrome, status_colors, terminal_colors, scrollbar_style) =
-            Self::theme_palettes(&config, shared.remote_target.is_some());
+        let ThemePalettes {
+            chrome,
+            status_colors,
+            terminal_colors,
+            scrollbar_style,
+            prompt_colors,
+            highlight_colors,
+        } = Self::theme_palettes(&config, shared.remote_target.is_some());
         let opacity = clamp_opacity(config.opacity());
         let beads_colors = BeadsBoardColors::from_theme(
             &config.config().theme.chrome,
@@ -3389,11 +3744,8 @@ impl TerminalView {
             cx.new(|ctx| BeadsEditor::new(Arc::clone(&shared.beads_panels), window, ctx));
         let (zoom, mut font) = Self::opening_font(&config, &seed, shared.remote_target.as_deref());
         font.resolve_family(cx);
-        let stats_config = config.config().config.terminal.status_bar_stats.clone();
+        let settings = TerminalSettings::from_config(&config);
         let terminal = &config.config().config.terminal;
-        let smart_selection = compile_smart_selection(&terminal.smart_selection);
-        let context_thresholds = terminal.ai_session.context_thresholds.clone();
-        let prompt_bar = terminal.prompt_bar.clone();
         let appearance = &config.config().config.appearance;
         let tab_bar_height = window_chrome::tab_bar_height(appearance);
         let status_bar_height = appearance.status_bar_height;
@@ -3403,6 +3755,7 @@ impl TerminalView {
             titlebar.update(cx, |bar, _| bar.set_remote_host(&target.label));
         }
         let painted_tabs = titlebar.read(cx).painted_tabs();
+        let geometry = PaneGeometry::new(seed.terminal_size, shared.geometry.clone());
         Self {
             shared,
             sink,
@@ -3412,30 +3765,20 @@ impl TerminalView {
             status_colors,
             beads_colors,
             beads_editor,
-            stats_config,
-            toasts: Vec::new(),
-            toast_seq: 0,
+            settings,
+            toasts: Toasts::default(),
             font,
             zoom,
-            smart_selection,
             split_scroll: SplitScrollState::new(),
-            pane_bounds: HashMap::new(),
+            geometry,
             scrollbars: ScrollbarSurfaces::new(scrollbar_style),
-            grid_area: GridBounds::default(),
-            published_grid_area: None,
-            prompt_colors: PromptBarColors::from(&chrome),
-            context_thresholds,
-            prompt_bar,
+            prompt_colors,
             shell: PaneShell::new(chrome.accent, cx),
-            pane_sizes: HashMap::new(),
             image_cache: Rc::new(RefCell::new(GpuiImageCache::new())),
             pane_content_views: HashMap::new(),
-            render_frames: None,
-            render_focused_session: None,
             last_chrome_frame: Instant::now(),
             visible_ai_sessions: HashMap::new(),
             ai_borders: HashMap::new(),
-            focused_pane_size: seed.terminal_size,
             reported_trees: VecDeque::new(),
             titlebar,
             tab_bar_height,
@@ -3447,6 +3790,7 @@ impl TerminalView {
             // next redraw so the tab row always mirrors live server state.
             rendered_tabs: TabSessions::new(),
             tab_projects: HashMap::new(),
+            placed_tabs: HashSet::new(),
             project_revision: None,
             project_badges: HashMap::new(),
             project_selections: HashSet::new(),
@@ -3472,7 +3816,7 @@ impl TerminalView {
             workspace_drag_probe: DragProbe::from_env(),
             terminal_colors,
             opacity,
-            highlight_colors: MatchHighlightColors::from_chrome(&chrome),
+            highlight_colors,
             settings_window: None,
             command_palette: None,
             find_overlay: None,
@@ -3482,30 +3826,22 @@ impl TerminalView {
             context_menu: None,
             dialog: None,
             disconnect_dialog: None,
-            update_dialog_kind: None,
-            pending_osc8_open: None,
             link_feedback: LinkFeedback::default(),
             osc8_hover: Osc8Hover::default(),
-            pending_lan_approval: None,
-            pending_agent_prompt: None,
             clipboard: ClipboardSurfaces::new(gate),
             pointer: PointerState::default(),
             annotation_demo: AnnotationDemo::Default,
+            test_seam_chords: TestSeamChords::from_env(),
             visible_beads_boards: Vec::new(),
             beads_strip_views: HashMap::new(),
             beads_panel_views: HashMap::new(),
-            flow_node_controls: HashMap::new(),
-            lane_tab_focus: HashMap::new(),
-            flow_band_focus: HashMap::new(),
-            flow_focused_node: HashMap::new(),
-            row_focus: HashMap::new(),
+            board_focus: BoardFocus::default(),
             ci_regions: Vec::new(),
             ci_action_focus: HashMap::new(),
             jump_button_focus: HashMap::new(),
             x11_focus,
-            swallowed_suspend_z: false,
+            keys: KeyRouting::default(),
             mirrors: Vec::new(),
-            paste_target: None,
             ime: Self::start_ime(cx),
             bell,
             notifications,
@@ -3531,10 +3867,7 @@ impl TerminalView {
     }
 
     /// Tint the continuous ground around remote panes, never the terminal palette.
-    fn theme_palettes(
-        config: &ConfigRuntime,
-        remote: bool,
-    ) -> (ChromeColors, StatusBarColors, GridPalette, ScrollbarStyle) {
+    fn theme_palettes(config: &ConfigRuntime, remote: bool) -> ThemePalettes {
         let theme = &config.config().theme;
         let mut chrome = config.config().chrome;
         if remote {
@@ -3543,12 +3876,14 @@ impl TerminalView {
             chrome.tab_bar_bg = [ground.r, ground.g, ground.b, ground.a];
             chrome.status_bar_bg = chrome.tab_bar_bg;
         }
-        (
+        ThemePalettes {
             chrome,
-            StatusBarColors::from_theme(&chrome, &theme.ansi_colors),
-            GridPalette::from_theme(theme),
-            ScrollbarStyle::from_theme(theme),
-        )
+            status_colors: StatusBarColors::from_theme(&chrome, &theme.ansi_colors),
+            terminal_colors: GridPalette::from_theme(theme),
+            scrollbar_style: ScrollbarStyle::from_theme(theme),
+            prompt_colors: PromptBarColors::from(&chrome),
+            highlight_colors: MatchHighlightColors::from_chrome(&chrome),
+        }
     }
 
     /// Create the spec-011 paste gate and subscribe to its decisions.
@@ -3588,21 +3923,43 @@ impl TerminalView {
     /// method already decided what characters the user meant, so it is written
     /// through the ordinary `KeyInput` path as UTF-8, exactly as the winit
     /// client's `Ime::Commit` arm did.
+    ///
+    /// The text goes to whoever [`Self::keyboard_owner`] names: a query field
+    /// takes it as typed text, and a surface with no text field drops it
+    /// rather than letting it through to the shell underneath.
     fn commit_ime_text(&mut self, text: String, cx: &mut Context<Self>) {
-        if text.is_empty() || self.remote_recovering() || self.window_displaced() {
+        if text.is_empty() {
             return;
         }
-        if let Some(palette) = &self.command_palette {
-            palette.update(cx, |view, ctx| view.push_str(&text, ctx));
-            return;
-        }
-        if self.remote_connect.is_active() {
-            self.remote_connect.append_manual(&text);
-            cx.notify();
-            return;
-        }
-        if self.disconnect_dialog.is_some() {
-            return;
+        match self.keyboard_owner() {
+            KeyboardOwner::Terminal => {}
+            KeyboardOwner::Palette => {
+                if let Some(palette) = &self.command_palette {
+                    palette.update(cx, |view, ctx| view.push_str(&text, ctx));
+                }
+                return;
+            }
+            KeyboardOwner::RemotePicker => {
+                self.remote_connect.append_manual(&text);
+                cx.notify();
+                return;
+            }
+            KeyboardOwner::Find => {
+                if let Some(overlay) = &self.find_overlay {
+                    overlay.update(cx, |view, ctx| view.push_str(&text, ctx));
+                }
+                return;
+            }
+            owner @ (KeyboardOwner::DisconnectDialog
+            | KeyboardOwner::Reconnect
+            | KeyboardOwner::Passive
+            | KeyboardOwner::Displaced
+            | KeyboardOwner::SharePrompt
+            | KeyboardOwner::Dialog
+            | KeyboardOwner::Vi) => {
+                tracing::debug!(?owner, "dropped IME text: the keyboard owner takes no text");
+                return;
+            }
         }
         // Only the size is logged: composed text is user input from the OS
         // input method and must never reach a log line, the same rule the
@@ -3623,14 +3980,25 @@ impl TerminalView {
     /// composition begun after the shell moved the cursor still lands on the
     /// right line, and one already under way stays pinned while output scrolls
     /// underneath it.
-    fn sync_ime(&mut self, cx: &mut Context<Self>) -> ImePaint {
+    fn sync_ime(&mut self, frame: &FrameSnapshot, cx: &mut Context<Self>) -> ImePaint {
         // Read off the published projection rather than the grid: this runs on
         // every paint, and a paint must never queue behind a VTE parse.
-        let placement = self
-            .focused_session()
-            .and_then(|session_id| self.pane_frame(session_id))
-            .map(|frame| frame.cursor);
+        let focused = frame.focused_frame();
+        let placement = focused.map(|focused| focused.cursor);
+        let evictions = focused.map(|focused| focused.evictions);
+        // A composition belongs to the owner it started under: a dialog or the
+        // find field opening mid-composition must not leave it painted at the
+        // shell cursor.
+        let owner_changed = self.keyboard_owner_changed();
         let preedit = self.ime.update(cx, |ime, _| {
+            if owner_changed {
+                ime.clear();
+            }
+            // Rows the full ring evicted since the last frame moved every
+            // absolute row; a composition in flight follows its own.
+            if let Some(evictions) = evictions {
+                ime.settle_evictions(evictions.grid, evictions.rows);
+            }
             if let Some(placement) = placement {
                 ime.set_anchor(placement.abs_row, placement.col);
             }
@@ -3852,6 +4220,16 @@ impl TerminalView {
             return;
         };
         self.apply_config_reload(plan, cx);
+        self.show_config_notice(cx);
+    }
+
+    /// Toast what the config runtime has for the user: that `config.toml` was
+    /// not loaded and fail-closed settings are in force, or that it loads
+    /// again.
+    fn show_config_notice(&mut self, cx: &mut Context<Self>) {
+        if let Some(notice) = self.config.take_notice() {
+            self.push_toast(notice, cx);
+        }
     }
 
     /// Reapply one reload plan: theme-derived palettes, grid font metrics,
@@ -3870,10 +4248,14 @@ impl TerminalView {
             self.config.config().config.appearance.retained_gpu_bases,
         );
         if plan.theme_changed() {
-            (self.chrome, self.status_colors, self.terminal_colors, self.scrollbars.style) =
-                Self::theme_palettes(&self.config, self.shared.remote_target.is_some());
-            self.prompt_colors = PromptBarColors::from(&self.chrome);
-            self.highlight_colors = MatchHighlightColors::from_chrome(&self.chrome);
+            ThemePalettes {
+                chrome: self.chrome,
+                status_colors: self.status_colors,
+                terminal_colors: self.terminal_colors,
+                scrollbar_style: self.scrollbars.style,
+                prompt_colors: self.prompt_colors,
+                highlight_colors: self.highlight_colors,
+            } = Self::theme_palettes(&self.config, self.shared.remote_target.is_some());
             self.rebuild_beads_colors();
             self.push_tab_bar_colors(cx);
             // Open overlays captured the old palette when they were built; drop
@@ -3900,10 +4282,8 @@ impl TerminalView {
         // Status-bar stat selection and the prompt-bar toggles are cheap to swap
         // and have no plan flag.
         let terminal = &self.config.config().config.terminal;
-        self.stats_config = terminal.status_bar_stats.clone();
-        self.context_thresholds = terminal.ai_session.context_thresholds.clone();
-        self.prompt_bar = terminal.prompt_bar.clone();
-        self.smart_selection = compile_smart_selection(&terminal.smart_selection);
+        apply_scrollback_capacity(&self.shared.panes, &self.shared.prompt_marks, terminal);
+        self.settings = TerminalSettings::from_config(&self.config);
         if let Ok(mut ai) = self.shared.ai.lock() {
             ai.tracker.reconfigure(terminal.ai_session.ai_states.clone());
         }
@@ -3923,10 +4303,12 @@ impl TerminalView {
             overlay.update(cx, |overlay, ctx| overlay.set_cursor_blink(cursor_blink, ctx));
         }
 
-        // Tell the server to re-read the same file so its own live surfaces
-        // (clipboard policy, env store, remote/share listeners) follow.
-        if let Err(error) = self.sink.config_reloaded() {
-            tracing::warn!(%error, "ConfigReloaded dropped: IPC writer closed");
+        // The file this window just read is the one the server could not, and
+        // the announcement makes the server read it again. A file this window
+        // refused is not announced: the server would only read it too.
+        if plan.announces_to_server() {
+            announce_config_reload(&self.shared, &self.sink);
+            self.shared.clear_config_fallback();
         }
 
         tracing::info!(
@@ -3961,12 +4343,7 @@ impl TerminalView {
         if tab_changed {
             self.titlebar.update(cx, |bar, ctx| bar.set_height(tab_bar_height, ctx));
         }
-        self.grid_area.set(None);
-        self.published_grid_area = None;
-        self.pane_sizes.clear();
-        for bounds in self.pane_bounds.values() {
-            bounds.set(None);
-        }
+        self.geometry.invalidate_all();
         tracing::info!(tab_bar_height, status_bar_height, "config reload: chrome geometry applied");
     }
 
@@ -4240,9 +4617,9 @@ impl TerminalView {
         let mut data = self.rendered_tabs.to_tab_data();
         let terminal = &self.config.config().config.terminal;
         let ansi = &self.config.config().theme.ansi_colors;
-        if let Ok(agent_activity) = self.shared.agent_activity.lock() {
+        if let Ok(connection) = self.shared.connection.lock() {
             for (tab, slot) in data.iter_mut().zip(self.rendered_tabs.addresses()) {
-                tab.agent_active = agent_activity.contains(&slot.session_id);
+                tab.agent_active = connection.agent_activity.contains(&slot.session_id);
             }
         }
         if let Ok(share) = self.shared.share.lock() {
@@ -4256,8 +4633,11 @@ impl TerminalView {
                     .tracker
                     .tab_indicator_color(slot.session_id, ansi, terminal)
                     .map(opaque_slot);
-                tab.context_suffix =
-                    tab_context_suffix_for(&ai.tracker, slot.session_id, &self.context_thresholds);
+                tab.context_suffix = tab_context_suffix_for(
+                    &ai.tracker,
+                    slot.session_id,
+                    &self.settings.context_thresholds,
+                );
             }
         }
         self.decorate_projects(&mut data, cx);
@@ -4388,9 +4768,10 @@ impl TerminalView {
     ///
     /// Every terminal-navigation surface — scrollback, vi/copy mode, the
     /// split-scroll pin, smart selection — acts on the pane the user is in,
-    /// and `active_session` names that pane's session by construction: both
-    /// [`Self::focus_pane_session`] and the reader's attach path re-point it
-    /// on every focus move. Returns `None` when no pane is attached yet.
+    /// and [`SessionFocus`] names that pane's session by construction:
+    /// [`Self::focus_pane_session`] re-points it on every focus move and the
+    /// reconcile pass settles the reader's attach into it. Returns `None`
+    /// when no pane is attached yet.
     fn with_focused_grid<R>(&self, edit: impl FnOnce(&mut DisplayOnlyTerminal) -> R) -> Option<R> {
         self.focused_pane()?.with_terminal(edit)
     }
@@ -4407,30 +4788,28 @@ impl TerminalView {
         Some(self.shared.panes.lock().ok()?.pane(session_id))
     }
 
-    /// The session the focused pane is showing.
+    /// The session keystrokes reach: the one the focused pane is showing.
+    ///
+    /// Always the live answer of [`SessionFocus`]. A frame paints against the
+    /// focus its [`FrameSnapshot`] captured instead.
     fn focused_session(&self) -> Option<SessionId> {
-        if self.render_frames.is_some() {
-            return self.render_focused_session;
-        }
-        *self.shared.active_session.lock().ok()?
+        self.shared.focus.current()
     }
 
-    /// The published render projection for one session's pane.
+    /// The live published render projection for one session's pane.
     ///
-    /// Every per-frame read goes through here rather than through the pane's
-    /// own lock: a paint must never queue behind a VTE parse.
+    /// Event handlers and ticks read here rather than through the pane's own
+    /// lock, so they never queue behind a VTE parse. A frame reads its
+    /// [`FrameSnapshot`] instead.
     fn pane_frame(&self, session_id: SessionId) -> Option<Arc<PaneFrame>> {
-        if let Some(frames) = &self.render_frames {
-            return frames.get(&session_id).cloned();
-        }
         self.shared.panes.lock().ok()?.frame(session_id)
     }
 
     /// Freeze one publication per placement before assembling any paint inputs.
     /// Missing panes remain missing for this render, even if output arrives mid-render.
-    fn capture_pane_frames(&mut self, cx: &App) {
+    fn capture_pane_frames(&mut self, cx: &App) -> FrameSnapshot {
         self.sync_split_scroll();
-        self.render_focused_session = self.shell.focused_session(cx);
+        let focused = self.shell.focused_session(cx);
         let viewport = self.pane_viewport();
         let placements = if viewport.width > 0.0 && viewport.height > 0.0 {
             self.shell.placements(viewport, self.tab_bar_height, cx)
@@ -4448,15 +4827,14 @@ impl TerminalView {
                 .chain(mirrored)
                 .collect();
         }
-        self.render_frames = Some(
-            placements
-                .into_iter()
-                .filter_map(|placement| {
-                    let session = placement.session_id?;
-                    Some((session, self.shared.panes.lock().ok()?.frame(session)?))
-                })
-                .collect(),
-        );
+        let frames = placements
+            .into_iter()
+            .filter_map(|placement| {
+                let session = placement.session_id?;
+                Some((session, self.pane_frame(session)?))
+            })
+            .collect();
+        FrameSnapshot { focused, frames }
     }
 
     /// Move the display viewport and repaint.
@@ -4549,10 +4927,13 @@ impl TerminalView {
         // advanced. Taking them the other way round here would be the one
         // inversion able to deadlock a jump against a firehosed pane.
         let jumped = pane.with_terminal(|terminal| {
-            let Ok(marks) = self.shared.prompt_marks.lock() else {
+            let Ok(mut marks) = self.shared.prompt_marks.lock() else {
                 tracing::warn!("prompt-mark mutex poisoned; dropping jump");
                 return None;
             };
+            // Rows the full ring evicted since the marks were recorded have
+            // moved every absolute row; the marks follow before they are read.
+            marks.settle_evictions(session_id, terminal.evictions());
             let viewport_top_abs = terminal.viewport_top_abs();
             let total = marks.marks(session_id).len();
             let Some(target) = pick(&marks, session_id, viewport_top_abs) else {
@@ -4674,10 +5055,10 @@ impl TerminalView {
     /// the initiating terminal's live bounds as its centering anchor.
     ///
     /// The cross-process singleton ([`scribe_client::settings::singleton`])
-    /// is deliberately not consulted here. It is the `--settings` launch path's
-    /// guard, and its primary holds an exclusive `flock` for the whole window
-    /// lifetime, so acquiring it from the terminal window would park the live
-    /// shell on a lock rather than answer a keystroke.
+    /// is deliberately not consulted here. It belongs to the standalone
+    /// `--settings` process, which binds and serves `settings.sock`; a window
+    /// opened from a terminal neither binds nor serves it, and this handle
+    /// already answers a second request without a socket round trip.
     fn open_or_focus_settings(
         &mut self,
         anchor: Option<SettingsWindowAnchor>,
@@ -4812,18 +5193,16 @@ impl TerminalView {
     fn move_tab_to_new_window(&mut self, cx: &mut Context<Self>) {
         let Some(source) = self.focused_tab_address(cx) else { return };
         if self.rendered_tabs.addresses().count() <= 1 {
-            set_status(
-                &self.shared.status,
+            log_window_status(
                 &self.shared.generation,
-                "This is the window's only tab; it already has its own window".to_owned(),
+                "This is the window's only tab; it already has its own window",
             );
             return;
         }
         let Some(geometry) = self.restore.geometry.as_ref() else {
-            set_status(
-                &self.shared.status,
+            log_window_status(
                 &self.shared.generation,
-                "Tab move is unavailable until window geometry is ready".to_owned(),
+                "Tab move is unavailable until window geometry is ready",
             );
             return;
         };
@@ -4884,10 +5263,9 @@ impl TerminalView {
                 self.focus_pane_session(cx);
                 self.after_layout_change(cx);
             }
-            Ok(false) => set_status(
-                &self.shared.status,
+            Ok(false) => log_window_status(
                 &self.shared.generation,
-                workspace_move_no_neighbor_message(direction).to_owned(),
+                workspace_move_no_neighbor_message(direction),
             ),
             Err(error) => tracing::warn!(%error, ?direction, "workspace palette move refused"),
         }
@@ -4896,10 +5274,9 @@ impl TerminalView {
     /// Start a correlated tear-out for the workspace holding focus.
     fn move_workspace_to_new_window(&mut self, cx: &mut Context<Self>) {
         let Some(geometry) = self.restore.geometry.as_ref() else {
-            set_status(
-                &self.shared.status,
+            log_window_status(
                 &self.shared.generation,
-                "Workspace move is unavailable until window geometry is ready".to_owned(),
+                "Workspace move is unavailable until window geometry is ready",
             );
             return;
         };
@@ -5038,7 +5415,9 @@ impl TerminalView {
     fn probe_picker_windows(host: String, port: u16, cx: &mut Context<Self>) -> Task<()> {
         let (pending_tx, mut pending_rx) = unbounded_channel();
         let probe = gpui_tokio::Tokio::spawn(cx, async move {
-            // Allow the host's two-minute device approval hold, but bound silent peers.
+            // An outer bound on the whole probe, wide enough for the host's
+            // two-minute approval hold. The handshake inside has the tighter
+            // preamble and approval limits a window's own dial uses.
             tokio::time::timeout(
                 Duration::from_secs(150),
                 probe_picker_windows(host, port, pending_tx),
@@ -5396,67 +5775,73 @@ impl TerminalView {
             return;
         }
         let scheme = url_detect::extract_scheme(&uri).unwrap_or_default();
-        self.pending_osc8_open = Some(PendingOsc8Open { uri: uri.clone(), origin });
-        self.open_dialog(AnyDialog::DisallowedScheme(DisallowedSchemeDialog::new(uri, scheme)), cx);
+        let reply = ModalReply::Osc8(PendingOsc8Open { uri: uri.clone(), origin });
+        let dialog = AnyDialog::DisallowedScheme(DisallowedSchemeDialog::new(uri, scheme));
+        self.open_dialog(dialog, reply, cx);
     }
 
-    /// Route a resolved modal choice.
+    /// Route a resolved modal choice together with what that modal's answer
+    /// was owed to.
     ///
-    /// Four outcomes have a live consumer: an update decision goes to
-    /// [`Self::route_update_action`], a close decision to
-    /// [`Self::route_close_action`], a LAN device-approval decision to
-    /// [`Self::route_lan_approval_action`], and a disallowed-scheme "Open
+    /// An update decision goes to [`Self::route_update_action`], a close
+    /// decision to [`Self::route_close_action`], a LAN device-approval decision
+    /// to [`Self::route_lan_approval_action`], and a disallowed-scheme "Open
     /// Anyway" activates the parked URI without the allowlist guard. The paste
-    /// and clipboard modals answer server prompts and are wired with those
-    /// surfaces; Escape / backdrop resolves to each modal's safe action, which
-    /// for the close dialog is Cancel and therefore a deliberate no-op — but for
-    /// the approval prompt is an explicit Decline that still has to reach the
-    /// server, because a peer is being held open waiting for it.
-    fn route_dialog_outcome(&mut self, outcome: DialogOutcome, cx: &mut Context<Self>) {
-        if self.dismiss_retired_consent(cx) {
+    /// modal resumes or drops the bytes the gate holds, and the clipboard and
+    /// agent-consent modals answer server prompts. Escape / backdrop resolves
+    /// to each modal's safe action, which for the close dialog is Cancel and
+    /// therefore a deliberate no-op — but for a server-held prompt is an
+    /// explicit Decline that still has to reach the server, because something
+    /// is being held open waiting for it.
+    fn route_dialog_outcome(
+        &mut self,
+        outcome: DialogOutcome,
+        reply: ModalReply,
+        cx: &mut Context<Self>,
+    ) {
+        // The choice was made on a consent modal whose connection has since
+        // been replaced: the new connection never asked, so nothing is sent.
+        if self.take_retired_consent() && reply.is_consent() {
             return;
         }
-        // Four consumers read state the dialog parked on the view, so take the
-        // pending URI, the pending approval id and the pending clipboard prompt
-        // up front and clear the update kind only once the update route (which
-        // reads it) has run.
-        let pending = self.pending_osc8_open.take();
-        let approval = self.pending_lan_approval.take();
-        let clipboard_prompt = self.clipboard.pending_prompt.take();
-        let agent_prompt = self.pending_agent_prompt.take();
-        match outcome {
-            DialogOutcome::Update(action) => self.route_update_action(action),
-            DialogOutcome::Close(action) => self.route_close_action(action),
-            DialogOutcome::LanApproval(action) => {
-                self.route_lan_approval_action(approval, action);
+        match (outcome, reply) {
+            (DialogOutcome::Update(action), ModalReply::Update(kind)) => {
+                self.route_update_action(kind, action);
             }
-            DialogOutcome::DisallowedScheme(DisallowedSchemeAction::OpenAnyway) => {
-                self.open_pending_osc8(pending, cx);
+            (DialogOutcome::Close(action), _) => self.route_close_action(action),
+            (DialogOutcome::LanApproval(action), ModalReply::LanApproval(request_id)) => {
+                self.route_lan_approval_action(request_id, action);
             }
+            (
+                DialogOutcome::DisallowedScheme(DisallowedSchemeAction::OpenAnyway),
+                ModalReply::Osc8(pending),
+            ) => self.open_pending_osc8(pending, cx),
             // The gate still holds the exact bytes, so confirming resumes on
             // them rather than on anything re-read from the clipboard since.
-            DialogOutcome::Paste(PasteConfirmationAction::Paste) => {
+            (DialogOutcome::Paste(PasteConfirmationAction::Paste), _) => {
                 self.clipboard.gate.update(cx, PasteGate::confirm);
             }
-            DialogOutcome::Paste(PasteConfirmationAction::Cancel) => {
+            (DialogOutcome::Paste(PasteConfirmationAction::Cancel), _) => {
                 tracing::info!("paste dropped at the confirmation");
-                self.paste_target = None;
                 self.clipboard.gate.update(cx, |gate, _| gate.cancel());
             }
-            DialogOutcome::Clipboard(action) => {
-                self.answer_clipboard_prompt(clipboard_prompt, action);
+            (DialogOutcome::Clipboard(action), ModalReply::Clipboard(prompt)) => {
+                self.answer_clipboard_prompt(&prompt, action);
             }
-            DialogOutcome::AgentConsent(decision) => {
-                self.answer_agent_prompt(agent_prompt, decision);
+            (DialogOutcome::AgentConsent(decision), ModalReply::AgentConsent(id, capability)) => {
+                self.answer_agent_prompt((id, capability), decision);
             }
-            DialogOutcome::DisallowedScheme(_) => {}
+            (DialogOutcome::DisallowedScheme(_), _) => {}
+            // A dialog raised without the reply its kind answers with: only
+            // the visual-test seam's clipboard dialog does that on purpose.
+            (unmatched, _) => {
+                tracing::warn!(outcome = ?unmatched, "dialog answered with nothing pending for it");
+            }
         }
-        // The dialog is gone either way, so its kind must not outlive it.
-        self.update_dialog_kind = None;
     }
 
-    fn open_pending_osc8(&mut self, pending: Option<PendingOsc8Open>, cx: &mut Context<Self>) {
-        let Some(PendingOsc8Open { uri, origin }) = pending else { return };
+    fn open_pending_osc8(&mut self, pending: PendingOsc8Open, cx: &mut Context<Self>) {
+        let PendingOsc8Open { uri, origin } = pending;
         match origin {
             Osc8ActivationOrigin::FireAndForget => url_detect::open_uri_unguarded(&uri),
             Osc8ActivationOrigin::Observed { pane, anchor } => {
@@ -5491,17 +5876,12 @@ impl TerminalView {
     /// never whether it leaves — and each timer removes only its own id, so a
     /// newer toast can never be taken down by an older toast's expiry.
     fn push_toast(&mut self, message: String, cx: &mut Context<Self>) {
-        self.toast_seq += 1;
-        let id = self.toast_seq;
-        self.toasts.push((id, message));
-        if self.toasts.len() > MAX_TOASTS {
-            self.toasts.remove(0);
-        }
+        let id = self.toasts.push(message);
         cx.notify();
         cx.spawn(async move |view, app| {
             app.background_executor().timer(TOAST_TTL).await;
             view.update(app, |view, ctx| {
-                view.toasts.retain(|(toast_id, _)| *toast_id != id);
+                view.toasts.expire(id);
                 ctx.notify();
             })
             .ok();
@@ -5513,7 +5893,7 @@ impl TerminalView {
     /// bottom-right, above panes and dividers. One status node announces the
     /// newest message; the chips themselves stay decorative.
     fn render_toasts(&self) -> Option<gpui::AnyElement> {
-        let newest = self.toasts.last()?.1.clone();
+        let newest = self.toasts.iter().last()?.1.clone();
         let bg = scribe_client::tab_bar::srgba(self.chrome.tab_bar_active_bg);
         let text = scribe_client::tab_bar::srgba(self.chrome.tab_text);
         let border = surface(self.chrome.divider, 1.0);
@@ -5589,11 +5969,7 @@ impl TerminalView {
     /// all. Copying from a plain shell pane is never rewritten.
     fn copy_text_options(&self) -> CopyTextOptions {
         let ai_session_active = self
-            .shared
-            .active_session
-            .lock()
-            .ok()
-            .and_then(|guard| *guard)
+            .focused_session()
             .and_then(|session_id| {
                 let ai = self.shared.ai.lock().ok()?;
                 ai.tracker.provider_for_session(session_id)
@@ -5642,7 +6018,9 @@ impl TerminalView {
         self.request_paste_into(text, None, cx);
     }
 
-    /// [`Self::request_paste`] aimed at `target`, held until the gate answers.
+    /// [`Self::request_paste`] aimed at `target`, which travels through the
+    /// gate with the bytes so a parked paste resumes into the session it was
+    /// confirmed for.
     fn request_paste_into(
         &mut self,
         text: &str,
@@ -5657,23 +6035,27 @@ impl TerminalView {
         let bracketed = pane
             .and_then(|pane| pane.try_read(|terminal| terminal.bracketed_paste()))
             .unwrap_or(false);
-        self.paste_target = target;
         self.clipboard.gate.update(cx, |gate, ctx| {
-            gate.request(text, bracketed, ctx);
+            gate.request(text, bracketed, target, ctx);
         });
     }
 
     /// Route the paste gate's decision: deliver now, or raise the confirmation.
     fn on_paste_gate_event(&mut self, event: PasteGateEvent, cx: &mut Context<Self>) {
         match event {
-            PasteGateEvent::Send { text, bracketed } => {
+            PasteGateEvent::Send { text, bracketed, target } => {
                 tracing::info!(bytes = text.len(), bracketed, "delivering a paste to the pane");
-                let target = self.paste_target.take();
                 self.deliver_paste(&text, bracketed, target);
             }
             PasteGateEvent::Confirm(parked) => {
                 tracing::info!(bytes = parked.text.len(), "paste parked behind the confirmation");
-                self.open_dialog(AnyDialog::Paste(PasteConfirmationDialog::new(parked)), cx);
+                let dialog = AnyDialog::Paste(PasteConfirmationDialog::new(parked));
+                if !self.open_dialog(dialog, ModalReply::Paste, cx) {
+                    // The confirmation could not be shown, so the bytes must
+                    // not stay parked with nothing on screen to resolve them.
+                    tracing::info!("paste dropped: a server-held prompt is waiting for an answer");
+                    self.clipboard.gate.update(cx, |gate, _| gate.cancel());
+                }
             }
         }
     }
@@ -5687,8 +6069,7 @@ impl TerminalView {
     /// ungated for the same reason. Bracketed-paste markers are honoured so an
     /// editor that asked for them still sees the drop as pasted text.
     fn handle_dropped_paths(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
-        let Some(session_id) = self.shared.active_session.lock().ok().and_then(|guard| *guard)
-        else {
+        let Some(session_id) = self.focused_session() else {
             tracing::debug!("a file was dropped on a window with no focused pane");
             return;
         };
@@ -5720,7 +6101,7 @@ impl TerminalView {
     /// server's `KeyInput` size limit accepts and wrapped in the DEC 2004
     /// markers when the application asked for them.
     fn deliver_paste(&self, text: &str, bracketed: bool, target: Option<SessionId>) {
-        let active = || self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let active = || self.focused_session();
         let Some(session_id) = target.or_else(active) else { return };
         match self.sink.atomic_paste(session_id, text) {
             Ok(true) => {
@@ -5772,8 +6153,7 @@ impl TerminalView {
             prompt.selection,
             prompt.preview.clone(),
         );
-        self.clipboard.pending_prompt = Some(prompt);
-        self.open_dialog(AnyDialog::Clipboard(dialog), cx);
+        self.open_dialog(AnyDialog::Clipboard(dialog), ModalReply::Clipboard(prompt), cx);
     }
 
     /// Perform one server-forwarded host clipboard job.
@@ -5817,17 +6197,11 @@ impl TerminalView {
     /// The reply is not optional: the server parked the PTY-side program's
     /// request and holds it until this `request_id` resolves, so a Deny —
     /// including the Esc / backdrop default — is sent just as deliberately as
-    /// an Allow. An `Always*` choice also persists the matching policy axis, so
-    /// the answer outlives this session exactly as it does in the winit client.
-    fn answer_clipboard_prompt(
-        &mut self,
-        prompt: Option<ClipboardPrompt>,
-        action: ClipboardDialogAction,
-    ) {
-        let Some(prompt) = prompt else {
-            tracing::warn!("clipboard prompt answered with no pending request");
-            return;
-        };
+    /// an Allow. An `Always*` choice in a local window also persists the
+    /// matching policy axis, so the answer outlives this session exactly as it
+    /// does in the winit client. In a remote window it is the host that keeps
+    /// it, for this device, and this machine's config is left alone.
+    fn answer_clipboard_prompt(&mut self, prompt: &ClipboardPrompt, action: ClipboardDialogAction) {
         let decision = action.decision();
         tracing::info!(
             request_id = prompt.request_id.0,
@@ -5835,7 +6209,12 @@ impl TerminalView {
             ?decision,
             "answering the OSC 52 confirmation prompt",
         );
-        clipboard::persist_policy_axis(prompt.op, decision);
+        let answered_in = if self.shared.remote_target.is_some() {
+            clipboard::AnsweredIn::RemoteWindow
+        } else {
+            clipboard::AnsweredIn::LocalWindow
+        };
+        clipboard::persist_policy_axis(prompt.op, decision, answered_in);
         let response = clipboard::prompt_response(prompt.request_id, decision);
         if let Err(error) = self.sink.clipboard_answer(response) {
             tracing::warn!(%error, "clipboard prompt response dropped: IPC writer closed");
@@ -5869,7 +6248,7 @@ impl TerminalView {
         // Only a press that actually began a selection may extend one: a
         // Ctrl+click that opened a link holds the button down over the grid too,
         // and dragging afterwards must not paint a selection nothing started.
-        if self.pointer.drag != GridDrag::Selecting {
+        if !matches!(self.pointer.drag, GridDrag::Selecting) {
             return;
         }
         let Some(bounds) = self.focused_grid_bounds() else {
@@ -5884,11 +6263,10 @@ impl TerminalView {
 
     /// Settle a selection drag: copy-on-select publishes the result to the
     /// system clipboard and, on Linux, the primary selection.
+    ///
+    /// [`Self::end_grid_gesture`] calls this once it has taken a
+    /// [`GridDrag::Selecting`] gesture that no other consumer claimed.
     fn finish_selection(&mut self, cx: &mut Context<Self>) {
-        if self.pointer.drag == GridDrag::Idle {
-            return;
-        }
-        self.pointer.drag = GridDrag::Idle;
         if !self.config.config().config.terminal.clipboard.copy_on_select {
             return;
         }
@@ -5902,17 +6280,6 @@ impl TerminalView {
         #[cfg(target_os = "linux")]
         clipboard::set_primary(&mut self.clipboard.handle, &raw, options);
         cx.notify();
-    }
-
-    /// The focused pane's selection projected onto the painted viewport.
-    ///
-    /// Served from the published projection, so the spans and the cells they
-    /// mark come out of the same grid state and neither read waits on a parse.
-    fn selection_spans(&self) -> Vec<SelectionSpan> {
-        self.focused_session()
-            .and_then(|session_id| self.pane_frame(session_id))
-            .map(|frame| frame.selection_spans.clone())
-            .unwrap_or_default()
     }
 
     // -----------------------------------------------------------------------
@@ -5941,14 +6308,14 @@ impl TerminalView {
 
     /// Where one pane painted its grid last frame.
     fn pane_grid_bounds(&self, session_id: SessionId) -> Option<Bounds<Pixels>> {
-        self.pane_bounds.get(&session_id)?.get()
+        self.geometry.pane_bounds.get(&session_id)?.get()
     }
 
     /// The sink a pane's grid canvas writes its rect into each frame. A pane
     /// with no session yet gets a throwaway cell nothing ever reads.
     fn pane_bounds_sink(&self, session_id: Option<SessionId>) -> GridBounds {
         session_id
-            .and_then(|session| self.pane_bounds.get(&session))
+            .and_then(|session| self.geometry.pane_bounds.get(&session))
             .map_or_else(GridBounds::default, Rc::clone)
     }
 
@@ -5965,7 +6332,8 @@ impl TerminalView {
     /// the focus. Panes never overlap, so the first rect that contains the
     /// point is the only one that can.
     fn pane_at(&self, position: Point<Pixels>) -> Option<SessionId> {
-        self.pane_bounds
+        self.geometry
+            .pane_bounds
             .iter()
             .find(|(_, sink)| sink.get().is_some_and(|rect| rect.contains(&position)))
             .map(|(session_id, _)| *session_id)
@@ -6003,8 +6371,13 @@ impl TerminalView {
 
     /// The same, addressed to a named pane: the wheel reports against whichever
     /// pane the pointer is over, which is not necessarily the focused one.
+    ///
+    /// A passive window sends none, as it sends no keys: the pointer passing
+    /// over a window that opened by itself is nobody using it, and to the
+    /// server input is what says whose clipboard the session's copies are for.
+    /// A press is not lost to this, since it ends the passive state first.
     fn send_pty_bytes_to(&self, session_id: SessionId, kind: &'static str, bytes: Vec<u8>) {
-        if bytes.is_empty() {
+        if bytes.is_empty() || self.passive_since.is_some() {
             return;
         }
         // The escaped payload is the scripted E2E's oracle: it is the only way
@@ -6042,45 +6415,91 @@ impl TerminalView {
         if bytes.is_empty() {
             return false;
         }
-        self.pointer.report_button = Some(event.button);
+        let session = self.focused_session();
+        if self.pointer.reported.session != session {
+            // Presses held for another pane end there before this one begins.
+            self.release_forwarded_buttons();
+            self.pointer.reported.session = session;
+        }
+        self.pointer.reported.held.retain(|held| *held != event.button);
+        self.pointer.reported.held.push(event.button);
+        self.pointer.reported.cell = Some((col, row));
         self.pointer.report_cell = Some((col, row));
         self.send_pty_bytes("press", bytes);
         true
     }
 
-    /// Forward a button release to a mouse-tracking application.
+    /// Forward a button release to the application its press was forwarded to.
     ///
-    /// A physical button-up always ends the forwarded press, even when the
-    /// release itself cannot be forwarded (the application turned tracking off
-    /// mid-drag, or Shift is held now) — otherwise the next pointer move would
-    /// report a phantom drag with a button the user is no longer holding.
-    fn forward_mouse_release(&mut self, event: &MouseUpEvent) -> bool {
-        if self.card_drag_owns_pointer() {
-            self.pointer.report_button = None;
-            self.pointer.report_cell = None;
-            return true;
-        }
-        let modes = self.focused_mouse_modes();
-        let was_forwarded = self.pointer.report_button.take().is_some();
-        self.pointer.report_cell = None;
-        if !modes.forwards_buttons(event.modifiers.shift) {
-            return false;
-        }
-        let Some((col, row)) = self.report_cell(event.position) else {
-            return was_forwarded;
+    /// Nothing is sent for a button whose press was not forwarded. A physical
+    /// button-up always ends the forwarded press, even when the release itself
+    /// cannot be forwarded (the application turned tracking off mid-drag, or
+    /// Shift is held now) — otherwise the next pointer move would report a
+    /// phantom drag with a button the user is no longer holding.
+    fn forward_mouse_release(&mut self, event: &MouseUpEvent) {
+        let reported = &mut self.pointer.reported;
+        let Some(index) = reported.held.iter().position(|held| *held == event.button) else {
+            return;
         };
+        reported.held.remove(index);
+        let last_cell = reported.cell;
+        if reported.held.is_empty() {
+            reported.cell = None;
+            self.pointer.report_cell = None;
+        }
+        let release = ForwardedRelease {
+            button: event.button,
+            position: Some(event.position),
+            modifiers: event.modifiers,
+            last_cell,
+        };
+        self.send_forwarded_release(&release);
+    }
+
+    /// End every forwarded press with no release event to go by: the button-up
+    /// was never delivered, or the window lost the pointer.
+    fn release_forwarded_buttons(&mut self) {
+        let last_cell = self.pointer.reported.cell.take();
+        self.pointer.report_cell = None;
+        for button in std::mem::take(&mut self.pointer.reported.held) {
+            let modifiers = gpui::Modifiers::default();
+            self.send_forwarded_release(&ForwardedRelease {
+                button,
+                position: None,
+                modifiers,
+                last_cell,
+            });
+        }
+    }
+
+    /// Report one forwarded button's release to the session its press went to.
+    ///
+    /// The release is reported at the cell under the pointer when that is in
+    /// the session's pane, and otherwise at the last cell the application was
+    /// told about (the button came up over a neighbour, a margin, an overlay,
+    /// or outside the grid band), so it never waits on a button that is no
+    /// longer held.
+    fn send_forwarded_release(&self, release: &ForwardedRelease) {
+        let Some(session) = self.pointer.reported.session else { return };
+        if self.card_drag_owns_pointer() {
+            return;
+        }
+        let modes = self.session_mouse_modes(session);
+        if !modes.forwards_buttons(release.modifiers.shift) {
+            return;
+        }
+        let under_pointer = release
+            .position
+            .and_then(|position| self.report_cell_in(self.pane_grid_bounds(session)?, position));
+        let Some((col, row)) = under_pointer.or(release.last_cell) else { return };
         let bytes = mouse_reporting::encode_mouse_release(
-            event.button,
+            release.button,
             col,
             row,
-            event.modifiers,
+            release.modifiers,
             modes.encoding,
         );
-        if bytes.is_empty() {
-            return was_forwarded;
-        }
-        self.send_pty_bytes("release", bytes);
-        true
+        self.send_pty_bytes_to(session, "release", bytes);
     }
 
     /// Forward pointer motion to a mouse-tracking application.
@@ -6099,7 +6518,10 @@ impl TerminalView {
         let Some(cell) = self.report_cell(event.position) else {
             return false;
         };
-        let held = self.pointer.report_button;
+        // A button held for another pane is not a drag in this one.
+        let reported = &self.pointer.reported;
+        let held =
+            reported.held.last().copied().filter(|_| reported.session == self.focused_session());
         if !mouse_reporting::should_report_mouse_motion(
             modes.motion(),
             held.is_some(),
@@ -6109,6 +6531,10 @@ impl TerminalView {
             return true;
         }
         self.pointer.report_cell = Some(cell);
+        if held.is_some() {
+            // A drag report to the session that holds the buttons.
+            self.pointer.reported.cell = Some(cell);
+        }
         let bytes = mouse_reporting::encode_mouse_motion(
             cell.0,
             cell.1,
@@ -6201,13 +6627,18 @@ impl TerminalView {
     /// instead of stacking two — the peer is held either way.
     fn poll_lan_approval(&mut self, cx: &mut Context<Self>) {
         // Answered on another window, or its hold ran out: the prompt comes
-        // down unanswered, since a decision now would decide nothing. The id
-        // guard keeps this from closing a different modal.
+        // down unanswered, since a decision now would decide nothing. Matching
+        // on what the open modal is answering keeps this from closing a
+        // different one.
         let withdrawn =
             self.shared.lan.lock().ok().and_then(|mut lan| lan.take_withdrawn_approval());
-        if withdrawn.is_some() && withdrawn == self.pending_lan_approval {
-            tracing::info!(request_id = ?withdrawn, "closing the withdrawn LAN approval prompt");
-            self.pending_lan_approval = None;
+        if let Some(request_id) = withdrawn
+            && matches!(
+                &self.dialog,
+                Some(OpenModal { reply: ModalReply::LanApproval(open), .. }) if *open == request_id
+            )
+        {
+            tracing::info!(request_id, "closing the withdrawn LAN approval prompt");
             self.dialog = None;
             cx.notify();
             return;
@@ -6220,9 +6651,8 @@ impl TerminalView {
             return;
         };
         let request_id = request.request_id();
-        self.pending_lan_approval = Some(request_id);
         tracing::info!(request_id, "raising the LAN device-approval prompt");
-        self.open_dialog(AnyDialog::LanApproval(request), cx);
+        self.open_dialog(AnyDialog::LanApproval(request), ModalReply::LanApproval(request_id), cx);
     }
 
     /// Raise the agent capability prompt the IPC reader parked, if any.
@@ -6257,21 +6687,24 @@ impl TerminalView {
             capability = ?pending.1,
             "raising the agent capability prompt",
         );
-        self.pending_agent_prompt = Some(pending);
-        self.open_dialog(AnyDialog::AgentConsent(prompt), cx);
+        let reply = ModalReply::AgentConsent(pending.0, pending.1);
+        self.open_dialog(AnyDialog::AgentConsent(prompt), reply, cx);
     }
 
     /// Close a consent modal the server withdrew, sending nothing.
     ///
     /// The prompt is gone server-side, so any decision would be fabricated
-    /// consent for a request that no longer exists. The id guard keeps this
-    /// from tearing down a different modal that opened over the consent one.
+    /// consent for a request that no longer exists. Matching on what the open
+    /// modal is answering keeps this from tearing down any other modal.
     fn close_withdrawn_agent_prompt(&mut self, prompt_id: PromptId, cx: &mut Context<Self>) {
-        if self.pending_agent_prompt.is_none_or(|(pending, _)| pending != prompt_id) {
+        let showing = matches!(
+            &self.dialog,
+            Some(OpenModal { reply: ModalReply::AgentConsent(open, _), .. }) if *open == prompt_id
+        );
+        if !showing {
             return;
         }
         tracing::info!(prompt_id = prompt_id.0, "closing the withdrawn agent capability prompt");
-        self.pending_agent_prompt = None;
         self.dialog = None;
         cx.notify();
     }
@@ -6286,17 +6719,13 @@ impl TerminalView {
     /// the OSC 52 prompt does.
     fn answer_agent_prompt(
         &mut self,
-        pending: Option<(PromptId, AgentCapability)>,
+        (prompt_id, capability): (PromptId, AgentCapability),
         decision: ClipboardDecision,
     ) {
         if let Ok(mut slot) = self.shared.agent_prompt.lock() {
             slot.displayed = None;
             slot.withdrawn = None;
         }
-        let Some((prompt_id, capability)) = pending else {
-            tracing::warn!("agent prompt answered with no pending request");
-            return;
-        };
         tracing::info!(
             prompt_id = prompt_id.0,
             ?capability,
@@ -6313,13 +6742,8 @@ impl TerminalView {
     ///
     /// The reply is not optional: the server holds the peer's connection open —
     /// revealing nothing — until this `request_id` is resolved, so Decline is
-    /// sent just as deliberately as Approve. A missing id means the prompt was
-    /// resolved twice, which the server treats as a harmless no-op anyway.
-    fn route_lan_approval_action(&mut self, request_id: Option<u64>, action: LanApprovalAction) {
-        let Some(request_id) = request_id else {
-            tracing::warn!("LAN approval answered with no pending request id");
-            return;
-        };
+    /// sent just as deliberately as Approve.
+    fn route_lan_approval_action(&mut self, request_id: u64, action: LanApprovalAction) {
         let approve = matches!(action, LanApprovalAction::Approve);
         tracing::info!(request_id, approve, "answering the LAN device-approval prompt");
         if let Err(error) = self.sink.lan_approval_decision(request_id, approve) {
@@ -6338,7 +6762,7 @@ impl TerminalView {
             }
         } else if self.dialog.is_none() {
             let count = self.shared.tabs.lock().map_or(0, |tabs| tabs.len());
-            self.open_dialog(AnyDialog::Close(CloseDialog::new(count)), cx);
+            self.open_dialog(AnyDialog::Close(CloseDialog::new(count)), ModalReply::Plain, cx);
         }
         false
     }
@@ -6427,7 +6851,7 @@ impl TerminalView {
     /// [`WindowLifecycle::focus_change`] collapses them into one gained/lost
     /// pair, dropping the report entirely when nothing actually moved.
     fn report_focus(&mut self) {
-        let session = self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let session = self.focused_session();
         let Ok(mut lifecycle) = self.shared.lifecycle.lock() else {
             return;
         };
@@ -6445,7 +6869,7 @@ impl TerminalView {
     /// gate, on the thread that owns the window.
     ///
     /// The gate's inputs are refreshed first because all three live outside it:
-    /// the focused pane is the shared `active_session` the reader and the tab
+    /// the focused pane is the shared [`SessionFocus`] the reader and the tab
     /// shortcuts both move, and an update in flight is the shared
     /// [`UpdateState`] — the winit client read `update_available.is_none()` at
     /// exactly this point. Refreshing them before the drain is what makes a
@@ -6462,7 +6886,7 @@ impl TerminalView {
         }
         let bells = std::mem::take(&mut *queued);
         drop(queued);
-        let focused = self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let focused = self.focused_session();
         let updating = self.shared.update.lock().is_ok_and(|update| update.version().is_some());
         self.bell.update(cx, |controller, ctx| {
             if let Some(session_id) = focused {
@@ -6473,6 +6897,27 @@ impl TerminalView {
                 controller.on_bell(session_id, ctx);
             }
         });
+    }
+
+    /// Raise every server error the IPC reader parked as a toast.
+    ///
+    /// These are the errors that name no create: input the server discarded
+    /// because a pane stopped reading, a paste over the size limit. Nothing
+    /// else in the window changes when one arrives, so without the toast the
+    /// only trace is a log line. A message whose toast is still up is not
+    /// stacked a second time.
+    fn poll_server_errors(&mut self, cx: &mut Context<Self>) {
+        let parked = self
+            .shared
+            .server_errors
+            .lock()
+            .map(|mut parked| std::mem::take(&mut *parked))
+            .unwrap_or_default();
+        for message in parked {
+            if !self.toasts.is_showing(&message) {
+                self.push_toast(message, cx);
+            }
+        }
     }
 
     /// Run every AI transition the IPC reader queued through the notification
@@ -6493,7 +6938,7 @@ impl TerminalView {
             }
             std::mem::take(&mut *queued)
         };
-        let focused_session = self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let focused_session = self.focused_session();
         let window_focused =
             self.shared.lifecycle.lock().is_ok_and(|lifecycle| lifecycle.window_active());
 
@@ -6712,6 +7157,7 @@ impl TerminalView {
             cx.notify();
         }
         self.poll_bells(cx);
+        self.poll_server_errors(cx);
         self.poll_notifications(cx);
         self.poll_notification_clicks(cx);
         self.poll_beads_writes(cx);
@@ -6750,6 +7196,9 @@ impl TerminalView {
     }
 
     fn poll_beads_writes(&mut self, cx: &mut Context<Self>) {
+        // Queued copies, requests and writes leave on this tick as well as on
+        // the next frame, for the same reason the toast below does.
+        self.flush_beads_outbox(cx);
         let mut board_refreshes = Vec::new();
         let expired = self.shared.beads_panels.lock().is_ok_and(|mut panels| {
             // A toast leaves on this tick, not on whatever repaints next: an
@@ -6823,10 +7272,9 @@ impl TerminalView {
         self.restore.siblings = 0;
         for window_id in siblings {
             if !self.open_restored_window(window_id, cx) {
-                set_status(
-                    &self.shared.status,
+                log_window_status(
                     &self.shared.generation,
-                    "A restored window could not open; restart Scribe to retry".to_owned(),
+                    "A restored window could not open; restart Scribe to retry",
                 );
             }
         }
@@ -6834,7 +7282,7 @@ impl TerminalView {
 
     fn poll_workspace_transfers(&mut self, cx: &mut Context<Self>) {
         let can_retry = self.shared.connected.load(Ordering::Acquire)
-            && self.shared.workspace_transfer.load(Ordering::Acquire);
+            && self.shared.caps().has(Cap::WorkspaceTransfer);
         let retry = self
             .shared
             .workspace_transfers
@@ -6844,9 +7292,8 @@ impl TerminalView {
         // A tab tear-out retries only over a connection that negotiated it: an
         // older server cannot decode `TransferTab`. Unsent, it stays due and
         // goes out once a capable connection answers.
-        let retry = retry.filter(|request| {
-            request.tab.is_none() || self.shared.tab_transfer.load(Ordering::Acquire)
-        });
+        let retry = retry
+            .filter(|request| request.tab.is_none() || self.shared.caps().has(Cap::TabTransfer));
         if let Some(request) = retry {
             self.send_workspace_transfer_request(request, "retry");
         }
@@ -6867,18 +7314,14 @@ impl TerminalView {
                 }
                 WorkspaceTransferOutcome::Open(target) => {
                     let opened = self.open_transferred_window(target, cx);
-                    set_status(
-                        &self.shared.status,
-                        &self.shared.generation,
-                        transferred_window_status(opened).to_owned(),
-                    );
+                    log_window_status(&self.shared.generation, transferred_window_status(opened));
                 }
             }
         }
     }
 
     fn show_workspace_transfer_feedback(&self, feedback: WorkspaceTransferFeedback) {
-        set_status(&self.shared.status, &self.shared.generation, feedback.message().to_owned());
+        log_window_status(&self.shared.generation, feedback.message());
     }
 
     fn send_workspace_transfer_request(
@@ -6939,22 +7382,24 @@ impl TerminalView {
     }
 
     fn chrome_redraw_interval(&self) -> Option<Duration> {
-        let live_prompt = self.prompt_bar.enabled
+        let live_prompt = self.settings.prompt_bar.enabled
             && self.shared.ai.lock().is_ok_and(|ai| {
-                self.pane_bounds.keys().filter_map(|session| ai.visible_prompts(*session)).any(
-                    |data| {
+                self.geometry
+                    .pane_bounds
+                    .keys()
+                    .filter_map(|session| ai.visible_prompts(*session))
+                    .any(|data| {
                         data.prompts.prompt_count > 0
                             && data.prompts.latest_prompt_at.is_some()
                             && data.prompts.latest_prompt_finished_at.is_none()
-                    },
-                )
+                    })
             });
         let live_ci =
             self.ci_regions.iter().any(|region| region.bands.iter().any(|band| band.live));
         if live_prompt || live_ci {
             return Some(Duration::from_secs(1));
         }
-        let stats = &self.stats_config;
+        let stats = &self.settings.stats;
         (stats.usage.compute.cpu || stats.usage.compute.gpu || stats.usage.memory || stats.network)
             .then_some(Duration::from_secs(2))
     }
@@ -6986,7 +7431,7 @@ impl TerminalView {
             .scrollbars
             .panes
             .iter()
-            .filter(|(session, _)| self.pane_bounds.contains_key(session))
+            .filter(|(session, _)| self.geometry.pane_bounds.contains_key(session))
             .filter_map(|(_, state)| state.borrow().redraw_delay(now))
             .min()
             .map(|delay| now + delay);
@@ -7034,6 +7479,7 @@ impl TerminalView {
                 self.adopt_assigned_geometry(window_id, cx);
             }
         }
+        self.retire_refused_bindings();
         self.sync_launch_bindings();
         // Prompt rows ride the snapshot's launch records, so a prompt-history
         // change is snapshot staleness exactly as a layout change is.
@@ -7067,10 +7513,7 @@ impl TerminalView {
         tracing::info!(%window_id, "adopting the assigned window's saved geometry");
         let level = geometry.zoom;
         if let Ok(mut boards) = self.shared.beads_boards.lock() {
-            boards.restore_pins(geometry.beads_pinned.iter().copied());
-            boards.restore_lane_pins(geometry.beads_lane_pinned.iter().copied());
-            boards.restore_heights(geometry.beads_heights.iter().copied());
-            boards.restore_text_scale_steps(geometry.beads_text_scale_steps);
+            boards.restore(&geometry.boards());
         }
         self.restore.adopt_geometry_record(geometry);
         // This process built its font before it knew which window it was
@@ -7087,6 +7530,89 @@ impl TerminalView {
         self.restore.geometry_dirty_since = None;
     }
 
+    /// Retire the launch bindings of creates the server refused by name, and
+    /// hand the refusals on to the shell.
+    ///
+    /// The reader has already failed whatever was waiting on the request.
+    /// What is left lives on this thread: the launch binding the request
+    /// queued, which would otherwise be handed to some later session, and the
+    /// pane it queued. The binding goes here, ahead of the binding sync and at
+    /// the top of the reconcile pass; the pane goes in
+    /// [`Self::retire_refused_panes`], which has to wait for the pass to apply
+    /// parked workspace metadata first.
+    fn retire_refused_bindings(&mut self) {
+        let refused = self.sink.take_refused_creates();
+        if refused.is_empty() {
+            return;
+        }
+        for launch_id in &refused {
+            drop(take_requested_binding(&mut self.restore.requested, Some(launch_id), false));
+        }
+        // The first shell's binding waits in its own slot until a session is live.
+        if let Ok(mut initial) = self.shared.initial_session.binding.lock()
+            && initial.as_ref().is_some_and(|binding| refused.contains(&binding.launch_id))
+        {
+            *initial = None;
+        }
+        self.shell.queue_refused_launches(refused);
+    }
+
+    /// Retire the panes that were waiting on creates the server refused.
+    ///
+    /// Left queued, such a pane would claim some later session, and during a
+    /// replay the tab roots would pair off against one answer fewer than the
+    /// panes do. Runs inside the reconcile pass, after parked workspace
+    /// metadata is applied and before any session is paired with a pane: a
+    /// workspace split asks for its workspace before it asks for its seed, so
+    /// by the time the seed's refusal is here the region is on the server's id
+    /// and can be closed there.
+    fn retire_refused_panes(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        for retired in self.shell.retire_refused_launches(cx) {
+            if let Some(pane) = retired.pane {
+                self.restore.restored_prompts.remove(&pane);
+            }
+            if let Some(workspace_id) = retired.closed_region {
+                self.close_workspace(workspace_id);
+            }
+            changed |= retired.changed;
+        }
+        if changed {
+            tracing::info!(
+                panes = self.shell.pane_count(cx),
+                regions = self.shell.region_count(cx),
+                "retired what a refused create had queued"
+            );
+            self.focus_pane_session(cx);
+        }
+        changed
+    }
+
+    /// Tell the shell which launch each live session answers, before a
+    /// reconcile pass pairs sessions with the panes and restored tabs that
+    /// wait for them.
+    ///
+    /// The reader records the id in the shared chrome metadata the moment a
+    /// `SessionCreated` names it, ahead of putting the session in the strip,
+    /// so a session visible here already has its report.
+    fn report_session_launches(&mut self) {
+        if !self.shell.awaits_sessions() {
+            return;
+        }
+        let Ok(tabs) = self.shared.tabs.lock() else { return };
+        let live = tabs.live_session_ids();
+        drop(tabs);
+        let Ok(metadata) = self.shared.chrome_metadata.lock() else { return };
+        let launches = live
+            .into_iter()
+            .filter_map(|session_id| {
+                Some((session_id, metadata.session(session_id)?.launch_id.clone()?))
+            })
+            .collect();
+        drop(metadata);
+        self.shell.set_launch_reports(launches, self.shared.names_answers());
+    }
+
     /// Reconcile one live session with its retained launch metadata.
     fn sync_launch_binding(&mut self, session_id: SessionId, retained: RetainedSessionMetadata) {
         let (ai, shell_tool, cwd, launch_id, cleared, resume) = retained;
@@ -7100,7 +7626,12 @@ impl TerminalView {
             return;
         }
 
-        let mut binding = self.restore.requested.pop_front().unwrap_or_else(|| {
+        let requested = take_requested_binding(
+            &mut self.restore.requested,
+            launch_id.as_deref(),
+            !self.shared.names_answers(),
+        );
+        let mut binding = requested.unwrap_or_else(|| {
             retained_session_binding(
                 retained_ai_ref(ai.as_ref()),
                 shell_tool,
@@ -7119,7 +7650,8 @@ impl TerminalView {
     /// A binding is what a snapshot's `LaunchRecord` is built from, so this is
     /// the thing that decides what a cold restart relaunches. Sessions this
     /// window asked for take the binding queued by the request that asked for
-    /// them, in the FIFO order the one ordered writer channel guarantees.
+    /// them: by the launch id the server reported, or for an older server in
+    /// the FIFO order the one ordered writer channel guarantees.
     /// Everything else (a reattach, a share join) is hydrated from the
     /// server-retained AI and CWD metadata already folded into shared chrome.
     /// Existing bindings are reconciled too, so each live `AiStateChanged` or
@@ -7219,13 +7751,13 @@ impl TerminalView {
             self.restore.mark_layout_dirty();
             return;
         }
-        if self.grid_area.get().is_none() {
+        if self.geometry.grid_area.get().is_none() {
             return;
         }
         let Some(snapshot) = self.restore.pending.take() else { return };
         let rebuilt = restore_replay::promote_pi_replay_launches(
             prepare_replay(&snapshot),
-            self.shared.pi_provider.load(Ordering::Acquire),
+            self.shared.caps().has(Cap::PiProvider),
         );
         let bindings: HashMap<PaneId, LaunchBinding> = rebuilt
             .panes
@@ -7260,7 +7792,7 @@ impl TerminalView {
             regions = self.shell.region_count(cx),
             "replaying a cold-restart snapshot"
         );
-        self.restore.replaying = !launches.is_empty();
+        self.restore.begin_replay(!launches.is_empty());
         for launch in &launches {
             self.dispatch_replay_launch(launch, bindings.get(&launch.pane_id), &sizes);
         }
@@ -7274,6 +7806,15 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Drop the binding a create queued when the request never left this
+    /// client, so it cannot be handed to a session some later request makes.
+    /// `None` is a request that queued none (a remote window's).
+    fn forget_requested_binding(&mut self, launch_id: Option<&str>) {
+        if let Some(launch_id) = launch_id {
+            drop(take_requested_binding(&mut self.restore.requested, Some(launch_id), false));
+        }
+    }
+
     /// Ask the server to re-create one restored pane's session.
     fn dispatch_replay_launch(
         &mut self,
@@ -7284,6 +7825,7 @@ impl TerminalView {
         // The binding is queued before the request goes out so the answering
         // `SessionCreated` re-adopts the pane's original launch id, which is
         // what keeps the next snapshot pointing at the same env envelope.
+        let queued = binding.map(|binding| binding.launch_id.clone());
         if let Some(binding) = binding {
             self.restore.requested.push_back(binding.clone());
         }
@@ -7311,7 +7853,11 @@ impl TerminalView {
                 rows = size.rows,
                 "requested a restored session"
             ),
-            Err(error) => tracing::warn!(%error, "restored session dropped: IPC writer closed"),
+            Err(error) => {
+                // The request never left, so nothing will answer its binding.
+                self.forget_requested_binding(queued.as_deref());
+                tracing::warn!(%error, "restored session dropped: IPC writer closed");
+            }
         }
     }
 
@@ -7373,8 +7919,13 @@ impl TerminalView {
             &SnapshotSources { tabs: &tabs, bindings: &self.restore.bindings, prompts: &prompts },
             cx,
         );
+        // A debounced flush is on the UI thread and is tried again, so it
+        // gives the index up almost at once when another window has it. The
+        // flush at quit is the last one, and waits.
+        let wait =
+            if self.process_shutdown_finished { IndexWait::Patient } else { IndexWait::Brief };
         if !snapshot.is_replayable() {
-            self.forget_restore_entry(window_id);
+            self.forget_restore_entry(window_id, wait);
             return;
         }
         // The per-window file is written before the index entry, so a failed
@@ -7383,8 +7934,15 @@ impl TerminalView {
             tracing::warn!(%error, "failed to persist the cold-restart snapshot");
             return;
         }
-        if let Err(error) = self.restore.store.upsert_index(window_id) {
-            tracing::warn!(%error, "failed to update the restore index");
+        match self.restore.store.upsert_index(window_id, wait) {
+            Ok(()) => {}
+            Err(scribe_client::window_state::StateError::LockBusy) => {
+                // Still stale, then: the next debounce writes it. The claimed
+                // snapshot is not retired until this window is in the index.
+                self.restore.mark_layout_dirty();
+                return;
+            }
+            Err(error) => tracing::warn!(%error, "failed to update the restore index"),
         }
         // Only now that a replacement snapshot is durably on disk may the
         // claimed pre-restart snapshot be retired; until this point it stayed
@@ -7393,7 +7951,7 @@ impl TerminalView {
             && claimed != window_id
         {
             tracing::info!(%claimed, "fresh snapshot written; retiring the claimed snapshot");
-            if let Err(error) = self.restore.store.remove_from_index(claimed) {
+            if let Err(error) = self.restore.store.remove_from_index(claimed, wait) {
                 tracing::warn!(%error, "failed to drop the claimed snapshot from the index");
             }
             self.restore.store.remove_window(claimed);
@@ -7401,8 +7959,8 @@ impl TerminalView {
     }
 
     /// Drop this window's snapshot and index entry.
-    fn forget_restore_entry(&self, window_id: WindowId) {
-        if let Err(error) = self.restore.store.remove_from_index(window_id) {
+    fn forget_restore_entry(&self, window_id: WindowId, wait: IndexWait) {
+        if let Err(error) = self.restore.store.remove_from_index(window_id, wait) {
             tracing::warn!(%error, "failed to remove the window from the restore index");
         }
         self.restore.store.remove_window(window_id);
@@ -7421,10 +7979,10 @@ impl TerminalView {
         // A deliberate exit also retires the claimed pre-restart snapshot:
         // the user is saying none of these panes should come back.
         if let Some(claimed) = self.restore.claimed_window.take() {
-            self.forget_restore_entry(claimed);
+            self.forget_restore_entry(claimed, IndexWait::Patient);
         }
         let Some(window_id) = self.restore.window_id else { return };
-        self.forget_restore_entry(window_id);
+        self.forget_restore_entry(window_id, IndexWait::Patient);
         if drop_geometry {
             self.restore.registry.remove(window_id);
         }
@@ -7468,7 +8026,19 @@ impl TerminalView {
     /// server's session list then rebuilds the window exactly as it does
     /// after an upgrade. A claim that loses to another machine displaces this
     /// client again, which re-raises the banner.
+    ///
+    /// A window that is gone from the host has nothing to take back, and the
+    /// banner says so: the same action closes it.
     fn reclaim_window(&mut self, cx: &mut Context<Self>) {
+        let gone =
+            self.shared.remote.lock().is_ok_and(|remote| {
+                remote.displaced().is_some_and(LostControlState::window_is_gone)
+            });
+        if gone {
+            tracing::info!("closing a remote window its host closed");
+            self.route_close_action(CloseAction::Disconnect);
+            return;
+        }
         let reclaimed = self.shared.remote.lock().ok().is_some_and(|mut remote| remote.reclaim());
         if !reclaimed {
             return;
@@ -7845,12 +8415,13 @@ impl TerminalView {
         // environment under the same id the next snapshot will point at.
         let binding = launch_binding_for(&launch, cwd.clone());
         let launch_id = binding.launch_id.clone();
-        if self.shared.remote_target.is_none() {
+        let queued = self.shared.remote_target.is_none().then(|| launch_id.clone());
+        if queued.is_some() {
             self.restore.requested.push_back(binding);
         }
         let session_launch = SessionLaunch {
             workspace_id,
-            size: self.focused_pane_size,
+            size: self.geometry.focused(),
             cwd,
             command: launch.command,
             ai_launch: launch.ai_launch,
@@ -7865,6 +8436,7 @@ impl TerminalView {
         match result {
             Ok(()) => true,
             Err(error) => {
+                self.forget_requested_binding(queued.as_deref());
                 tracing::warn!(%error, "new tab dropped: IPC writer closed");
                 false
             }
@@ -7913,8 +8485,7 @@ impl TerminalView {
     /// Launch Pi with the shared AI working-directory policy while preserving
     /// legacy shell-tool metadata for older servers.
     fn create_pi_tab(&mut self, cx: &App) {
-        let (ai_launch, shell_tool) =
-            pi_launch_metadata(self.shared.pi_provider.load(Ordering::Acquire));
+        let (ai_launch, shell_tool) = pi_launch_metadata(self.shared.caps().has(Cap::PiProvider));
         let cwd = self.ai_tab_cwd(cx);
         if let Some(tool) = shell_tool {
             self.create_shell_tool_tab(tool, cwd, cx);
@@ -8040,9 +8611,7 @@ impl TerminalView {
     /// server re-check the pane's working directory, so the status bar follows
     /// the switch instead of keeping the previous tab's chrome.
     fn attach(&mut self, session_id: SessionId, cx: &App) {
-        if let Ok(mut guard) = self.shared.active_session.lock() {
-            *guard = Some(session_id);
-        }
+        self.shared.focus.set_focused(Some(session_id));
         self.stream_session(session_id, cx);
     }
 
@@ -8068,9 +8637,7 @@ impl TerminalView {
             if let Err(error) = result {
                 tracing::warn!(%error, "restore attach dropped: IPC writer closed");
             }
-            if let Ok(mut deferred) = self.shared.deferred_grids.lock() {
-                deferred.push(session_id);
-            }
+            self.shared.geometry.defer([session_id]);
             return;
         }
         // The attach replay is the first frame the switched-to tab paints, so
@@ -8079,14 +8646,14 @@ impl TerminalView {
         // row count even when both sessions share one pane.
         let size = self
             .placed_pane_size(session_id, cx)
-            .or_else(|| self.pane_sizes.get(&session_id).copied())
-            .unwrap_or(self.focused_pane_size);
-        let previous = self.pane_sizes.insert(session_id, size);
+            .or_else(|| self.geometry.announced(session_id))
+            .unwrap_or(self.geometry.focused());
+        let previous = self.geometry.announce(session_id, size);
         if !self.shared.share.lock().is_ok_and(|share| share.shared_grid()) {
             self.resize_pane_grid(session_id, size);
         }
         if self.shell.focused_session(cx) == Some(session_id) {
-            self.adopt_focused_pane_size(size);
+            self.geometry.set_focused(size);
         }
         // Hover and tab focus leave a retained pane streaming. Don't replay
         // its entire history and image scene on every focus change.
@@ -8145,7 +8712,7 @@ impl TerminalView {
     /// the pattern), so this stays in-process rather than re-spawning the
     /// binary the way the winit client's `spawn_client_process` had to. The new
     /// window gets its own [`Shared`] and its own IPC connection from
-    /// [`start_window_backend`], so it is a genuinely separate client: the
+    /// [`prepare_window_backend`], so it is a genuinely separate client: the
     /// server registers a fresh window for it and its tab strip, status line,
     /// and grid are independent of this one's.
     ///
@@ -8162,7 +8729,7 @@ impl TerminalView {
     ) -> bool {
         let terminal_size = self.terminal_size;
         let window_id = WindowId::new();
-        let (shared, sink) = start_window_backend(
+        let prepared = prepare_window_backend(
             terminal_size,
             WindowBackend {
                 claim: Some(window_id),
@@ -8173,11 +8740,19 @@ impl TerminalView {
             },
         );
         // A deliberately opened window replays no snapshot and inherits no
-        // geometry, then its backend creates its own first login shell.
-        let opened =
-            open_window(cx, &shared, &sink, terminal_size, ColdStart::for_window(None)).is_some();
+        // geometry, then its backend creates its own first login shell. The
+        // backend connects only once the window exists: one that failed to open
+        // must not leave a server window holding a shell nobody can see. Its
+        // completion is dropped unreported with it, and the `false` returned
+        // here is what makes the dispatcher report the action as failed.
+        let opened = prepared.launch_if_opened(|prepared| {
+            let cold_start = ColdStart::for_window(None);
+            open_window(cx, &prepared.shared, &prepared.sink, terminal_size, cold_start).is_some()
+        });
         if opened {
             tracing::info!(%window_id, "opened a new terminal window");
+        } else {
+            tracing::error!(%window_id, "a new terminal window could not be opened");
         }
         opened
     }
@@ -8264,7 +8839,7 @@ impl TerminalView {
     /// application that had already right-padded a line to the first width
     /// wrapped it against the second.
     fn measured_pane_viewport(&self) -> Option<Rect> {
-        let bounds = self.grid_area.get()?;
+        let bounds = self.geometry.grid_area.get()?;
         let width = f32::from(bounds.size.width);
         let height = f32::from(bounds.size.height);
         (width > 0.0 && height > 0.0).then_some(Rect { x: 0.0, y: 0.0, width, height })
@@ -8285,12 +8860,9 @@ impl TerminalView {
         // would mark a size as published that never was, and a later real
         // measurement that happened to match it would then be skipped.
         let Some(viewport) = self.measured_pane_viewport() else { return };
-        let measured = (viewport.width, viewport.height);
-        if self.published_grid_area == Some(measured) {
-            return;
+        if self.geometry.area_changed((viewport.width, viewport.height)) {
+            self.publish_pane_sizes(cx);
         }
-        self.published_grid_area = Some(measured);
-        self.publish_pane_sizes(cx);
     }
 
     /// Split the focused pane and ask the server for the session it will host.
@@ -8458,7 +9030,7 @@ impl TerminalView {
         if self.shell.is_server_workspace(focused) {
             return Some(focused);
         }
-        let attached = self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let attached = self.focused_session();
         let tabs = self.shared.tabs.lock().ok()?;
         attached
             .and_then(|session_id| tabs.workspace_of(session_id))
@@ -8483,12 +9055,17 @@ impl TerminalView {
         };
         let binding = launch_binding_for(&SessionLaunchValues::default(), cwd.clone());
         let launch_id = binding.launch_id.clone();
-        if self.shared.remote_target.is_none() {
+        let queued = self.shared.remote_target.is_none().then(|| launch_id.clone());
+        if queued.is_some() {
             self.restore.requested.push_back(binding);
         }
+        // The split, or the workspace split, queued its pane just before this
+        // call. Naming the launch it waits on gives that session this pane
+        // whatever arrives first, and lets a refusal retire it.
+        self.shell.name_pending_launch(&launch_id);
         let session_launch = SessionLaunch {
             workspace_id,
-            size: self.focused_pane_size,
+            size: self.geometry.focused(),
             cwd,
             command: None,
             ai_launch: None,
@@ -8509,6 +9086,7 @@ impl TerminalView {
         match result {
             Ok(()) => true,
             Err(error) => {
+                self.forget_requested_binding(queued.as_deref());
                 tracing::warn!(%error, "pane session dropped: IPC writer closed");
                 false
             }
@@ -8588,7 +9166,7 @@ impl TerminalView {
 
     /// Stop streaming `session_id` and drop the state its pane owned.
     fn detach_session(&mut self, session_id: SessionId) {
-        self.pane_sizes.remove(&session_id);
+        self.geometry.forget(session_id);
         if let Ok(mut attached) = self.shared.attached.lock() {
             attached.remove(&session_id);
         }
@@ -8681,15 +9259,7 @@ impl TerminalView {
         // A pane the reader reattached without announcing a grid
         // ([`reattach_visible_sessions`]) has to be re-published even though
         // nothing about the layout moved, so forget what was last sent for it.
-        let deferred = self
-            .shared
-            .deferred_grids
-            .lock()
-            .map(|mut ids| std::mem::take(&mut *ids))
-            .unwrap_or_default();
-        for id in &deferred {
-            self.pane_sizes.remove(id);
-        }
+        let deferred = self.geometry.take_deferred();
         let placements = self.shell.placements(viewport, self.tab_bar_height, cx);
         let live: HashSet<SessionId> =
             placements.iter().filter_map(|placement| placement.session_id).collect();
@@ -8704,18 +9274,19 @@ impl TerminalView {
             |_| live.clone(),
             |tabs| tabs.entries().map(|tab| tab.session_id).collect(),
         );
-        self.pane_sizes.retain(|session, _| live.contains(session) || open.contains(session));
+        self.geometry
+            .retain_announced(|session| live.contains(&session) || open.contains(&session));
         let shared_grid = self.shared.share.lock().is_ok_and(|share| share.shared_grid());
         for placement in placements {
             let size = self.grid_size_for(self.painted_pane_rect(&placement));
             if placement.focused {
-                self.adopt_focused_pane_size(size);
+                self.geometry.set_focused(size);
             }
             let Some(session_id) = placement.session_id else { continue };
-            if self.pane_sizes.get(&session_id) == Some(&size) {
+            if self.geometry.announced(session_id) == Some(size) {
                 continue;
             }
-            let first = self.pane_sizes.insert(session_id, size).is_none();
+            let first = self.geometry.announce(session_id, size).is_none();
             // Fresh shells have no attach replay to seed their display grid.
             let needs_seed = first && !deferred.contains(&session_id);
             let reshaped = (!shared_grid || needs_seed) && self.resize_pane_grid(session_id, size);
@@ -8753,21 +9324,6 @@ impl TerminalView {
         }
     }
 
-    /// Record the focused pane's grid on both sides of the window.
-    ///
-    /// A new tab and a split both open into the focused pane, so the size they
-    /// announce has to be that pane's, not the window's. The IPC reader attaches
-    /// into that same pane from its own thread and can measure nothing, so the
-    /// value is mirrored into [`Shared`] rather than kept on the view alone.
-    fn adopt_focused_pane_size(&mut self, size: TerminalSize) {
-        self.focused_pane_size = size;
-        if let Ok(mut focused) = self.shared.focused_size.lock() {
-            *focused = size;
-        } else {
-            tracing::warn!("focused-size mutex poisoned; the reader keeps the old grid");
-        }
-    }
-
     /// Reshape one pane's display grid, reporting whether the dimensions
     /// actually changed.
     ///
@@ -8792,7 +9348,7 @@ impl TerminalView {
     fn adopt_server_topology(&mut self, cx: &mut Context<Self>) -> bool {
         let parked = self.shared.server_topology.lock().ok().and_then(|mut slot| slot.take());
         let Some(topology) = parked else { return false };
-        if self.restore.replaying {
+        if self.restore.is_replaying() {
             tracing::info!("cold-restart replay in flight; ignoring the server workspace tree");
             return false;
         }
@@ -8860,7 +9416,7 @@ impl TerminalView {
         }
         // The pane holding the window's attached session keeps focus, so the
         // reader's own reattach and this rebuild agree on the active pane.
-        let active = self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let active = self.focused_session();
         if let Some(session_id) = active
             && let Some((workspace_id, pane)) = self.shell.pane_for_session(session_id, cx)
         {
@@ -8892,8 +9448,8 @@ impl TerminalView {
     /// Reconcile the pane layout with the sessions the server actually has.
     ///
     /// Runs once per frame because both halves of the truth move on their own
-    /// threads: the reader owns the session list and the focused session, the
-    /// GPUI thread owns the split trees. Three things can be out of step —
+    /// threads: the reader owns the session list, the GPUI thread owns the
+    /// split trees and the focused session. Three things can be out of step —
     /// the root region's workspace ID before the first `SessionList`, a pane
     /// whose session exited, and a freshly created session that has no pane
     /// yet — and each is settled here rather than from the reader, which must
@@ -8901,6 +9457,10 @@ impl TerminalView {
     /// `fill_pending_panes` consumes pending panes: the active session is the
     /// newest arrival while replay panes and launches are FIFO.
     fn reconcile_panes(&mut self, cx: &mut Context<Self>) {
+        // A create the server refused gives back what it queued before
+        // anything below can pair it with some other session: the binding
+        // here, the pane once workspace metadata has been applied.
+        self.retire_refused_bindings();
         // The server's persisted split tree is folded in first: on a fresh
         // (re)connect it rebuilds regions and splits that everything below —
         // the root-region adoption, the metadata drain, and the active-session
@@ -8927,6 +9487,8 @@ impl TerminalView {
         // answering `CreateWorkspace` therefore re-keys the split region before
         // its session is adopted below and moved into that server workspace.
         changed |= self.adopt_workspace_info(cx);
+        changed |= self.retire_refused_panes(cx);
+        self.report_session_launches();
         // A workspace split has one provisional pane waiting for its seed tab.
         // Bind that FIFO answer before normal tab synchronization can create a
         // tree in the source workspace it is about to leave.
@@ -8961,48 +9523,144 @@ impl TerminalView {
             self.promote_pane_tabs(&retired.promoted_tabs);
             changed |= retired.changed;
         }
-        // An attached region's last tab clears the reader-owned pointer before
-        // this pass collapses that region. Take up the surviving focused pane
-        // now; a still-open active tab is preserved because it may be waiting
-        // for the adoption pass immediately below.
-        let previous_active = self.shared.active_session.lock().ok().and_then(|guard| *guard);
-        let active = active_session_after_pane_reconcile(
-            previous_active,
-            previous_active.is_some_and(|session_id| live.contains(&session_id)),
-            self.shell.focused_session(cx).filter(|session_id| live.contains(session_id)),
-        );
-        if active != previous_active
-            && let Ok(mut guard) = self.shared.active_session.lock()
-        {
-            *guard = active;
-        }
-        // A replay queues every pane and `active` is the newest `SessionCreated`.
-        // Let `fill_pending_panes` pair the FIFO launches and panes instead.
-        if let Some(session_id) =
-            tab_adoption_candidate(self.restore.replaying, active, &self.shell.assigned_sessions())
-        {
-            // A split queued the pane that asked for this session; anything
-            // else (a new tab, a reattach, a refocus after an exit) belongs in
-            // the pane the user is looking at.
-            if let Some(pane) = self.shell.take_pending(cx) {
-                self.adopt_session(pane, session_id, cx);
-                self.follow_session_to_region(pane, session_id, cx);
-                changed = true;
-            } else if let Some((_, pane)) = self.tab_adoption_pane(session_id, cx) {
-                self.adopt_session(pane, session_id, cx);
-                self.follow_session_to_region(pane, session_id, cx);
-                changed = true;
-            }
-        }
+        // This is where the reader's attach intent becomes the view's focus.
+        // An attached region's last tab posts a clear before this pass
+        // collapses that region. Take up the surviving focused pane now; a
+        // still-open active tab is preserved because it may be waiting for the
+        // adoption pass immediately below.
+        let shell_focus =
+            self.shell.focused_session(cx).filter(|session_id| live.contains(session_id));
+        let settled = self.shared.focus.settle(|current| {
+            active_session_after_pane_reconcile(
+                current,
+                current.is_some_and(|session_id| live.contains(&session_id)),
+                shell_focus,
+            )
+        });
+        // A replay queues every pane and the focused session is the newest
+        // `SessionCreated`. Let `fill_pending_panes` pair the FIFO launches and
+        // panes instead.
+        let (placed, opened) = self.adopt_focused_session(settled, cx);
+        changed |= placed;
         if let Ok(tabs) = self.shared.tabs.lock() {
             changed |= self.shell.sync_tabs(&tabs, cx);
         }
         changed |= self.fill_empty_region_panes(cx);
         changed |= self.fill_pending_panes(cx);
+        changed |= self.align_focus_with_layout(settled, opened, &live, cx);
         if changed {
             self.publish_pane_sizes(cx);
             self.report_workspace_tree(cx);
         }
+    }
+
+    /// Give the focused session a pane if it has none, reporting whether a
+    /// pane took it and, when the reader attached it in this pass as a tab of
+    /// its own, that session.
+    ///
+    /// The second answer is what lets the attach move the window's focus
+    /// ([`Self::align_focus_with_layout`]). It is `None` for a session that
+    /// went into a pane some request queued: a split's answer, or the seed of
+    /// a workspace split, belongs to the pane that asked for it and takes the
+    /// keyboard only while that pane is still the one the window focuses. It
+    /// is `None` during a replay too, whose answers arrive in launch order.
+    fn adopt_focused_session(
+        &mut self,
+        settled: Settled,
+        cx: &mut Context<Self>,
+    ) -> (bool, Option<SessionId>) {
+        let replaying = self.restore.is_replaying();
+        let opened = settled.shown.filter(|_| !replaying);
+        let unplaced =
+            tab_adoption_candidate(replaying, settled.focused, &self.shell.assigned_sessions());
+        let Some(session_id) = unplaced else { return (false, opened) };
+        match self.adopt_unplaced_session(session_id, cx) {
+            Adoption::None => (false, opened),
+            Adoption::QueuedPane => (true, None),
+            Adoption::Tab => (true, opened),
+        }
+    }
+
+    /// Bring the focused session and the window's pane focus back together
+    /// once the layout has settled, reporting whether pane focus moved.
+    ///
+    /// The reader names the session it attached; where that session sits, and
+    /// which pane of its tab has focus, only the layout knows. So when the
+    /// focused session is not in the pane the window focuses:
+    ///
+    /// - `opened` is the tab the reader attached in this pass, if no queued
+    ///   pane asked for it. When it sits in another region, in that region's
+    ///   focused pane, the attach is a focus move like a tab switch and the
+    ///   region takes the window's focus. A tab the user opened in a region
+    ///   they were not in used to take the keyboard and leave the focus ring
+    ///   behind. A tab whose focused pane is one of its splits does not take
+    ///   the region: that would hand the keyboard to a pane nobody named.
+    /// - Otherwise the layout decides and the keyboard follows it. A tab that
+    ///   takes over after an exit is typed into in the pane it last focused,
+    ///   a replayed window in the pane its snapshot focused, and a split
+    ///   answered after the user moved on just fills its pane.
+    /// - The same holds for a focused session whose pane sits in a tab no
+    ///   region is showing, which cannot be typed into on screen: a split
+    ///   answered after its tab was left, or the tab left behind by a switch
+    ///   to a tab whose pane had no session yet.
+    ///
+    /// Following the layout needs a live session in the window's focused
+    /// pane. While that pane is empty nothing changes, which keeps a workspace
+    /// split's new region focused, and the old session typed into, until the
+    /// seed arrives. A focused session with no pane at all is still owed its
+    /// adoption and is left alone.
+    fn align_focus_with_layout(
+        &mut self,
+        settled: Settled,
+        opened: Option<SessionId>,
+        live: &HashSet<SessionId>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session_id) = settled.focused else { return false };
+        if self.shell.focused_session(cx) == Some(session_id) {
+            return false;
+        }
+        let Some((workspace_id, pane)) = self.shell.pane_for_session(session_id, cx) else {
+            if self.shell.assigned_sessions().contains(&session_id) {
+                self.follow_layout_focus(live, cx);
+            }
+            return false;
+        };
+        let takes_region = opened == Some(session_id)
+            && workspace_id != self.shell.focused_workspace_id(cx)
+            && self.shell.region_focused_pane(workspace_id) == Some(pane);
+        if takes_region {
+            self.shell.focus_pane(workspace_id, pane, cx);
+        }
+        self.follow_layout_focus(live, cx);
+        takes_region
+    }
+
+    /// Type into the session the window's focused pane holds, when it holds a
+    /// live one. An empty or still-waiting focused pane changes nothing.
+    fn follow_layout_focus(&self, live: &HashSet<SessionId>, cx: &App) {
+        if let Some(laid_out) = self.shell.focused_session(cx).filter(|id| live.contains(id)) {
+            self.shared.focus.follow_layout(laid_out);
+        }
+    }
+
+    /// Give a session that has no pane anywhere the pane it belongs in,
+    /// reporting which kind of pane took it.
+    ///
+    /// A split queued the pane that asked for this session; anything else (a
+    /// new tab, a reattach, a refocus after an exit) belongs in its own
+    /// region's focused pane ([`Self::tab_adoption_pane`]).
+    fn adopt_unplaced_session(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) -> Adoption {
+        let queued = self.shell.take_pending_for(session_id, cx);
+        let pane = queued.or_else(|| self.tab_adoption_pane(session_id, cx).map(|(_, pane)| pane));
+        let Some(pane) = pane else { return Adoption::None };
+        self.adopt_session(pane, session_id, cx);
+        self.follow_session_to_region(pane, session_id, cx);
+        if queued.is_some() { Adoption::QueuedPane } else { Adoption::Tab }
     }
 
     /// Hand each empty pane the session of the tab whose tree it belongs to.
@@ -9084,26 +9742,44 @@ impl TerminalView {
     /// from a server with nothing, so every unshown session it sees is one of
     /// its own answers.
     fn fill_pending_panes(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.restore.replaying {
+        if !self.restore.is_replaying() {
             return false;
         }
         let mut changed = false;
-        loop {
-            let assigned = self.shell.assigned_sessions();
-            let unshown = self.shared.tabs.lock().ok().and_then(|tabs| {
-                tabs.live_session_ids().into_iter().find(|id| !assigned.contains(id))
-            });
-            let Some(session_id) = unshown else { break };
-            let Some(pane) = self.shell.take_pending(cx) else { break };
+        let assigned = self.shell.assigned_sessions();
+        let unshown: Vec<SessionId> = self.shared.tabs.lock().map_or_else(
+            |_| Vec::new(),
+            |tabs| {
+                tabs.live_session_ids().into_iter().filter(|id| !assigned.contains(id)).collect()
+            },
+        );
+        for session_id in unshown {
+            // By launch id where the server reported one, in arrival order
+            // otherwise; a session no pane waits on is left for the strip.
+            let Some(pane) = self.shell.take_pending_for(session_id, cx) else { continue };
             self.adopt_session(pane, session_id, cx);
             self.follow_session_to_region(pane, session_id, cx);
             changed = true;
         }
         if !self.shell.has_pending() {
             tracing::info!("cold-restart replay filled every restored pane");
-            self.restore.replaying = false;
+            self.restore.finish_replay();
+            changed |= self.show_restored_active_tabs(cx);
         }
         changed
+    }
+
+    /// Put each replayed region back on the tab its snapshot had active.
+    ///
+    /// Every answer of a replay opens its tab on top of the last, so the strip
+    /// ends on the last tab of each region whatever the snapshot recorded. The
+    /// layout is synced here rather than a frame later so the same pass
+    /// settles the keyboard onto the tab that is now on screen.
+    fn show_restored_active_tabs(&mut self, cx: &mut Context<Self>) -> bool {
+        let active = self.shell.take_restored_active_tabs();
+        let Ok(mut tabs) = self.shared.tabs.lock() else { return false };
+        let shown = active.into_iter().filter(|tab| tabs.show(*tab).is_some()).count();
+        shown > 0 && self.shell.sync_tabs(&tabs, cx)
     }
 
     /// Fold every parked `WorkspaceInfo` onto the region it names.
@@ -9164,6 +9840,10 @@ impl TerminalView {
         if let Some(displaced) = self.shell.assign_session(pane, session_id, cx) {
             tracing::debug!(%displaced, pane = pane.raw(), "pane switched session");
         }
+        // A restored tab whose own root was refused is taken over by the first
+        // session placed in it, which the strip has only as a pane so far.
+        let promoted = self.shell.take_promoted_tabs();
+        self.promote_pane_tabs(&promoted);
         if let Ok(mut attached) = self.shared.attached.lock() {
             attached.insert(session_id);
         }
@@ -9226,17 +9906,10 @@ impl TerminalView {
         tracing::info!(%session_id, %target, "moved a session into another workspace region");
     }
 
-    /// The last painted frame of `session_id`'s grid, or `None` when nothing
-    /// has ever reached that pane.
+    /// The live published grid of `session_id`'s pane, or `None` when nothing
+    /// has ever reached that pane. A frame paints [`FrameSnapshot::content`].
     fn pane_content(&self, session_id: SessionId) -> Option<Arc<Content>> {
-        self.pane_frame(session_id).map(|frame| {
-            debug_assert!(
-                frame.image_scene.definitions.len()
-                    <= usize::try_from(ImageLimits::V1.max_images_per_session)
-                        .unwrap_or(usize::MAX)
-            );
-            Arc::clone(&frame.content)
-        })
+        self.pane_frame(session_id).map(|frame| frame_content(&frame))
     }
 
     /// Resolve one animated AI border colour per workspace for this frame.
@@ -9269,12 +9942,13 @@ impl TerminalView {
 
     fn terminal_images_paint(
         &self,
+        frame: &FrameSnapshot,
         session_id: Option<SessionId>,
         active_sessions: Rc<HashSet<SessionId>>,
     ) -> TerminalImagesPaint {
-        let scene = session_id.and_then(|id| self.pane_frame(id)).map_or_else(
+        let scene = session_id.and_then(|id| frame.frame(id)).map_or_else(
             || Arc::new(CommittedImageScene::default()),
-            |frame| Arc::clone(&frame.image_scene),
+            |published| Arc::clone(&published.image_scene),
         );
         TerminalImagesPaint {
             session_id,
@@ -9297,7 +9971,7 @@ impl TerminalView {
     ) -> Rc<HashSet<SessionId>> {
         let sessions: HashSet<_> =
             placements.iter().filter_map(|placement| placement.session_id).collect();
-        prepare_pane_bounds(&mut self.pane_bounds, &sessions);
+        prepare_pane_bounds(&mut self.geometry.pane_bounds, &sessions);
         let motion_enabled = self.animations().enabled();
         for session_id in &sessions {
             self.scrollbars
@@ -9427,6 +10101,7 @@ impl TerminalView {
     /// pick their pane by position rather than by focus.
     fn render_panes(
         &mut self,
+        frame: &FrameSnapshot,
         focused: FocusedPanePaint,
         link: Option<LinkUnderlinePaint>,
         cx: &mut Context<Self>,
@@ -9435,7 +10110,7 @@ impl TerminalView {
         let viewport = self.pane_viewport();
         if viewport.width <= 0.0 || viewport.height <= 0.0 {
             self.retain_mirrored_visible();
-            self.pane_bounds.clear();
+            self.geometry.pane_bounds.clear();
             self.visible_ai_sessions.clear();
             self.ai_borders.clear();
             self.pane_content_views.clear();
@@ -9449,7 +10124,7 @@ impl TerminalView {
         // borrows `self` immutably. The state has to outlive the element (the
         // fade is a wall-clock animation across frames), so it lives here and
         // the element only borrows a handle.
-        let selection_spans = self.selection_spans();
+        let selection_spans = frame.selection_spans();
         let (mut ime, mut link, opacity) = (Some(ime), link, self.opacity);
         // Identical for every pane, so it is built once and cloned in: the
         // clone is an `Rgba`, an `Arc` bump, and an `f32`.
@@ -9468,8 +10143,8 @@ impl TerminalView {
             .map(|(pane_ix, placement)| {
                 let session_id = placement.session_id;
                 let image_paint =
-                    self.terminal_images_paint(session_id, Rc::clone(&active_sessions));
-                let content = session_id.and_then(|s| self.pane_content(s)).unwrap_or_default();
+                    self.terminal_images_paint(frame, session_id, Rc::clone(&active_sessions));
+                let (content, jump_button) = self.placement_grid(frame, &placement, cx);
                 let accent = self.region_accent(placement.workspace_id, cx);
                 let border = pane_border(&placement, idle_border, accent, opacity);
                 let mut pane = pane_card(&placement, viewport, colors.background, border);
@@ -9503,7 +10178,7 @@ impl TerminalView {
                 .with_annotation(annotations.get(&placement.pane_id).cloned())
                 .with_terminal_images(image_paint)
                 .with_cursor(placement.focused.then_some(cursor))
-                .with_scrollbar(placement.session_id.and_then(|s| self.scrollbar_paint(s)))
+                .with_scrollbar(placement.session_id.and_then(|s| self.scrollbar_paint(frame, s)))
                 .with_jump_button_pressed(placement.session_id == self.pressed_jump_button())
                 .with_ime(placement.focused.then(|| ime.take()).flatten());
                 // A pane still waiting on its session paints skeleton bars
@@ -9513,7 +10188,7 @@ impl TerminalView {
                 } else {
                     pane_skeleton(self.chrome.status_bar_text, self.animations(), pane_ix)
                 };
-                let pane = self.compose_pane_content(pane, grid_el, &placement, cx);
+                let pane = self.compose_pane_content(pane, (grid_el, jump_button), &placement, cx);
                 let mut pane = Self::attach_wheel(pane, &placement, cx);
                 if let Some(color) = ai_border {
                     pane = pane.child(ai_pane_border(color));
@@ -9566,7 +10241,23 @@ impl TerminalView {
         }))
     }
 
-    /// Stack a pane's grid and its optional prompt strip inside the pane div.
+    /// The grid one placement paints this frame, and the jump-to-bottom
+    /// control that floats over it when that grid is scrolled back.
+    fn placement_grid(
+        &self,
+        frame: &FrameSnapshot,
+        placement: &PanePlacement,
+        cx: &Context<Self>,
+    ) -> (Arc<Content>, Option<gpui::AnyElement>) {
+        let published = placement.session_id.and_then(|session_id| frame.content(session_id));
+        let jump_button = placement.session_id.zip(published.as_ref()).and_then(|(id, content)| {
+            self.jump_button_accessibility(id, placement.rect.width, content, cx)
+        });
+        (published.unwrap_or_default(), jump_button)
+    }
+
+    /// Stack a pane's grid, the jump control over it and its optional prompt
+    /// strip inside the pane div.
     ///
     /// The prompt strip is pane chrome: it renders inside the pane that runs
     /// the AI session, above or below that pane's grid per
@@ -9574,7 +10265,7 @@ impl TerminalView {
     fn compose_pane_content(
         &self,
         pane: gpui::Div,
-        grid: impl IntoElement,
+        (grid, jump_button): (gpui::AnyElement, Option<gpui::AnyElement>),
         placement: &pane_shell::PanePlacement,
         cx: &Context<Self>,
     ) -> gpui::Div {
@@ -9587,13 +10278,8 @@ impl TerminalView {
                 let actions = self.prompt_bar_actions(session_id, placement.rect.width, cx);
                 prompt_bar::render(&model, &colors, &metrics, actions).into_any_element()
             });
-        let jump_button = placement.session_id.and_then(|session_id| {
-            self.pane_content(session_id).and_then(|content| {
-                self.jump_button_accessibility(session_id, placement.rect.width, &content, cx)
-            })
-        });
         // Find searches only the focused pane's scrollback
-        // (`send_search_request` targets `shared.active_session`), so the
+        // (`send_search_request` targets `shared.focus`), so the
         // overlay mounts here rather than on the window root: `grid_slot` is
         // the one rect that is both the searched pane's own bounds and
         // already excludes the prompt strip.
@@ -9615,7 +10301,7 @@ impl TerminalView {
         // or they would square off the rounded corner they sit in.
         let radius = px(PANE_CARD_RADIUS - PANE_BORDER_WIDTH);
         let pane = pane.flex().flex_col();
-        if self.prompt_bar.position == PromptBarPosition::Top {
+        if self.settings.prompt_bar.position == PromptBarPosition::Top {
             let strip = strip.map(|strip| {
                 div()
                     .flex_none()
@@ -9884,9 +10570,10 @@ impl TerminalView {
     }
 
     fn workspace_drag_grid_origin(&self) -> DragPoint {
-        self.grid_area.get().map_or(DragPoint { x: 0.0, y: self.tab_bar_height }, |bounds| {
-            DragPoint { x: f32::from(bounds.origin.x), y: f32::from(bounds.origin.y) }
-        })
+        self.geometry.grid_area.get().map_or(
+            DragPoint { x: 0.0, y: self.tab_bar_height },
+            |bounds| DragPoint { x: f32::from(bounds.origin.x), y: f32::from(bounds.origin.y) },
+        )
     }
 
     fn workspace_drag_layout_point(&self, point: DragPoint) -> DragPoint {
@@ -9897,34 +10584,7 @@ impl TerminalView {
     /// Re-evaluate edge arming and zone selection from live pointer + layout.
     fn refresh_workspace_drag(&mut self, window: &Window, cx: &App) {
         let Some(pointer) = self.workspace_drag.pointer() else { return };
-        let viewport = self.pane_viewport();
-        let layout_pointer = self.workspace_drag_layout_point(pointer);
-        let regions = self.shell.workspace_rects(viewport, cx);
-        let dividers = self.shell.workspace_dividers(viewport, cx);
-        let divider_blocked = workspace_layout::hit_test_workspace_divider(
-            &dividers,
-            layout_pointer.x,
-            layout_pointer.y,
-        )
-        .is_some();
-        let bounds = self.root_window_bounds(window);
-        self.workspace_drag_bounds = Some(bounds);
-        self.workspace_drag.update(WorkspaceDragUpdate {
-            window_pointer: pointer,
-            window_bounds: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: f32::from(bounds.size.width),
-                height: f32::from(bounds.size.height),
-            },
-            layout_pointer,
-            regions: &regions,
-            divider_blocked,
-            // A pointer already resolved onto a sibling window is not at this
-            // window's edge to detach; the same release commits a move.
-            tear_enabled: self.shared.workspace_transfer.load(Ordering::Acquire)
-                && self.workspace_drag_external.is_none(),
-        });
+        self.apply_workspace_drag_update(pointer, window, cx);
     }
 
     fn update_workspace_drag(
@@ -9946,15 +10606,25 @@ impl TerminalView {
         }
         let pointer = DragPoint { x: f32::from(position.x), y: f32::from(position.y) };
         self.resolve_external_drop(pointer, window, cx);
+        self.apply_workspace_drag_update(pointer, window, cx);
+        cx.notify();
+    }
+
+    /// Feed the workspace drag one level-triggered update for `pointer`, from
+    /// the live layout.
+    ///
+    /// The one place a drag's inputs are gathered. A pointer move and the
+    /// per-frame re-test both come through here, so a rule about what the
+    /// drag may resolve cannot hold for one and not the other. It did not
+    /// once: only the move withheld the regions under a sibling's preview,
+    /// and the next frame resolved a local zone there again.
+    fn apply_workspace_drag_update(&mut self, pointer: DragPoint, window: &Window, cx: &App) {
         let viewport = self.pane_viewport();
         let layout_pointer = self.workspace_drag_layout_point(pointer);
+        let external = self.workspace_drag_external.is_some();
         // A sibling stacked over this window owns the pointer even inside
         // it, so no local zone may resolve under the sibling's preview.
-        let regions = if self.workspace_drag_external.is_some() {
-            Vec::new()
-        } else {
-            self.shell.workspace_rects(viewport, cx)
-        };
+        let regions = if external { Vec::new() } else { self.shell.workspace_rects(viewport, cx) };
         let dividers = self.shell.workspace_dividers(viewport, cx);
         let divider_blocked = workspace_layout::hit_test_workspace_divider(
             &dividers,
@@ -9966,19 +10636,14 @@ impl TerminalView {
         self.workspace_drag_bounds = Some(bounds);
         self.workspace_drag.update(WorkspaceDragUpdate {
             window_pointer: pointer,
-            window_bounds: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: f32::from(bounds.size.width),
-                height: f32::from(bounds.size.height),
-            },
+            window_bounds: rect_from_window_bounds(bounds),
             layout_pointer,
             regions: &regions,
             divider_blocked,
-            tear_enabled: self.shared.workspace_transfer.load(Ordering::Acquire)
-                && self.workspace_drag_external.is_none(),
+            // A pointer already resolved onto a sibling window is not at this
+            // window's edge to detach; the same release commits a move.
+            tear_enabled: self.shared.caps().has(Cap::WorkspaceTransfer) && !external,
         });
-        cx.notify();
     }
 
     /// Whether this backend measures pointer geometry well enough to target
@@ -10101,9 +10766,7 @@ impl TerminalView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.shared.workspace_move.load(Ordering::Acquire)
-            || !Self::cross_window_pointer_supported()
-        {
+        if !self.shared.caps().has(Cap::WorkspaceMove) || !Self::cross_window_pointer_supported() {
             self.clear_external_drop(cx);
             return;
         }
@@ -10317,7 +10980,7 @@ impl TerminalView {
             return true;
         }
         self.take_project_drag();
-        let capable = self.shared.workspace_transfer.load(Ordering::Acquire);
+        let capable = self.shared.caps().has(Cap::WorkspaceTransfer);
         let release_point = self.workspace_drag.pointer();
         let grab_point = self.workspace_drag.grab_point();
         let source_bounds = self.workspace_drag_bounds.take();
@@ -10401,7 +11064,7 @@ impl TerminalView {
             return;
         };
         let begin = transfers.begin(
-            self.shared.workspace_transfer.load(Ordering::Acquire),
+            self.shared.caps().has(Cap::WorkspaceTransfer),
             self.shell.region_count(cx),
             request,
             spec,
@@ -10428,7 +11091,7 @@ impl TerminalView {
         target_resolved: bool,
         cx: &mut Context<Self>,
     ) {
-        let eligibility = if !self.shared.workspace_move.load(Ordering::Acquire) {
+        let eligibility = if !self.shared.caps().has(Cap::WorkspaceMove) {
             WorkspaceMoveEligibility::Unsupported
         } else if target_resolved {
             WorkspaceMoveEligibility::Ready
@@ -10444,11 +11107,7 @@ impl TerminalView {
         match begin {
             Ok(accepted) => self.send_workspace_move_request(accepted),
             Err(feedback) => {
-                set_status(
-                    &self.shared.status,
-                    &self.shared.generation,
-                    feedback.message().to_owned(),
-                );
+                log_window_status(&self.shared.generation, feedback.message());
             }
         }
         self.apply_workspace_move_feedback(cx);
@@ -10479,7 +11138,7 @@ impl TerminalView {
             .map(|mut moves| moves.take_feedback())
             .unwrap_or_default();
         for entry in feedback {
-            set_status(&self.shared.status, &self.shared.generation, entry.message().to_owned());
+            log_window_status(&self.shared.generation, entry.message());
             cx.notify();
         }
     }
@@ -10816,62 +11475,66 @@ impl TerminalView {
             .is_some_and(|bar| bar.contains(f32::from(point.x), f32::from(point.y)))
     }
 
-    fn workspace_tab_bar_rect(&self, workspace_id: WorkspaceId, cx: &App) -> Option<Rect> {
+    /// Every region's tab band in window coordinates, in tree order: the
+    /// titlebar's span over a top-row region, or a lower region's own bar.
+    ///
+    /// Every "which tab bar is this" question a drag asks is a lookup here,
+    /// so the answers cannot disagree about which regions are top-row or
+    /// where a band sits.
+    fn window_tab_bands(&self, cx: &App) -> Vec<WindowTabBand> {
         let origin = self.workspace_drag_grid_origin();
-        let viewport = self.pane_viewport();
-        if let Some((_, rect)) = self
-            .shell
-            .region_bar_rects(viewport, self.tab_bar_height, cx)
+        self.shell
+            .tab_bar_bands(self.pane_viewport(), self.tab_bar_height, cx)
             .into_iter()
-            .find(|(candidate, _)| *candidate == workspace_id)
-        {
-            return Some(Rect { x: origin.x + rect.x, y: origin.y + rect.y, ..rect });
-        }
-        let rect = self.shell.workspace_rect(workspace_id, viewport, cx)?;
-        (rect.y <= f32::EPSILON).then_some(Rect {
-            x: origin.x + rect.x,
-            y: 0.0,
-            width: rect.width,
-            height: self.tab_bar_height,
-        })
+            .map(|(workspace_id, band)| match band {
+                pane_shell::TabBarBand::Titlebar { x, width } => WindowTabBand {
+                    workspace_id,
+                    rect: Rect { x: origin.x + x, y: 0.0, width, height: self.tab_bar_height },
+                    lower: false,
+                },
+                pane_shell::TabBarBand::Lower(rect) => WindowTabBand {
+                    workspace_id,
+                    rect: Rect { x: origin.x + rect.x, y: origin.y + rect.y, ..rect },
+                    lower: true,
+                },
+            })
+            .collect()
     }
 
-    fn tab_bar_target(&self, pointer: DragPoint, cx: &App) -> Option<WorkspaceId> {
-        let origin = self.workspace_drag_grid_origin();
-        let viewport = self.pane_viewport();
-        let x = pointer.x - origin.x;
-        if (0.0..=self.tab_bar_height).contains(&pointer.y) {
-            return self
-                .shell
-                .workspace_rects(viewport, cx)
-                .into_iter()
-                .find(|(_, rect)| rect.y <= f32::EPSILON && rect.contains(x, 0.0))
-                .map(|(id, _)| id);
-        }
-        self.shell
-            .region_bar_rects(viewport, self.tab_bar_height, cx)
+    /// Whether `pointer` is at the height of the titlebar strip.
+    fn in_titlebar_band(&self, pointer: DragPoint) -> bool {
+        (0.0..=self.tab_bar_height).contains(&pointer.y)
+    }
+
+    fn workspace_tab_bar_rect(&self, workspace_id: WorkspaceId, cx: &App) -> Option<Rect> {
+        self.window_tab_bands(cx)
             .into_iter()
-            .find(|(_, rect)| rect.contains(x, pointer.y - origin.y))
-            .map(|(id, _)| id)
+            .find(|band| band.workspace_id == workspace_id)
+            .map(|band| band.rect)
+    }
+
+    /// The region whose tab bar is under `pointer`. At the titlebar's height
+    /// only top-row regions are candidates, by their horizontal span.
+    fn tab_bar_target(&self, pointer: DragPoint, cx: &App) -> Option<WorkspaceId> {
+        let in_titlebar = self.in_titlebar_band(pointer);
+        self.window_tab_bands(cx)
+            .into_iter()
+            .find(|band| {
+                if band.lower {
+                    !in_titlebar && band.rect.contains(pointer.x, pointer.y)
+                } else {
+                    let span = band.rect.x..band.rect.x + band.rect.width;
+                    in_titlebar && span.contains(&pointer.x)
+                }
+            })
+            .map(|band| band.workspace_id)
     }
 
     /// The window-local rect of the slot a drop on `target` fills: the
     /// target bar's band, from where the landing gap painted (or the painted
     /// tab boundary when it has not yet), one painted tab wide.
     fn tab_drop_slot_rect(&self, target: TabSubtreeDropTarget, cx: &App) -> Option<Rect> {
-        let origin = self.workspace_drag_grid_origin();
-        let viewport = self.pane_viewport();
-        let lower_bar = self
-            .shell
-            .region_bar_rects(viewport, self.tab_bar_height, cx)
-            .into_iter()
-            .find(|(id, _)| *id == target.workspace_id);
-        let (y, height) = if let Some((_, rect)) = lower_bar {
-            (origin.y + rect.y, rect.height)
-        } else {
-            self.shell.workspace_rect(target.workspace_id, viewport, cx)?;
-            (0.0, self.tab_bar_height)
-        };
+        let Rect { y, height, .. } = self.workspace_tab_bar_rect(target.workspace_id, cx)?;
         let tabs = self.bar_sessions(target.workspace_id);
         let x = self.painted_tabs.landing_left(target.workspace_id, &tabs, target.index)?;
         Some(Rect { x, y, width: drop_gap_width(self.painted_tabs.slot_width(&tabs)), height })
@@ -11016,15 +11679,11 @@ impl TerminalView {
     /// no target and the release silently did nothing.
     fn region_body_tab_subtree_target(&self, pointer: DragPoint, cx: &App) -> Option<WorkspaceId> {
         let local = self.workspace_drag_layout_point(pointer);
-        let (workspace_id, _) =
-            self.shell.workspace_rects(self.pane_viewport(), cx).into_iter().find(
-                |(_, rect)| {
-                    local.x >= rect.x
-                        && local.x <= rect.x + rect.width
-                        && local.y >= rect.y
-                        && local.y <= rect.y + rect.height
-                },
-            )?;
+        let (workspace_id, _) = self
+            .shell
+            .workspace_rects(self.pane_viewport(), cx)
+            .into_iter()
+            .find(|(_, rect)| rect.contains_inclusive(local.x, local.y))?;
         Some(workspace_id)
     }
 
@@ -11051,7 +11710,7 @@ impl TerminalView {
         let external = self.resolve_external_tab_drop(pointer, ghost, window, cx);
         let Some(mut drag) = self.tab_subtree_drag else { return };
         let sole_tab = self.rendered_tabs.addresses().count() <= 1;
-        let tear_capable = sole_tab || self.shared.tab_transfer.load(Ordering::Acquire);
+        let tear_capable = sole_tab || self.shared.caps().has(Cap::TabTransfer);
         let tear_armed = tear_capable
             && external.is_none()
             && tab_tear_armed(
@@ -11112,24 +11771,17 @@ impl TerminalView {
     /// a server that moves tabs between windows, and another window open.
     fn tab_siblings_targetable(&self, cx: &App) -> bool {
         Self::cross_window_pointer_supported()
-            && self.shared.tab_transfer.load(Ordering::Acquire)
+            && self.shared.caps().has(Cap::TabTransfer)
             && !self.workspace_move_siblings(cx).is_empty()
     }
 
     /// Whether `pointer` is over the titlebar strip or any lower region's bar.
     fn point_over_tab_bar(&self, pointer: DragPoint, cx: &App) -> bool {
-        if (0.0..=self.tab_bar_height).contains(&pointer.y) {
-            return true;
-        }
-        let origin = self.workspace_drag_grid_origin();
-        self.shell.region_bar_rects(self.pane_viewport(), self.tab_bar_height, cx).into_iter().any(
-            |(_, rect)| {
-                pointer.x >= origin.x + rect.x
-                    && pointer.x <= origin.x + rect.x + rect.width
-                    && pointer.y >= origin.y + rect.y
-                    && pointer.y <= origin.y + rect.y + rect.height
-            },
-        )
+        self.in_titlebar_band(pointer)
+            || self
+                .window_tab_bands(cx)
+                .into_iter()
+                .any(|band| band.lower && band.rect.contains_inclusive(pointer.x, pointer.y))
     }
 
     /// End the tab drag and let the compositor move the whole window: the
@@ -11222,8 +11874,8 @@ impl TerminalView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<TabExternalTarget> {
-        let capable = self.shared.tab_transfer.load(Ordering::Acquire)
-            && self.shared.workspace_move.load(Ordering::Acquire);
+        let capable =
+            self.shared.caps().has(Cap::TabTransfer) && self.shared.caps().has(Cap::WorkspaceMove);
         let owner = (capable && Self::cross_window_pointer_supported())
             .then(|| self.drag_pointer_owner(pointer, window, cx));
         let Some(PointerOwner::Root { root: root_pointer, top }) = owner else {
@@ -11366,7 +12018,7 @@ impl TerminalView {
                 self.tab_settle_flight(ghost, pointer, target, cx)
             });
             self.begin_tab_drop_settle(&drag, flight.map(|flight| (target, flight)), cx);
-        } else if !self.shared.tab_transfer.load(Ordering::Acquire)
+        } else if !self.shared.caps().has(Cap::TabTransfer)
             && drag.pointer.is_some_and(|(pointer, bounds)| {
                 tab_tear_armed(
                     pointer,
@@ -11486,12 +12138,8 @@ impl TerminalView {
             tracing::warn!("workspace transfer state mutex poisoned");
             return;
         };
-        let begin = transfers.begin(
-            self.shared.tab_transfer.load(Ordering::Acquire),
-            tab_count,
-            request,
-            spec,
-        );
+        let begin =
+            transfers.begin(self.shared.caps().has(Cap::TabTransfer), tab_count, request, spec);
         drop(transfers);
         match begin {
             Ok(accepted) => {
@@ -11748,11 +12396,23 @@ impl TerminalView {
         self.region_chrome.drag = None;
     }
 
-    #[allow(clippy::too_many_lines, reason = "one region bar owns its complete interaction tree")]
-    #[allow(
-        clippy::excessive_nesting,
-        reason = "GPUI declarative element listeners nest by design"
-    )]
+    /// Keep a region tab drag tracking the cursor while it is over its own bar.
+    ///
+    /// Same rule as the titlebar: the slot freezes once the pointer leaves
+    /// this bar, so a ghost aimed at another section does not keep shuffling
+    /// the bar it left.
+    fn track_region_drag(
+        &mut self,
+        event: &DragMoveEvent<RegionTabDrag>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.region_chrome.drag else { return };
+        if self.point_in_workspace_tab_bar(event.event.position, drag.workspace_id, cx) {
+            self.update_region_drag(f32::from(event.event.position.x), cx);
+        }
+    }
+
     fn render_region_bar(
         &self,
         (workspace_id, rect): (WorkspaceId, Rect),
@@ -11775,21 +12435,7 @@ impl TerminalView {
             .bg(colors.bg)
             // Every move while a region tab drag is active, so the drag keeps
             // tracking the cursor after it leaves this bar's band.
-            .on_drag_move(cx.listener(
-                |view, event: &DragMoveEvent<RegionTabDrag>, _win, ctx| {
-                    // Same rule as the titlebar: the slot freezes once the
-                    // pointer leaves this bar, so a ghost aimed at another
-                    // section does not keep shuffling the bar it left.
-                    let Some(drag) = view.region_chrome.drag else { return };
-                    if view.point_in_workspace_tab_bar(
-                        event.event.position,
-                        drag.workspace_id,
-                        ctx,
-                    ) {
-                        view.update_region_drag(f32::from(event.event.position.x), ctx);
-                    }
-                },
-            ))
+            .on_drag_move(cx.listener(Self::track_region_drag))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|view, _: &MouseUpEvent, _win, _ctx| view.end_region_drag()),
@@ -11805,105 +12451,35 @@ impl TerminalView {
             // reserved strip never flashes terminal background.
             return row.into_any_element();
         };
-        let header = |badge: &GroupBadge,
-                      first_session: Option<SessionId>,
-                      index: usize,
-                      header_cx: &mut Context<Self>| {
-            let label = div()
-                .id(ElementId::from(format!("region-badge-{workspace_id}-{index}")))
-                .role(gpui::Role::Button)
-                .aria_label(badge.accessible_label())
-                .min_w(px(0.0))
-                .truncate()
-                .flex()
-                .items_center()
-                .px_2()
-                .h_full()
-                .text_color(colors.active_text)
-                .text_xs()
-                .cursor_grab()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    header_cx.listener(move |view, event: &MouseDownEvent, _win, ctx| {
-                        // GPUI must also receive the press to arm `on_drag`.
-                        view.arm_workspace_drag(
-                            workspace_id,
-                            first_session.map(|id| (id, event.position)),
-                            ctx,
-                        );
-                    }),
-                )
-                .on_drag(WorkspaceDragMarker, |_, _, _, app| app.new(|_| EmptyWorkspaceDragGhost))
-                .on_click(header_cx.listener(move |view, _, _window, ctx| {
-                    if let Some(session_id) = first_session {
-                        view.select_session_tab(session_id, ctx);
-                    } else {
-                        view.focus_workspace_region(workspace_id, ctx);
-                    }
-                }))
-                .hover(|style| style.rounded(px(4.0)).bg(colors.gradient_top))
-                .child(div().truncate().child(badge.label.clone()));
-            let mut pill = project_header(badge.accent, index != 0);
-            if badge.beads {
-                pill = pill.child(
-                    div()
-                        .id(ElementId::from(format!("region-beads-{workspace_id}")))
-                        .role(gpui::Role::Button)
-                        .aria_label(format!("Open {} Beads board", badge.label))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(26.0))
-                        .h_full()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(colors.gradient_top))
-                        .on_hover(header_cx.listener(move |view, hovered: &bool, _window, ctx| {
-                            let refresh =
-                                view.shared.beads_boards.lock().is_ok_and(|mut boards| {
-                                    boards.hover(workspace_id, HoverSource::Bead, *hovered);
-                                    boards.needs_refresh(workspace_id, BEADS_HOVER_REFRESH_AGE)
-                                });
-                            if *hovered && refresh {
-                                request_beads_board_or_log(
-                                    &view.sink,
-                                    workspace_id,
-                                    "region hover refresh",
-                                );
-                            }
-                            ctx.notify();
-                        }))
-                        .on_mouse_down(MouseButton::Left, |_, _window, ctx| {
-                            ctx.stop_propagation();
-                        })
-                        .on_click(header_cx.listener(move |view, _, _window, ctx| {
-                            let refresh =
-                                view.shared.beads_boards.lock().is_ok_and(|mut boards| {
-                                    boards.toggle_pin(workspace_id);
-                                    boards.needs_refresh(workspace_id, BEADS_HOVER_REFRESH_AGE)
-                                });
-                            if refresh {
-                                request_beads_board_or_log(
-                                    &view.sink,
-                                    workspace_id,
-                                    "region pin refresh",
-                                );
-                            }
-                            ctx.notify();
-                        }))
-                        // The workspace's own accent, so a Beads pill still
-                        // carries its identity color where the dot would sit.
-                        .child(beads_graph_icon(badge.accent)),
-                );
-            } else {
-                pill = pill.child(workspace_pill_dot(badge.accent));
-            }
-            pill.child(label).into_any_element()
-        };
         if bar.tabs.is_empty()
             && let Some(badge) = &bar.badge
         {
-            row = row.child(header(badge, None, 0, cx));
+            let slot = RegionTabSlot { workspace_id, index: 0 };
+            row = row.child(Self::region_badge(badge, None, slot, colors, cx));
         }
+        let (cells, active) = self.region_bar_cells(bar, rect.height, colors, cx);
+        if let Some(&(first, _)) = bar.tabs.first() {
+            row = row.track_scroll(&self.painted_tabs.strip_scroll(
+                first,
+                active,
+                (cells.len(), rect.width),
+                window,
+            ));
+        }
+        row.children(cells).into_any_element()
+    }
+
+    /// One lower bar's run of cells, in the order every strip lowers a run
+    /// ([`strip_slots`]), and the cell its scroll keeps in view: the bar's
+    /// shown tab.
+    fn region_bar_cells(
+        &self,
+        bar: &RegionBarData,
+        height: f32,
+        colors: &TabBarColors,
+        cx: &mut Context<Self>,
+    ) -> (Vec<gpui::AnyElement>, Option<(SessionId, usize)>) {
+        let workspace_id = bar.workspace_id;
         // A tab's ghost is the tab at the width it painted, so it sits where
         // it was grabbed, and a gap is one painted tab wide.
         let painted = &self.painted_tabs;
@@ -11911,19 +12487,34 @@ impl TerminalView {
         let dragged = self.region_chrome.drag.map(|drag| drag.session_id);
         let now = Instant::now();
         let motion = &self.tab_drop_motion;
-        let full_gap = drop_gap_width(painted.slot_width(&sessions));
-        let gap = |slot: GapSlot| {
-            let open = motion.gap(slot, now);
-            (open > 0.0).then(|| drop_gap(full_gap * open, colors, painted, slot))
+        let gaps = DropGaps {
+            motion,
+            painted,
+            colors,
+            full: drop_gap_width(painted.slot_width(&sessions)),
+            now,
         };
+        let run = bar
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, (session_id, tab))| (index, Some(*session_id), tab.badge.is_some()));
         let mut cells: Vec<gpui::AnyElement> = Vec::new();
         let mut active = None;
-        for (index, &(session_id, ref tab)) in bar.tabs.iter().enumerate() {
-            cells.extend(gap(GapSlot::BeforeGroup(session_id)));
-            if let Some(badge) = &tab.badge {
-                cells.push(header(badge, tab.group_target, index, cx));
-            }
-            cells.extend(gap(GapSlot::Before(session_id)));
+        for strip_slot in strip_slots(run, Some(GapSlot::Empty(workspace_id))) {
+            let index = match strip_slot {
+                StripSlot::Gap(gap) => {
+                    cells.extend(gaps.at(gap));
+                    continue;
+                }
+                StripSlot::Badge(index) => {
+                    let slot = RegionTabSlot { workspace_id, index };
+                    cells.extend(Self::region_group_badge(&bar.tabs, slot, colors, cx));
+                    continue;
+                }
+                StripSlot::Tab(index) => index,
+            };
+            let Some(&(session_id, ref tab)) = bar.tabs.get(index) else { continue };
             if tab.is_active() {
                 active = Some((session_id, cells.len()));
             }
@@ -11932,7 +12523,7 @@ impl TerminalView {
                 title: String::new(),
                 colors: *colors,
                 width: painted.tab(session_id).map_or(TAB_WIDTH, |span| span.1),
-                height: rect.height,
+                height,
                 grab: std::rc::Rc::default(),
             };
             let open = motion.slot(session_id, now);
@@ -11944,19 +12535,96 @@ impl TerminalView {
                 cx,
             ));
         }
-        cells.extend(gap(bar
-            .tabs
-            .last()
-            .map_or(GapSlot::Empty(workspace_id), |&(last, _)| GapSlot::After(last))));
-        if let Some(&first) = sessions.first() {
-            row = row.track_scroll(&painted.strip_scroll(
-                first,
-                active,
-                (cells.len(), rect.width),
-                window,
-            ));
-        }
-        row.children(cells).into_any_element()
+        (cells, active)
+    }
+
+    /// The project pill heading the tab at `slot`, when that tab heads a group.
+    fn region_group_badge(
+        tabs: &[(SessionId, TabData)],
+        slot: RegionTabSlot,
+        colors: &TabBarColors,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let (_, tab) = tabs.get(slot.index)?;
+        let badge = tab.badge.as_ref()?;
+        Some(Self::region_badge(badge, tab.group_target, slot, colors, cx))
+    }
+
+    /// One lower bar's project pill: the shared [`project_pill`] with this
+    /// bar's session-keyed wiring. `slot.index` is the tab it heads; a pill
+    /// that is not the bar's first is inset from the group before it.
+    ///
+    /// A press arms the workspace drag, a click returns to `first_session`
+    /// (the group's last shown tab) or, in a bar with no tabs, focuses the
+    /// empty region.
+    fn region_badge(
+        badge: &GroupBadge,
+        first_session: Option<SessionId>,
+        slot: RegionTabSlot,
+        colors: &TabBarColors,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let RegionTabSlot { workspace_id, index } = slot;
+        let label = project_pill_label(
+            ElementId::from(format!("region-badge-{workspace_id}-{index}")),
+            badge,
+            colors,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, event: &MouseDownEvent, _win, ctx| {
+                // GPUI must also receive the press to arm `on_drag`.
+                view.arm_workspace_drag(
+                    workspace_id,
+                    first_session.map(|id| (id, event.position)),
+                    ctx,
+                );
+            }),
+        )
+        .on_drag(WorkspaceDragMarker, |_, _, _, app| app.new(|_| EmptyWorkspaceDragGhost))
+        .on_click(cx.listener(move |view, _, _window, ctx| {
+            if let Some(session_id) = first_session {
+                view.select_session_tab(session_id, ctx);
+            } else {
+                view.focus_workspace_region(workspace_id, ctx);
+            }
+        }));
+        let beads = badge.beads.then(|| Self::region_beads_button(badge, workspace_id, colors, cx));
+        project_pill(badge, index != 0, beads, label)
+    }
+
+    /// A lower pill's Beads button: hover previews the workspace's board and
+    /// a click pins it, each refreshing a board that has gone stale.
+    fn region_beads_button(
+        badge: &GroupBadge,
+        workspace_id: WorkspaceId,
+        colors: &TabBarColors,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        project_pill_beads(ElementId::from(format!("region-beads-{workspace_id}")), badge, colors)
+            .on_hover(cx.listener(move |view, hovered: &bool, _window, ctx| {
+                let refresh = view.shared.beads_boards.lock().is_ok_and(|mut boards| {
+                    boards.hover(workspace_id, HoverSource::Bead, *hovered);
+                    boards.needs_refresh(workspace_id, BEADS_HOVER_REFRESH_AGE)
+                });
+                if *hovered && refresh {
+                    request_beads_board_or_log(&view.sink, workspace_id, "region hover refresh");
+                }
+                ctx.notify();
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _window, ctx| {
+                ctx.stop_propagation();
+            })
+            .on_click(cx.listener(move |view, _, _window, ctx| {
+                let refresh = view.shared.beads_boards.lock().is_ok_and(|mut boards| {
+                    boards.toggle_pin(workspace_id);
+                    boards.needs_refresh(workspace_id, BEADS_HOVER_REFRESH_AGE)
+                });
+                if refresh {
+                    request_beads_board_or_log(&view.sink, workspace_id, "region pin refresh");
+                }
+                ctx.notify();
+            }))
     }
 
     /// Press, drag and click wiring for one region bar tab.
@@ -12044,6 +12712,7 @@ impl TerminalView {
             .into_any_element()
     }
 
+    /// One tab in a lower region's bar: the titlebar tab's look (flash blend,
     /// AI dot, context suffix) minus its keyboard chrome.
     ///
     /// Drag-reorder is not part of that subtraction. A region bar holds every
@@ -12070,78 +12739,34 @@ impl TerminalView {
             return Some(narrowed_slot(ghost.width * open, in_hand.then_some(&ghost.colors)));
         }
         ghost.title.clone_from(&tab.title);
-        let colors = &ghost.colors;
+        // Copied out: the ghost moves into the drag listener below.
+        let colors = ghost.colors;
         let separator = !tab.group_end && slot.index + 1 < tabs.len();
-        let base_bg = if tab.is_active() { colors.active_bg } else { colors.bg };
-        let bg = flash_blend(base_bg, colors.accent, tab.tab_flash);
-        let fg = tab_foreground(tab, colors);
-        let mark = tab.is_focused().then(|| focus_mark(tab.group_accent.unwrap_or(colors.accent)));
-        let hover_bg = gpui::Rgba {
-            r: (colors.bg.r + 0.04).min(1.0),
-            g: (colors.bg.g + 0.04).min(1.0),
-            b: (colors.bg.b + 0.04).min(1.0),
-            a: colors.bg.a,
-        };
-        // Same as the titlebar: the flexed label truncates at the real edge,
-        // so a fixed column budget only cuts the title short of its own slot.
-        let display = tab.title.clone();
-        let agent_glyph = tab.agent_active.then(|| agent_active_glyph(colors.accent));
-        let device =
-            tab.device.as_ref().map(|device| tab_device_glyph(device, colors.accent, colors.text));
-        let ai_dot = tab
-            .ai_indicator
-            .map(|color| div().size(px(6.0)).rounded_full().bg(color).mr_2().into_any_element());
-        let suffix = tab.context_suffix.as_ref().map(|suffix| {
-            div().text_color(suffix.color).child(suffix.text.clone()).into_any_element()
-        });
+        let fg = tab_foreground(tab, &colors);
+        let hover_bg = tab_hover_tone(&colors);
         let hover_group = format!("region-tab-{session_id}");
         let mirror = Self::region_tab_mirror(session_id, &tab.title, (fg, &hover_group), cx);
         let close = tab.is_focused().then(|| Self::region_tab_close(session_id, fg, cx));
-        let element = div()
-            .id(ElementId::from(format!("region-tab-{session_id}")))
-            .group(hover_group)
-            .role(gpui::Role::Tab)
-            .aria_label(scribe_client::titlebar::tab_accessible_label(tab))
-            .aria_selected(tab.is_active())
-            .relative()
-            .flex()
-            .items_center()
-            .flex_grow(1.0)
-            .flex_shrink_1()
-            .flex_basis(px(TAB_WIDTH))
-            .min_w(px(tab_min_width(tab)))
-            .max_w(px(TAB_MAX_WIDTH))
-            .overflow_hidden()
-            .h_full()
-            .px_2()
-            .text_color(fg)
-            .text_xs()
-            .when(separator, |this| this.border_r_1().border_color(colors.separator))
-            .cursor_pointer()
-            .when(!tab.is_active(), |this| this.hover(move |s| s.bg(hover_bg)))
-            // The same raised card the titlebar's open tab wears, edged like
-            // the pane card it bridges into; flash rides the same card.
-            .children(tab_surface(tab, colors,
-                (!in_hand && (tab.is_active() || tab.tab_flash.is_some())).then_some(bg)))
-            // The ghost in hand is the tab; its slot stays as an empty recess.
-            .children(in_hand.then(|| drag_placeholder(colors)))
-            .child(painted.tab_probe(session_id))
-            .map(|tab| Self::region_tab_interactions(tab, session_id, slot, ghost, cx))
-            .when(!in_hand, |tab| {
-                tab.children(mark)
-                    .children(device)
-                    .children(agent_glyph)
-                    .children(ai_dot)
-                    // `truncate`, as in the titlebar: without it a title that
-                    // outgrows the flexed slot once the AI dot appears wraps
-                    // onto a second line inside the fixed-height tab and the
-                    // visible text rides up.
-                    .child(div().flex_1().truncate().child(display))
-                    .children(suffix)
-                    .child(mirror)
-                    .children(close)
-            })
-            .into_any_element();
+        let content =
+            TabContent::for_tab(tab, &colors).with_controls(Some(mirror.into_any_element()), close);
+        // The same cell the titlebar's tab is: the raised card of the open
+        // tab, edged like the pane card it bridges into, with the flash riding
+        // the same card, and an empty recess while the ghost in hand is the
+        // tab. Hover is a style here, where the titlebar tracks it as state.
+        let element = tab_cell(
+            ElementId::from(format!("region-tab-{session_id}")),
+            tab,
+            &colors,
+            TabCellState { in_hand, hovered: false },
+        )
+        .group(hover_group)
+        .when(separator, |this| this.border_r_1().border_color(colors.separator))
+        .cursor_pointer()
+        .when(!tab.is_active(), |this| this.hover(move |s| s.bg(hover_bg)))
+        .child(painted.tab_probe(session_id))
+        .map(|tab| Self::region_tab_interactions(tab, session_id, slot, ghost, cx))
+        .when(!in_hand, |tab| content.attach(tab))
+        .into_any_element();
         Some(element)
     }
 
@@ -12227,7 +12852,7 @@ impl TerminalView {
 
     /// Translate a window pointer position into the grid band's local space.
     fn grid_local_position(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
-        let bounds = self.grid_area.get()?;
+        let bounds = self.geometry.grid_area.get()?;
         Some((
             f32::from(position.x) - f32::from(bounds.origin.x),
             f32::from(position.y) - f32::from(bounds.origin.y),
@@ -12332,21 +12957,21 @@ impl TerminalView {
         if let Some(divider) =
             workspace_layout::hit_test_workspace_divider(&workspace_dividers, x, y)
         {
-            self.pointer.workspace_divider_drag =
-                Some(workspace_layout::start_workspace_drag(divider));
+            self.pointer.drag =
+                GridDrag::WorkspaceDivider(workspace_layout::start_workspace_drag(divider));
             return true;
         }
         let dividers = self.shell.dividers(viewport, self.tab_bar_height, cx);
         let Some(divider) = divider::hit_test_divider(&dividers, x, y) else {
             return false;
         };
-        self.pointer.divider_drag = Some(divider::start_drag(divider, viewport));
+        self.pointer.drag = GridDrag::PaneDivider(divider::start_drag(divider, viewport));
         true
     }
 
     /// Apply an in-flight divider drag and republish both panes' geometry.
     fn drag_divider(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
-        if let Some(drag) = self.pointer.workspace_divider_drag {
+        if let GridDrag::WorkspaceDivider(drag) = self.pointer.drag {
             let Some((x, y)) = self.grid_local_position(position) else { return true };
             let mouse_pos = match drag.direction {
                 SplitDirection::Horizontal => x,
@@ -12362,13 +12987,14 @@ impl TerminalView {
             }
             return true;
         }
-        let Some(drag) = self.pointer.divider_drag else { return false };
+        let GridDrag::PaneDivider(drag) = self.pointer.drag else { return false };
         let Some((x, y)) = self.grid_local_position(position) else { return true };
         let mouse_pos = match drag.direction {
             SplitDirection::Horizontal => x,
             SplitDirection::Vertical => y,
         };
-        if self.shell.set_pane_ratio(drag.first_pane, divider::drag_ratio(&drag, mouse_pos), cx) {
+        let ratio = divider::drag_ratio(&drag, mouse_pos);
+        if self.shell.set_pane_ratio(drag.first_pane, drag.second_pane, ratio, cx) {
             self.after_layout_change(cx);
         }
         true
@@ -12462,6 +13088,15 @@ impl TerminalView {
     }
 
     fn move_over_grid(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        // Motion with no button down while a press is recorded as held: the
+        // release was never delivered. `pressed_button` is only believed while
+        // no other button has come up since, see `release_while_held`.
+        if event.pressed_button.is_none()
+            && self.grid_gesture_held()
+            && !self.pointer.release_while_held
+        {
+            self.abandon_grid_gestures(cx);
+        }
         if matches!(self.pointer.drag, GridDrag::JumpButton(_)) {
             return;
         }
@@ -12498,36 +13133,94 @@ impl TerminalView {
         self.extend_selection(event.position, cx);
     }
 
-    /// Resolve a left release over the grid band, ending whichever gesture the
-    /// matching press started.
-    fn release_over_grid(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
-        // Unconditional and first: a Shift-drag selection over a mouse-tracking
-        // application can end with this same release claimed by
-        // `forward_mouse_release` below (Shift let go before the button, or an
-        // unmodified release once tracking owns the pointer), so `finish_selection`
-        // never runs. Clearing the drag guard only there would leave it stuck set
-        // and permanently block a later repaint from dropping the selection this
-        // gesture leaves behind.
-        self.with_focused_grid(DisplayOnlyTerminal::end_selection_drag);
-        if self.cancel_jump_button(cx) {
-            return;
+    /// End whatever the press of `event`'s button started.
+    ///
+    /// Called for every button release the window sees, from one capture-phase
+    /// listener ([`Self::gesture_end_probe`]). It does not depend on which
+    /// element is under the pointer, so a release over the titlebar, over an
+    /// overlay, outside the window, or over a child that stops the event (the
+    /// find box) ends the gesture all the same. Running it twice is harmless:
+    /// the second call finds nothing held.
+    ///
+    /// A forwarded press gets its release whichever button it was; the left
+    /// button also ends the client's own gesture. A selection settles like any
+    /// other wherever the button comes up, copy-on-select included.
+    fn end_grid_gesture(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        self.forward_mouse_release(event);
+        if event.button == MouseButton::Left {
+            self.end_left_gesture(cx);
         }
-        // The press already opened a link, so this release belongs to a gesture
-        // that is over. Forwarding it would hand a mouse-tracking application a
-        // release with no press.
-        if self.pointer.drag == GridDrag::Link {
-            self.pointer.drag = GridDrag::Idle;
-            return;
+        // A press still recorded after this release belongs to another button
+        // that is still down.
+        self.pointer.release_while_held = self.grid_gesture_held();
+    }
+
+    /// End the client's own gesture, which only the left button starts.
+    fn end_left_gesture(&mut self, cx: &mut Context<Self>) {
+        match std::mem::replace(&mut self.pointer.drag, GridDrag::Idle) {
+            GridDrag::Selecting => {
+                self.with_focused_grid(DisplayOnlyTerminal::end_selection_drag);
+                self.finish_selection(cx);
+            }
+            GridDrag::JumpButton(_) => cx.notify(),
+            GridDrag::ScrollbarThumb(session_id) => self.release_scrollbar(session_id, cx),
+            // The press already opened a link, or a divider was dragged: the
+            // gesture is over and the release means nothing more.
+            GridDrag::Link
+            | GridDrag::PaneDivider(_)
+            | GridDrag::WorkspaceDivider(_)
+            | GridDrag::Idle => {}
         }
-        if self.release_board(cx)
-            || self.pointer.workspace_divider_drag.take().is_some()
-            || self.pointer.divider_drag.take().is_some()
-            || self.release_scrollbar(cx)
-            || self.forward_mouse_release(event)
-        {
-            return;
+    }
+
+    /// End every held gesture with no release to go by.
+    ///
+    /// A button-up can be lost: a compositor grab, a Wayland pointer leave
+    /// mid-drag, or the window losing the pointer to another one. A window
+    /// deactivation proves the button is no longer held. So does pointer
+    /// motion that reports no button down, unless another button has come up
+    /// during the hold: the Wayland backend then reports none for the rest of
+    /// it. A selection keeps what it reached but is not copied, because the
+    /// release that would have settled it was never seen.
+    fn abandon_grid_gestures(&mut self, cx: &mut Context<Self>) {
+        self.pointer.release_while_held = false;
+        self.release_forwarded_buttons();
+        match std::mem::replace(&mut self.pointer.drag, GridDrag::Idle) {
+            GridDrag::Selecting => {
+                self.with_focused_grid(DisplayOnlyTerminal::end_selection_drag);
+            }
+            GridDrag::JumpButton(_) => cx.notify(),
+            GridDrag::ScrollbarThumb(session_id) => self.release_scrollbar(session_id, cx),
+            GridDrag::Link
+            | GridDrag::PaneDivider(_)
+            | GridDrag::WorkspaceDivider(_)
+            | GridDrag::Idle => {}
         }
-        self.finish_selection(cx);
+    }
+
+    /// Whether a press is recorded as still held: a client gesture, or a
+    /// button forwarded to an application.
+    fn grid_gesture_held(&self) -> bool {
+        !matches!(self.pointer.drag, GridDrag::Idle) || !self.pointer.reported.held.is_empty()
+    }
+
+    /// The window-level listener that ends grid gestures.
+    ///
+    /// Registered in paint, for the capture phase and with no hover test.
+    /// The grid band's own `on_mouse_up` fires only while the band is hovered
+    /// and the event bubbles to it, and its `on_mouse_up_out` only while it is
+    /// not hovered; a child inside the band that stops the release (the find
+    /// box, a Beads lane control) leaves neither to fire.
+    fn gesture_end_probe(cx: &mut Context<Self>) -> gpui::AnyElement {
+        let handle = cx.weak_entity();
+        let on_release = move |event: &MouseUpEvent, phase, _: &mut Window, app: &mut App| {
+            if phase == gpui::DispatchPhase::Capture {
+                handle.update(app, |view, view_cx| view.end_grid_gesture(event, view_cx)).ok();
+            }
+        };
+        canvas(|_, _, _| {}, move |_, (), window, _| window.on_mouse_event(on_release))
+            .absolute()
+            .into_any_element()
     }
 
     /// Let go of either board gesture, reporting whether one was held.
@@ -12543,14 +13236,7 @@ impl TerminalView {
                 (card || resize, drag)
             });
         if let Some(drag) = drag {
-            let accepted = self
-                .shared
-                .beads_panels
-                .lock()
-                .is_ok_and(|mut panels| panels.queue_card_drop(&drag));
-            if accepted && let Ok(mut boards) = self.shared.beads_boards.lock() {
-                boards.apply_card_drop(drag);
-            }
+            commit_card_drop(&self.shared.beads_boards, &self.shared.beads_panels, drag);
         }
         if released {
             cx.notify();
@@ -12564,14 +13250,24 @@ impl TerminalView {
     /// to describe, so there is nothing to draw. The marks are cloned out of
     /// the shared store rather than borrowed because the drain writes them from
     /// another thread and the element outlives this call.
-    fn scrollbar_paint(&self, session_id: SessionId) -> Option<ScrollbarPaint> {
+    fn scrollbar_paint(
+        &self,
+        frame: &FrameSnapshot,
+        session_id: SessionId,
+    ) -> Option<ScrollbarPaint> {
         let state = Rc::clone(self.scrollbars.panes.get(&session_id)?);
-        let metrics = self.pane_frame(session_id)?.metrics;
+        let published = frame.frame(session_id)?;
+        let metrics = published.metrics;
+        // The ticks are placed against this frame's history, so the marks are
+        // first moved past the rows the grid had evicted when it was captured.
         let marks = self
             .shared
             .prompt_marks
             .lock()
-            .map(|marks| marks.marks(session_id).to_vec())
+            .map(|mut marks| {
+                marks.settle_evictions(session_id, published.evictions);
+                marks.marks(session_id).to_vec()
+            })
             .unwrap_or_default();
         Some(ScrollbarPaint { state, metrics, marks, style: self.scrollbars.style })
     }
@@ -12607,7 +13303,7 @@ impl TerminalView {
             },
         );
         for (session_id, state) in &self.scrollbars.panes {
-            if !self.pane_bounds.contains_key(session_id) {
+            if !self.geometry.pane_bounds.contains_key(session_id) {
                 continue;
             }
             let display_offset = offsets.get(session_id).copied().unwrap_or(0);
@@ -12644,8 +13340,10 @@ impl TerminalView {
     fn retire_scrollbars(&mut self, live: &HashSet<SessionId>) {
         self.scrollbars.panes.retain(|session_id, _| live.contains(session_id));
         self.jump_button_focus.retain(|session_id, _| live.contains(session_id));
-        if self.scrollbars.drag.is_some_and(|session| !live.contains(&session)) {
-            self.scrollbars.drag = None;
+        if let GridDrag::ScrollbarThumb(session) = self.pointer.drag
+            && !live.contains(&session)
+        {
+            self.pointer.drag = GridDrag::Idle;
         }
     }
 
@@ -12770,7 +13468,7 @@ impl TerminalView {
             state.opacity = 1.0;
             state.fade_start = None;
             drop(state);
-            self.scrollbars.drag = Some(session_id);
+            self.pointer.drag = GridDrag::ScrollbarThumb(session_id);
             cx.notify();
             return true;
         }
@@ -12782,7 +13480,7 @@ impl TerminalView {
     /// Continue an in-flight thumb drag. Returns `true` while a drag owns the
     /// pointer, so motion never doubles as a selection extension.
     fn drag_scrollbar(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
-        let Some(session_id) = self.scrollbars.drag else { return false };
+        let GridDrag::ScrollbarThumb(session_id) = self.pointer.drag else { return false };
         let Some(layout) = self.scrollbar_layout(session_id) else { return true };
         let Some(state) = self.scrollbars.panes.get(&session_id) else { return true };
         let width = state.borrow().current_width(self.scrollbars.style.width);
@@ -12792,15 +13490,13 @@ impl TerminalView {
         true
     }
 
-    /// Finish a thumb drag, re-arming the fade unless the pointer is still
-    /// hovering. Returns `true` when a drag was actually in flight.
-    fn release_scrollbar(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(session_id) = self.scrollbars.drag.take() else { return false };
+    /// Finish `session_id`'s thumb drag, re-arming the fade unless the pointer
+    /// is still hovering.
+    fn release_scrollbar(&self, session_id: SessionId, cx: &mut Context<Self>) {
         if let Some(state) = self.scrollbars.panes.get(&session_id) {
             state.borrow_mut().on_drag_end();
         }
         cx.notify();
-        true
     }
 
     /// Move `session_id`'s viewport to an absolute `display_offset`.
@@ -12834,19 +13530,18 @@ impl TerminalView {
         // affordances can never disagree about whether an update is offered.
         let update_version =
             self.shared.update.lock().ok().and_then(|state| state.version().map(str::to_owned));
-        let move_targets: Vec<WorkspaceMoveTarget> =
-            if self.shared.workspace_move.load(Ordering::Acquire) {
-                self.workspace_move_siblings(cx).into_iter().map(|(_, sibling)| sibling).collect()
-            } else {
-                Vec::new()
-            };
+        let move_targets: Vec<WorkspaceMoveTarget> = if self.shared.caps().has(Cap::WorkspaceMove) {
+            self.workspace_move_siblings(cx).into_iter().map(|(_, sibling)| sibling).collect()
+        } else {
+            Vec::new()
+        };
         let mut entries = build_entries(
             update_version.as_deref(),
             &profile_names,
             active.as_deref(),
             &move_targets,
         );
-        if self.shared.tab_transfer.load(Ordering::Acquire) {
+        if self.shared.caps().has(Cap::TabTransfer) {
             entries.extend(tab_move_entries(&move_targets));
         }
         if let Some(target) = &self.shared.remote_target {
@@ -12973,8 +13668,7 @@ impl TerminalView {
         if query.is_empty() {
             return;
         }
-        let Some(session_id) = self.shared.active_session.lock().ok().and_then(|guard| *guard)
-        else {
+        let Some(session_id) = self.focused_session() else {
             tracing::debug!("find query typed with no attached pane; nothing to search");
             return;
         };
@@ -13001,8 +13695,7 @@ impl TerminalView {
     /// Best-effort: the server drops the same snapshot on the session's next
     /// output, so a dropped release costs memory until then and nothing else.
     fn send_search_closed(&self) {
-        let Some(session_id) = self.shared.active_session.lock().ok().and_then(|guard| *guard)
-        else {
+        let Some(session_id) = self.focused_session() else {
             return;
         };
         if let Err(error) = self.sink.search_closed(session_id) {
@@ -13045,9 +13738,8 @@ impl TerminalView {
                 pane.with_terminal(|terminal| {
                     scroll_delta_to_current_match(
                         match_row,
-                        terminal.content().rows.len(),
+                        &terminal.content().viewport_map(),
                         terminal.history_size(),
-                        terminal.display_offset(),
                     )
                 })
             })
@@ -13069,9 +13761,8 @@ impl TerminalView {
         let Some(overlay) = self.find_overlay.as_ref() else {
             return Vec::new();
         };
-        let rows = content.rows.len();
         let cols = content.rows.first().map_or(0, |row| row.len());
-        overlay.read(cx).highlights(rows, cols, content.display_offset)
+        overlay.read(cx).highlights(&content.viewport_map(), cols)
     }
 
     fn query_input_action(&self, event: &KeyDownEvent) -> FindInputAction {
@@ -13281,11 +13972,7 @@ impl TerminalView {
         let terminal_config = &self.config.config().config.terminal;
         let scroll_pin_enabled = terminal_config.scroll.scroll_pin;
         let ai_provider_enabled = self
-            .shared
-            .active_session
-            .lock()
-            .ok()
-            .and_then(|guard| *guard)
+            .focused_session()
             .and_then(|session_id| {
                 let ai = self.shared.ai.lock().ok()?;
                 ai.tracker.provider_for_session(session_id)
@@ -13306,14 +13993,6 @@ impl TerminalView {
             return false;
         }
         self.pointer.drag = GridDrag::JumpButton(session_id);
-        cx.notify();
-        true
-    }
-
-    /// Cancel a held jump-control gesture without reporting its release.
-    fn cancel_jump_button(&mut self, cx: &mut Context<Self>) -> bool {
-        let GridDrag::JumpButton(_) = self.pointer.drag else { return false };
-        self.pointer.drag = GridDrag::Idle;
         cx.notify();
         true
     }
@@ -13386,6 +14065,17 @@ impl TerminalView {
     /// after output, scroll, or resize, while ordinary motion inside one cell
     /// never repeats the URL scan.
     fn refresh_osc8_hover(&mut self, position: Point<Pixels>) -> bool {
+        self.refresh_osc8_hover_from(position, None)
+    }
+
+    /// [`Self::refresh_osc8_hover`] against a named read of the panes: the
+    /// frame being painted when it passes its snapshot, the live publication
+    /// for a pointer move that passes none.
+    fn refresh_osc8_hover_from(
+        &mut self,
+        position: Point<Pixels>,
+        frame: Option<&FrameSnapshot>,
+    ) -> bool {
         let Some(session_id) = self.pane_at(position) else {
             return self.osc8_hover.clear();
         };
@@ -13395,8 +14085,9 @@ impl TerminalView {
         let Some(cell) = cell_at(bounds, &self.font, position) else {
             return self.osc8_hover.clear();
         };
-        let Some(content) = self.pane_frame(session_id).map(|frame| Arc::clone(&frame.content))
-        else {
+        let published = frame
+            .map_or_else(|| self.pane_frame(session_id), |frame| frame.frame(session_id).cloned());
+        let Some(content) = published.map(|published| Arc::clone(&published.content)) else {
             return self.osc8_hover.clear();
         };
         let key = Osc8HoverCell {
@@ -13433,10 +14124,20 @@ impl TerminalView {
     fn link_at(&self, position: Point<gpui::Pixels>) -> Option<HoveredLink> {
         let bounds = self.focused_grid_bounds()?;
         let cell = cell_at(bounds, &self.font, position)?;
-        if self.render_frames.is_some() {
-            return self.focused_pane()?.try_read(|terminal| terminal.link_at(cell))?;
-        }
         self.with_focused_grid(|terminal| terminal.link_at(cell))?
+    }
+
+    /// [`Self::link_at`] for the frame being painted: resolved against the
+    /// pane that frame focuses, and without waiting on a parse. A paint that
+    /// cannot take the pane's lock at once draws no underline this frame.
+    fn frame_link_at(
+        &self,
+        frame: &FrameSnapshot,
+        position: Point<gpui::Pixels>,
+    ) -> Option<HoveredLink> {
+        let session_id = frame.focused?;
+        let cell = cell_at(self.pane_grid_bounds(session_id)?, &self.font, position)?;
+        self.pane_for(session_id)?.try_read(|terminal| terminal.link_at(cell))?
     }
 
     /// Open the link under a Ctrl+click, reporting whether there was one.
@@ -13644,7 +14345,7 @@ impl TerminalView {
             return Vec::new();
         };
         let Some(candidates) = self.with_focused_grid(|terminal| {
-            terminal.smart_selection_actions(&self.smart_selection, cell)
+            terminal.smart_selection_actions(&self.settings.smart_selection, cell)
         }) else {
             return Vec::new();
         };
@@ -13673,13 +14374,11 @@ impl TerminalView {
     /// The `\(path)` / `\(user)` / `\(host)` values a smart-selection action
     /// parameter interpolates against, read from the server-reported chrome.
     fn action_expansion_values(&self) -> ActionExpansionValues {
-        let cwd = self.shared.active_session.lock().ok().and_then(|guard| *guard).and_then(
-            |session_id| {
-                let metadata = self.shared.chrome_metadata.lock().ok()?;
-                let cwd = metadata.session(session_id)?.cwd.as_ref()?;
-                Some(cwd.to_string_lossy().into_owned())
-            },
-        );
+        let cwd = self.focused_session().and_then(|session_id| {
+            let metadata = self.shared.chrome_metadata.lock().ok()?;
+            let cwd = metadata.session(session_id)?.cwd.as_ref()?;
+            Some(cwd.to_string_lossy().into_owned())
+        });
         ActionExpansionValues {
             cwd,
             user: std::env::var("USER").unwrap_or_default(),
@@ -13687,30 +14386,62 @@ impl TerminalView {
         }
     }
 
-    /// Open a modal dialog, subscribing so a choice or a backdrop click tears the
-    /// overlay down. The other overlays are dismissed so only one modal is up.
+    /// Open a modal dialog that answers with `reply`, subscribing so a choice
+    /// or a backdrop click tears the overlay down. The other overlays are
+    /// dismissed so only one modal is up. Returns whether the dialog opened.
     ///
-    /// The resolved [`DialogOutcome`] is routed before the overlay is dropped,
-    /// so a modal that owns a side effect — today the update confirmation —
-    /// performs it. Modals whose outcome is not wired yet simply close.
-    fn open_dialog(&mut self, dialog: AnyDialog, cx: &mut Context<Self>) {
+    /// There is one modal slot, so a newcomer displaces whatever is in it, and
+    /// what happens to the displaced dialog is decided here rather than left to
+    /// each caller. A server-held prompt is never displaced: the newcomer is
+    /// refused and the caller keeps or drops what it wanted to ask, because
+    /// the server is holding a peer, a PTY program or an agent's call open for
+    /// an answer only the user can give, and the prompt would not come back.
+    /// Any other dialog gives way unanswered, which for each of them is its
+    /// safe outcome; a displaced paste confirmation takes its parked bytes
+    /// with it unless the newcomer is the gate's next confirmation.
+    ///
+    /// The resolved [`DialogOutcome`] is routed with the reply after the
+    /// overlay is dropped, so a routed action may raise another overlay.
+    fn open_dialog(
+        &mut self,
+        dialog: AnyDialog,
+        reply: ModalReply,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(open) = self.dialog.as_ref() {
+            if open.reply.is_server_held() {
+                tracing::warn!("dialog not opened: a server-held prompt is waiting for an answer");
+                return false;
+            }
+            if matches!(open.reply, ModalReply::Paste) && !matches!(reply, ModalReply::Paste) {
+                tracing::info!("paste dropped: its confirmation gave way to another dialog");
+                self.clipboard.gate.update(cx, |gate, _| gate.cancel());
+            }
+        }
         self.command_palette = None;
         self.context_menu = None;
         self.remote_probe = None;
         self.remote_connect.close();
         let colors = DialogColors::from(&self.chrome);
         let view = cx.new(|cx| DialogView::new(dialog, colors, cx));
-        cx.subscribe(&view, |this, _view, event: &DialogEvent, ctx| {
+        cx.subscribe(&view, |this, chosen_in, event: &DialogEvent, ctx| {
             let DialogEvent::Chosen(outcome) = event;
+            // Only the modal on screen may resolve. One that was displaced or
+            // withdrawn can still deliver a choice made in its last frame, and
+            // that choice must not consume the reply of the dialog now open.
+            if this.dialog.as_ref().is_none_or(|open| open.view != chosen_in) {
+                return;
+            }
             // Tear the overlay down first: a routed action may raise another
             // overlay, and clearing afterwards would wipe it out.
-            this.dialog = None;
+            let Some(resolved) = this.dialog.take() else { return };
             ctx.notify();
-            this.route_dialog_outcome(*outcome, ctx);
+            this.route_dialog_outcome(*outcome, resolved.reply, ctx);
         })
         .detach();
-        self.dialog = Some(view);
+        self.dialog = Some(OpenModal { view, reply });
         cx.notify();
+        true
     }
 
     /// Open the update confirmation the centred status-bar CTA resolves to.
@@ -13723,12 +14454,11 @@ impl TerminalView {
         else {
             return;
         };
-        let kind = match &dialog {
-            AnyDialog::Update(update) => Some(update.kind()),
-            _ => None,
+        let reply = match &dialog {
+            AnyDialog::Update(update) => ModalReply::Update(update.kind()),
+            _ => ModalReply::Plain,
         };
-        self.open_dialog(dialog, cx);
-        self.update_dialog_kind = kind;
+        self.open_dialog(dialog, reply, cx);
     }
 
     /// Route the update confirmation's choice onto the wire.
@@ -13739,22 +14469,21 @@ impl TerminalView {
     /// The restart-required flow starts a detached cold-restart helper, then
     /// asks every client window to flush its restore snapshot and exit. The
     /// helper waits for those exits before replacing the server and relaunching.
-    fn route_update_action(&mut self, action: UpdateAction) {
-        let kind = self.update_dialog_kind;
+    fn route_update_action(&mut self, kind: UpdateDialogKind, action: UpdateAction) {
         match (kind, action) {
-            (Some(UpdateDialogKind::InstallAvailable), UpdateAction::Primary) => {
+            (UpdateDialogKind::InstallAvailable, UpdateAction::Primary) => {
                 self.mutate_update_state(UpdateState::on_triggered);
                 if let Err(error) = self.sink.trigger_update() {
                     tracing::warn!(%error, "dropped TriggerUpdate: IPC writer closed");
                 }
             }
-            (Some(UpdateDialogKind::InstallAvailable), UpdateAction::Secondary) => {
+            (UpdateDialogKind::InstallAvailable, UpdateAction::Secondary) => {
                 self.mutate_update_state(UpdateState::on_dismissed);
                 if let Err(error) = self.sink.dismiss_update() {
                     tracing::warn!(%error, "dropped DismissUpdate: IPC writer closed");
                 }
             }
-            (Some(UpdateDialogKind::RestartRequired), UpdateAction::Primary) => {
+            (UpdateDialogKind::RestartRequired, UpdateAction::Primary) => {
                 match server_lifecycle::spawn_update_restart_helper() {
                     Ok(()) => {
                         tracing::info!("user approved deferred cold restart");
@@ -13765,10 +14494,9 @@ impl TerminalView {
                     }
                 }
             }
-            (Some(UpdateDialogKind::RestartRequired), UpdateAction::Secondary) => {
+            (UpdateDialogKind::RestartRequired, UpdateAction::Secondary) => {
                 tracing::info!("user postponed the deferred cold restart");
             }
-            (None, _) => tracing::warn!("update action without an open update dialog"),
         }
     }
 
@@ -13786,7 +14514,9 @@ impl TerminalView {
     /// Two things are claimed ahead of the PTY here: the configured
     /// command-palette chord, and the fixed [`OverlayChord`] table. Both
     /// decisions are read off the live bindings before anything is opened, so
-    /// a saved keybinding edit takes effect on the very next keystroke.
+    /// a saved keybinding edit takes effect on the very next keystroke. The
+    /// visual-test seam chords are in that table only when the process was
+    /// launched with them armed.
     ///
     /// Returns `false` for everything else — including a chord
     /// [`translate_overlay_chord`] declined because a configured binding claims
@@ -13798,7 +14528,7 @@ impl TerminalView {
         let bindings = self.config.bindings();
         let opens_palette =
             matches!(translate_key_action(&input, bindings), Some(KeyAction::OpenCommandPalette));
-        let chord = translate_overlay_chord(&input, bindings);
+        let chord = translate_overlay_chord(&input, bindings, self.test_seam_chords);
 
         if opens_palette {
             self.open_command_palette(cx);
@@ -13830,6 +14560,7 @@ impl TerminalView {
                         scribe_common::protocol::ClipboardSelection::Clipboard,
                         Some("export TOKEN=hunter2".to_owned()),
                     )),
+                    ModalReply::Plain,
                     cx,
                 );
             }
@@ -13858,31 +14589,21 @@ impl TerminalView {
     /// leaking `j` into the shell while the user is reading scrollback is
     /// exactly the failure copy mode exists to prevent.
     fn handle_vi_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        if !self
-            .focused_session()
-            .and_then(|session| self.pane_frame(session))
-            .is_some_and(|frame| frame.vi_mode)
-        {
-            return false;
-        }
-        let modifiers = event.keystroke.modifiers;
-        if modifiers.control || modifiers.alt || modifiers.platform {
-            return false;
-        }
         // A configured binding always wins, the same precedence
         // `translate_overlay_chord` applies: `shift+pageup` has to keep paging
         // the scrollback while the vi cursor is up.
-        let yields_to_binding = KeyInput::from_key_down(event)
-            .is_some_and(|input| translate_key_action(&input, self.config.bindings()).is_some());
-        if yields_to_binding {
+        if self.keyboard_owner() != KeyboardOwner::Vi
+            || !self.vi_swallows(&event.keystroke, KeyInput::from_key_down(event))
+        {
             return false;
         }
+        self.clear_preedit(cx);
         let key = event.keystroke.key.as_str();
         if matches!(key, "escape" | "q") {
             self.toggle_vi_mode(cx);
             return true;
         }
-        if let Some(motion) = vi_motion_for_key(key, modifiers.shift) {
+        if let Some(motion) = vi_motion_for_key(key, event.keystroke.modifiers.shift) {
             self.with_focused_grid(|terminal| terminal.vi_motion(motion));
             cx.notify();
         }
@@ -13925,11 +14646,15 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.disconnect_dialog.is_some()
-            || self.window_displaced()
-            || self.share_prompt_pending()
-            || self.remote_connect.is_active()
-        {
+        if matches!(
+            self.keyboard_owner(),
+            KeyboardOwner::DisconnectDialog
+                | KeyboardOwner::Reconnect
+                | KeyboardOwner::Passive
+                | KeyboardOwner::Displaced
+                | KeyboardOwner::SharePrompt
+                | KeyboardOwner::RemotePicker
+        ) {
             cx.stop_propagation();
             self.handle_overlay_key(event, window, cx);
             return true;
@@ -13945,8 +14670,9 @@ impl TerminalView {
 
     /// A displaced remote window can leave without taking control first.
     fn handle_displaced_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let chord = KeyInput::from_key_down(event)
-            .and_then(|key| translate_overlay_chord(&key, self.config.bindings()));
+        let chord = KeyInput::from_key_down(event).and_then(|key| {
+            translate_overlay_chord(&key, self.config.bindings(), self.test_seam_chords)
+        });
         if self.shared.remote_target.is_some() && matches!(chord, Some(OverlayChord::CloseDialog)) {
             self.request_window_close(cx);
         } else if LostControlState::reclaim_requested(ReclaimKey::from_keystroke(
@@ -13956,68 +14682,98 @@ impl TerminalView {
         }
     }
 
+    /// Give the key to a modal keyboard owner. Returns `false` when the owner
+    /// is not modal, so the Escape steps, chords and the find field still run.
+    fn handle_modal_owner_key(
+        &mut self,
+        owner: KeyboardOwner,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match owner {
+            KeyboardOwner::DisconnectDialog => {
+                if let Some(dialog) = &self.disconnect_dialog {
+                    Self::handle_dialog_key(dialog, event, cx);
+                }
+            }
+            KeyboardOwner::Reconnect => self.answer_reconnect_key(event),
+            // Swallowed: the capture listener stops the press before it gets
+            // here, and this arm keeps it from the bindings and the PTY if a
+            // press ever arrives another way.
+            KeyboardOwner::Passive => {}
+            KeyboardOwner::Displaced => self.handle_displaced_key(event, cx),
+            // A phone's pending request for control is a full-window modal: it
+            // is answered before anything else reaches a binding, an overlay,
+            // or the PTY.
+            KeyboardOwner::SharePrompt => {
+                self.run_share_key(event, cx);
+            }
+            KeyboardOwner::RemotePicker => {
+                self.handle_remote_connect_key(event, cx);
+            }
+            KeyboardOwner::Palette => {
+                if let Some(palette) = self.command_palette.clone() {
+                    self.handle_palette_key(&palette, event, cx);
+                }
+            }
+            // A modal dialog owns the keyboard while it is up: Tab/Shift+Tab
+            // cycle focus, Enter activates the focused button, Esc dismisses
+            // (safe action). It is asked before the Escape steps below, so
+            // Escape answers the dialog rather than closing a panel behind it.
+            KeyboardOwner::Dialog => {
+                if let Some(dialog) = self.dialog.as_ref().map(|open| open.view.clone()) {
+                    Self::handle_dialog_key(&dialog, event, cx);
+                }
+            }
+            KeyboardOwner::Find | KeyboardOwner::Vi | KeyboardOwner::Terminal => return false,
+        }
+        true
+    }
+
+    /// Whether Escape closed the most local Beads surface that takes it.
+    fn handle_beads_escape(&self, window: &Window, cx: &mut Context<Self>) -> bool {
+        // A transient collapsed-lane drawer is the most local thing Escape
+        // can close, so it goes first (specs/028's "Escape closes only a
+        // transient drawer" closed decision): a pinned lane is never in
+        // this state, so this step can never cost the panel or Flow their
+        // own Escape.
+        let closed = self.dismiss_lane_drawer()
+            || (self.flow_node_has_keyboard_focus(window)
+                && self.shared.beads_boards.lock().is_ok_and(|mut boards| boards.exit_latest_flow()))
+            || self.shared.beads_panels.lock().is_ok_and(|mut panels| panels.dismiss_latest())
+            // Only once the panel has declined the key: a focused panel
+            // dismisses before the strip changes mode, so Escape never strands
+            // a reader in lanes with the panel they were reading still open.
+            || self.shared.beads_boards.lock().is_ok_and(|mut boards| boards.exit_latest_flow());
+        if closed {
+            cx.notify();
+        }
+        closed
+    }
+
     /// Route a keystroke while an overlay owns the keyboard. Returns `true` when
     /// the key was consumed by an overlay (and must not reach the PTY).
+    ///
+    /// [`Self::keyboard_owner`] decides which overlay that is; the steps here
+    /// that are not owners (Escape closing a Beads surface, the shell chords)
+    /// run only once every modal owner has been ruled out.
     fn handle_overlay_key(
         &mut self,
         event: &KeyDownEvent,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Some(dialog) = &self.disconnect_dialog {
-            Self::handle_dialog_key(dialog, event, cx);
+        let owner = self.keyboard_owner();
+        if self.handle_modal_owner_key(owner, event, cx) {
+            // A press an owner consumed was not consumed by the input method,
+            // so a composition still on screen is as stale as it is when a
+            // press reaches the encoder.
+            self.clear_preedit(cx);
             return true;
         }
-        if self.window_displaced() {
-            self.handle_displaced_key(event, cx);
+        if event.keystroke.key == "escape" && self.handle_beads_escape(window, cx) {
             return true;
         }
-        // A phone's pending request for control is a full-window modal: it is
-        // answered before anything else reaches a binding, an overlay, or the PTY.
-        if self.share_prompt_pending() && self.run_share_key(event, cx) {
-            return true;
-        }
-        if self.handle_remote_connect_key(event, cx) {
-            return true;
-        }
-        if let Some(palette) = self.command_palette.clone() {
-            self.handle_palette_key(&palette, event, cx);
-            return true;
-        }
-        // A transient collapsed-lane drawer is the most local thing Escape
-        // can close, so it goes first (specs/028's "Escape closes only a
-        // transient drawer" closed decision): a pinned lane is never in
-        // this state, so this step can never cost the panel or Flow their
-        // own Escape.
-        if event.keystroke.key == "escape" && self.dismiss_lane_drawer() {
-            cx.notify();
-            return true;
-        }
-        if event.keystroke.key == "escape"
-            && self.flow_node_has_keyboard_focus(window)
-            && self.shared.beads_boards.lock().is_ok_and(|mut boards| boards.exit_latest_flow())
-        {
-            cx.notify();
-            return true;
-        }
-        if event.keystroke.key == "escape"
-            && self.shared.beads_panels.lock().is_ok_and(|mut panels| panels.dismiss_latest())
-        {
-            cx.notify();
-            return true;
-        }
-        // Only once the panel has declined the key: a focused panel dismisses
-        // before the strip changes mode, so Escape never strands a reader in
-        // lanes with the panel they were reading still open.
-        if event.keystroke.key == "escape"
-            && self.shared.beads_boards.lock().is_ok_and(|mut boards| boards.exit_latest_flow())
-        {
-            cx.notify();
-            return true;
-        }
-        let overlay_free = self.dialog.is_none()
-            && self.find_overlay.is_none()
-            && !self.remote_connect.is_active();
 
         // Config-driven shortcuts are matched against the live bindings, which
         // the config watcher re-parses on every reload — so a saved keybinding
@@ -14031,15 +14787,8 @@ impl TerminalView {
         // chord claimed here never reaches `handle_binding`, so without it a
         // hard-coded overlay chord silently shadows a bound action (the
         // `close_tab` / `ctrl+shift+q` collision).
-        if overlay_free && self.claim_shell_chord(event, cx) {
-            return true;
-        }
-
-        // A modal dialog owns the keyboard while it is up: Tab/Shift+Tab cycle
-        // focus, Enter activates the focused button, Esc dismisses (safe action).
-        if let Some(dialog) = self.dialog.clone() {
-            Self::handle_dialog_key(&dialog, event, cx);
-            return true;
+        if owner != KeyboardOwner::Find {
+            return self.claim_shell_chord(event, cx);
         }
 
         // The find overlay is a text field over the grid: while it is up every
@@ -14047,10 +14796,9 @@ impl TerminalView {
         // reopen the overlay through its own chord.
         if let Some(overlay) = self.find_overlay.clone() {
             self.handle_find_overlay_key(&overlay, event, cx);
-            return true;
         }
-
-        false
+        self.clear_preedit(cx);
+        true
     }
 
     fn handle_dialog_key(
@@ -14169,6 +14917,11 @@ impl TerminalView {
             // OS input method has already moved on, so keeping the overlay up
             // would strand it over a pane nobody is typing into.
             self.clear_preedit(cx);
+            // A key released while another window has the keyboard is never
+            // reported here, so nothing is owed for the ones still held.
+            self.keys.forwarded.clear();
+            // The same goes for a mouse button held over the grid.
+            self.abandon_grid_gestures(cx);
             return;
         }
         if let Some(guard) = self.x11_focus.as_mut() {
@@ -14219,15 +14972,15 @@ impl TerminalView {
         if self.run_share_key(event, cx) {
             return;
         }
-        if self
-            .focused_session()
-            .is_some_and(|session| self.guards_suspend(session, &event.keystroke))
-        {
-            self.swallowed_suspend_z = true;
+        // The focused session is read once. The reader can re-point it between
+        // two reads, and a press has to be encoded for, sent to and recorded
+        // under one and the same session.
+        let session = self.focused_session();
+        if session.is_some_and(|session| self.guards_suspend(session, &event.keystroke)) {
             return;
         }
-        let mode = self.focused_terminal_mode();
-        let codex = self.focused_pane_is_codex();
+        let mode = self.focused_terminal_mode(session);
+        let codex = session.is_some_and(|session| self.session_is_codex(session));
         let bytes = KeyInput::from_key_down(event)
             .as_ref()
             .and_then(|input| codex_alt_enter_newline_bytes(input, codex, mode.kitty))
@@ -14235,8 +14988,7 @@ impl TerminalView {
         let Some(bytes) = bytes else { return };
 
         tracing::debug!(key = %event.keystroke.key, "encoding a keystroke for the PTY");
-        if let Some(session_id) =
-            self.shared.active_session.lock().ok().and_then(|session| *session)
+        if let Some(session_id) = session
             && let Ok(mut ai) = self.shared.ai.lock()
         {
             ai.tracker.clear_attention_states(session_id);
@@ -14250,10 +15002,12 @@ impl TerminalView {
         // Typing dismisses a selection, exactly as it does in the winit client:
         // the highlighted region describes content the shell is about to
         // overwrite, so leaving it up would highlight the wrong cells.
-        if self.focused_pane().is_some_and(|pane| pane.clear_selection()) {
+        let Some(session) = session else { return };
+        if self.pane_for(session).is_some_and(|pane| pane.clear_selection()) {
             cx.notify();
         }
-        self.send_key_bytes(bytes);
+        self.send_session_key_bytes(session, bytes);
+        self.note_press_sent(session, event, mode);
     }
 
     /// Encode a release only through the generic level-4 encoder.
@@ -14261,22 +15015,22 @@ impl TerminalView {
     /// Releases never enter the press-only overlay/binding/share router. They
     /// produce bytes only when the focused application negotiated Kitty event
     /// types; legacy mode and every other Kitty flag continue to swallow them.
+    ///
+    /// A release is forwarded only when the press of the same key was sent to
+    /// this pane ([`Self::owed_release`]). Whoever owns the keyboard when
+    /// the key comes up does not matter: an application that saw a key go down
+    /// sees it come up, and one that never saw the press (an overlay, a
+    /// binding, vi mode, the Beads editor or the suspend guard consumed it)
+    /// sees nothing.
     fn on_key_up(&mut self, event: &KeyUpEvent) {
-        if self.remote_connect.is_active()
-            || self.remote_recovering()
-            || self.window_displaced()
-            || self.disconnect_dialog.is_some()
-            || self.command_palette.is_some()
-        {
+        // One read of the focused session, for the same reason as on a press.
+        let session = self.focused_session();
+        let mode = self.focused_terminal_mode(session);
+        let Some(release) = self.owed_release(session, event, mode) else {
             return;
-        }
-        if event.keystroke.key.eq_ignore_ascii_case("z") && self.swallowed_suspend_z {
-            self.swallowed_suspend_z = false;
-            return;
-        }
-        let mode = self.focused_terminal_mode();
-        if let Some(bytes) = encode_key_up(event, mode) {
-            self.send_key_bytes(bytes);
+        };
+        if let (Some(session), Some(bytes)) = (session, encode_key_up(&release, mode)) {
+            self.send_session_key_bytes(session, bytes);
         }
     }
 
@@ -14284,9 +15038,10 @@ impl TerminalView {
     ///
     /// Read for every generic press/repeat/release so focus changes, alternate
     /// screens, and Kitty push/pop operations take effect on the next event.
-    fn focused_terminal_mode(&self) -> TerminalMode {
-        self.focused_session()
-            .map_or_else(TerminalMode::legacy, |session| self.session_terminal_mode(session))
+    /// `focused` is the focused session as the caller read it for this event:
+    /// one key event reads the focus once and uses that answer throughout.
+    fn focused_terminal_mode(&self, focused: Option<SessionId>) -> TerminalMode {
+        focused.map_or_else(TerminalMode::legacy, |session| self.session_terminal_mode(session))
     }
 
     /// [`Self::focused_terminal_mode`] for any one session's pane.
@@ -14295,10 +15050,6 @@ impl TerminalView {
         self.pane_for(session_id)
             .and_then(|pane| pane.keyboard_mode(enhanced))
             .unwrap_or_else(TerminalMode::legacy)
-    }
-
-    fn focused_pane_is_codex(&self) -> bool {
-        self.focused_session().is_some_and(|session| self.session_is_codex(session))
     }
 
     fn session_is_codex(&self, session_id: SessionId) -> bool {
@@ -14397,7 +15148,7 @@ impl TerminalView {
 
     /// Enqueue already-encoded bytes for the attached pane.
     fn send_key_bytes(&self, bytes: Vec<u8>) {
-        let session_id = self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let session_id = self.focused_session();
         let Some(session_id) = session_id else {
             return;
         };
@@ -14416,15 +15167,14 @@ impl TerminalView {
         scribe_common::perf_probe::record_input_sent(session_id);
     }
 
-    /// Put a refused input frame on the window status bar.
+    /// Log a refused input frame as window status.
     ///
     /// The bounded outbound queue refuses rather than evicts, so a refusal is a
-    /// keystroke the user typed and the server will never see. Logging it is not
-    /// enough: the status bar is a live region, so the refusal is announced as
-    /// well as painted, and the user learns the pane is deaf instead of assuming
-    /// the command they typed went through.
+    /// keystroke the user typed and the server will never see. The log is the
+    /// only place this is recorded: window status is not rendered (see
+    /// [`log_window_status`]), so nothing on screen says the pane is deaf.
     fn report_refused_input(&self, error: SinkError) {
-        set_status(&self.shared.status, &self.shared.generation, format!("input refused: {error}"));
+        log_window_status(&self.shared.generation, &format!("input refused: {error}"));
     }
 
     /// Publish this frame to the perf rig's probe, along with the tab sessions
@@ -14441,7 +15191,7 @@ impl TerminalView {
             .lock()
             .map(|tabs| tabs.entries().map(|entry| entry.session_id).collect())
             .unwrap_or_default();
-        let focused = self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let focused = self.focused_session();
         scribe_common::perf_probe::record_sessions(sessions, focused);
     }
 }
@@ -14693,6 +15443,8 @@ async fn drive_config_reloads(
     signal: ConfigChangeSignal,
 ) {
     let mut seen = signal.generation();
+    // A window that started on fail-closed settings says so once it is up.
+    view.update(app, TerminalView::show_config_notice).ok();
     loop {
         app.background_executor().timer(CONFIG_POLL_INTERVAL).await;
         if !signal.take_change(&mut seen) {
@@ -14829,7 +15581,7 @@ impl TerminalView {
         left_budget_cols: usize,
     ) -> status_bar::StatusBarModel {
         let connected = self.shared.connected.load(Ordering::Acquire);
-        let active_session = self.shared.active_session.lock().ok().and_then(|guard| *guard);
+        let active_session = self.focused_session();
         // The tab strip is the only place the window's live session count and
         // the attached pane's workspace are both known, and it is a different
         // lock from the metadata store, so resolve the count and the id (a
@@ -14877,6 +15629,7 @@ impl TerminalView {
         let remote_enabled = target.is_none() && self.config.config().config.remote.enabled;
         let lifecycle = self.shared.lifecycle.lock().ok();
         let controllers = lifecycle.as_ref().map_or(&[][..], |state| state.controllers());
+        let config_fallback = self.shared.config_fallback();
         status_bar::build_model(
             &StatusBarData {
                 connected,
@@ -14885,6 +15638,8 @@ impl TerminalView {
                 git_branch: session.and_then(|chrome| chrome.git_branch.as_deref()),
                 last_command_status: None,
                 env_status: session.and_then(|chrome| chrome.env_status.as_ref()),
+                config_fallback: config_fallback.as_deref(),
+                client_config_fallback: self.config.config().load_failure.as_deref(),
                 session_count,
                 remote: RemoteStatusData { enabled: remote_enabled, controllers },
                 share_presence: self.shared.share.lock().ok().and_then(|share| share.presence()),
@@ -14903,7 +15658,7 @@ impl TerminalView {
                 update_available,
                 update_progress,
                 sys_stats,
-                stats_config: Some(&self.stats_config),
+                stats_config: Some(&self.settings.stats),
                 hover_uri,
                 left_budget_cols,
             },
@@ -15009,7 +15764,7 @@ impl TerminalView {
     /// that always shows the Ok band, while the tab suffix suppresses it (see
     /// [`Self::sync_tab_context_suffix`]).
     fn prompt_model_for(&self, session_id: SessionId) -> Option<prompt_bar::PromptBarModel> {
-        if !self.prompt_bar.enabled {
+        if !self.settings.prompt_bar.enabled {
             return None;
         }
         let ai = self.shared.ai.lock().ok()?;
@@ -15017,7 +15772,7 @@ impl TerminalView {
         let indicator = ai.tracker.context_for(session_id).map(|percent| {
             PromptContextIndicator::from_thresholds(
                 percent,
-                &self.context_thresholds,
+                &self.settings.context_thresholds,
                 self.prompt_colors.text,
             )
         });
@@ -15034,7 +15789,7 @@ impl TerminalView {
     /// PTY grid is sized against a band that is not there.
     fn prompt_bar_metrics(&self) -> prompt_bar::PromptBarMetrics {
         prompt_bar::PromptBarMetrics::resolve(
-            self.prompt_bar.font_size,
+            self.settings.prompt_bar.font_size,
             self.font.size,
             self.font.line_height,
             self.font.cell_width(),
@@ -15130,7 +15885,7 @@ impl TerminalView {
     /// deriving the PTY grid, so the terminal is exactly the rows the strip
     /// leaves visible — the winit client's resize-on-bar-change behaviour.
     fn pane_prompt_bar_height(&self, session_id: SessionId) -> f32 {
-        if !self.prompt_bar.enabled {
+        if !self.settings.prompt_bar.enabled {
             return 0.0;
         }
         let metrics = self.prompt_bar_metrics();
@@ -15157,7 +15912,7 @@ impl TerminalView {
     /// follow-up, deferred so the publish still runs on the view rather than
     /// mid-paint, and only on the frame the band actually moved.
     fn grid_area_probe(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let area = Rc::clone(&self.grid_area);
+        let area = Rc::clone(&self.geometry.grid_area);
         let handle = cx.weak_entity();
         canvas(
             move |bounds, _window, app| {
@@ -15185,8 +15940,7 @@ impl TerminalView {
     /// without disturbing the display-only elements inside it.
     fn render_grid(
         &mut self,
-        ime: ImePaint,
-        link: Option<LinkUnderlinePaint>,
+        GridPaint { frame, ime, link }: GridPaint<'_>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -15197,7 +15951,7 @@ impl TerminalView {
                 && (!appearance.cursor_blink || self.focus.cursor_blink.visible),
             shape: appearance.cursor_shape,
         };
-        let panes = self.render_panes(FocusedPanePaint { ime, cursor }, link, cx);
+        let panes = self.render_panes(frame, FocusedPanePaint { ime, cursor }, link, cx);
         let dividers = self.render_dividers(cx);
         let region_bars = self.render_region_tab_bars(window, cx);
         let ci_bars = self.render_ci_run_bars(cx);
@@ -15212,6 +15966,7 @@ impl TerminalView {
             // Keep the exposed pane margins continuous with the tab strip.
             .bg(surface(self.chrome.tab_bar_bg, self.opacity))
             .child(self.grid_area_probe(cx))
+            .child(Self::gesture_end_probe(cx))
             .children(panes)
             .children(region_bars)
             .children(ci_bars)
@@ -15239,16 +15994,18 @@ impl TerminalView {
                 view.move_over_grid(event, ctx);
             }))
             .on_mouse_exit(cx.listener(Self::forget_pointer_position))
+            // Grid gestures and forwarded presses end in `gesture_end_probe`,
+            // which sees every release. The board's own gestures end here: a
+            // board control that stops the release keeps it, by design.
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|view, event: &MouseUpEvent, _window, ctx| {
-                    view.release_over_grid(event, ctx);
+                cx.listener(|view, _: &MouseUpEvent, _window, ctx| {
+                    view.release_board(ctx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|view, _event: &MouseUpEvent, _window, ctx| {
-                    view.cancel_jump_button(ctx);
+                cx.listener(|view, _: &MouseUpEvent, _window, ctx| {
                     view.release_board(ctx);
                 }),
             )
@@ -15273,35 +16030,24 @@ impl TerminalView {
                     view.open_context_menu(event.position, ctx);
                 }),
             )
-            // Middle and right releases exist only for the reporter: they carry
-            // no client-side gesture, but an application in mode 1002 needs the
-            // button-up that ends its drag, and the tracked button has to be
-            // dropped either way.
-            .on_mouse_up(
-                MouseButton::Middle,
-                cx.listener(|view, event: &MouseUpEvent, _window, _ctx| {
-                    view.forward_mouse_release(event);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(|view, event: &MouseUpEvent, _window, _ctx| {
-                    view.forward_mouse_release(event);
-                }),
-            )
             .into_any_element()
+    }
+
+    /// The regions a Beads board or panel may still act for: live, and showing
+    /// a tab of the project the region is filed under.
+    fn beads_live_regions(&self, cx: &App) -> HashSet<WorkspaceId> {
+        let mut live = self.shell.region_workspaces(cx);
+        live.retain(|id| self.project_matches(*id, cx));
+        live
     }
 
     /// Publish the strip each pinned board takes out of its own region, before
     /// the geometry passes that turn region rects into published PTY sizes.
+    ///
+    /// Layout state only. What the boards and panels queued for the window to
+    /// send leaves through [`Self::flush_beads_outbox`].
     fn sync_beads_board_strips(&mut self, cx: &App) {
-        let mut live = self.shell.region_workspaces(cx);
-        live.retain(|id| self.project_matches(*id, cx));
-        let mut copied = None;
-        let mut panel_copy = None;
-        let mut detail_requests = Vec::new();
-        let mut graph_requests = Vec::new();
-        let mut issue_writes = Vec::new();
+        let live = self.beads_live_regions(cx);
         let panel_workspaces = self
             .shared
             .beads_panels
@@ -15309,13 +16055,6 @@ impl TerminalView {
             .map(|mut panels| {
                 panels.expire_notices();
                 panels.retain_regions(&live);
-                panel_copy = panels.take_copy();
-                while let Some(request) = panels.take_request() {
-                    detail_requests.push(request);
-                }
-                while let Some(write) = panels.take_write() {
-                    issue_writes.push(write);
-                }
                 panels.workspaces()
             })
             .unwrap_or_default();
@@ -15326,10 +16065,6 @@ impl TerminalView {
             .lock()
             .map(|mut boards| {
                 boards.retain_regions(&live);
-                copied = boards.take_copy();
-                while let Some(request) = boards.take_flow_request() {
-                    graph_requests.push(request);
-                }
                 let mut visible = boards.visible();
                 include_open_panel_boards(&mut visible, &panel_workspaces, &boards);
                 strips = visible
@@ -15343,12 +16078,45 @@ impl TerminalView {
                 visible
             })
             .unwrap_or_default();
+        self.shell.set_pinned_boards(strips);
+    }
+
+    /// Carry out what the Beads boards and panels queued for the window: the
+    /// clipboard copies, the issue-detail and epic-graph requests, and the
+    /// tracker writes.
+    ///
+    /// A board or a panel is a child surface with no clipboard handle and no
+    /// IPC sink, so it queues and this drains. It is its own step rather than
+    /// part of the strip layout above because these are effects that leave
+    /// the process: the frame runs it right after that layout, and the
+    /// lifecycle tick runs it too ([`Self::poll_beads_writes`]), so a queued
+    /// write does not wait for a frame an idle window never draws.
+    ///
+    /// It sends only for regions the view shows and retires nothing. The
+    /// tick runs between frames, against regions the view has not reconciled
+    /// since, so a workspace it does not know may be one the next frame
+    /// adopts; what is queued for it stays queued, and its board and panel
+    /// stay. Retiring belongs to [`Self::sync_beads_board_strips`], which a
+    /// frame runs after it has reconciled.
+    fn flush_beads_outbox(&mut self, cx: &App) {
+        let live = self.beads_live_regions(cx);
+        let mut panel_copy = None;
+        let mut detail_requests = Vec::new();
+        let mut issue_writes = Vec::new();
+        if let Ok(mut panels) = self.shared.beads_panels.lock() {
+            panel_copy = panels.take_copy();
+            detail_requests.extend(std::iter::from_fn(|| panels.take_request_in(&live)));
+            issue_writes.extend(std::iter::from_fn(|| panels.take_write_in(&live)));
+        }
+        let mut copied = None;
+        let mut graph_requests = Vec::new();
+        if let Ok(mut boards) = self.shared.beads_boards.lock() {
+            copied = boards.take_copy();
+            graph_requests.extend(std::iter::from_fn(|| boards.take_flow_request_in(&live)));
+        }
         // A card asked for an id or an epic name; the board itself cannot
         // reach the window's clipboard handle, so the copy lands here.
-        if let Some(text) = copied {
-            self.write_clipboard(text);
-        }
-        if let Some(text) = panel_copy {
+        for text in copied.into_iter().chain(panel_copy) {
             self.write_clipboard(text);
         }
         for (workspace_id, issue_id) in detail_requests {
@@ -15364,130 +16132,33 @@ impl TerminalView {
         for write in issue_writes {
             self.send_beads_issue_write(write, cx);
         }
-        self.shell.set_pinned_boards(strips);
     }
 
-    /// Ensure a stable Tab stop exists for each visible workspace's Blocked
-    /// and Done collapsed-lane control, and reconcile the window's actual
-    /// keyboard focus into `hover_lane`'s `LaneHoverSource::Focus` bit (A2-
-    /// I1's keyboard equivalent to hovering the tab).
+    /// Keep every visible board's Tab stops alive and fold the window's
+    /// keyboard focus into the board store, then scroll any Flow node that
+    /// just gained focus into view (A3-I6).
     ///
-    /// GPUI divs have no per-element focus-in/focus-out callback -- only
-    /// `Window::on_focus_in`/`on_focus_out` subscriptions, which need a
-    /// `&mut Window` no free-function board renderer ever has. Polling
-    /// `is_focused(window)` once per frame, here where `render` already
-    /// holds `window`, is what turns real keyboard focus into the same
-    /// drawer-opening state pointer hover already drives. `hover_lane`
-    /// itself is a no-op once nothing has changed, so calling it every frame
-    /// costs nothing once focus settles.
-    fn sync_lane_tab_focus(&mut self, window: &Window, cx: &App) {
-        let visible: HashSet<WorkspaceId> =
-            self.visible_beads_boards.iter().map(|(workspace_id, _)| *workspace_id).collect();
-        self.lane_tab_focus.retain(|workspace_id, _| visible.contains(workspace_id));
-        for workspace_id in &visible {
-            self.lane_tab_focus.entry(*workspace_id).or_insert_with(|| {
-                (cx.focus_handle().tab_stop(true), cx.focus_handle().tab_stop(true))
-            });
+    /// Runs after `sync_beads_board_strips` has settled which boards are
+    /// visible and before `render_beads_boards` reads the rail state this
+    /// poll can change. The scroll stays here because resolving a board's
+    /// rect needs the pane shell.
+    fn sync_board_focus(&mut self, window: &Window, cx: &App) {
+        let newly_focused = self.board_focus.sync(
+            BoardFocusSync {
+                visible: &self.visible_beads_boards,
+                boards: &self.shared.beads_boards,
+                panels: &self.shared.beads_panels,
+            },
+            window,
+            cx,
+        );
+        if newly_focused.is_empty() {
+            return;
         }
         let Ok(mut boards) = self.shared.beads_boards.lock() else { return };
-        for workspace_id in visible {
-            let Some((blocked_focus, done_focus)) = self.lane_tab_focus.get(&workspace_id) else {
-                continue;
-            };
-            boards.hover_lane(
-                workspace_id,
-                scribe_common::protocol::BeadsIssueQueue::Blocked,
-                LaneHoverSource::Focus,
-                blocked_focus.is_focused(window),
-            );
-            boards.hover_lane(
-                workspace_id,
-                scribe_common::protocol::BeadsIssueQueue::Done,
-                LaneHoverSource::Focus,
-                done_focus.is_focused(window),
-            );
+        for (workspace_id, issue_id) in &newly_focused {
+            self.scroll_flow_focus_into_view(*workspace_id, issue_id, &mut boards, cx);
         }
-    }
-
-    /// Ensure a stable Tab stop exists for every Backlog/Ready/In-progress
-    /// card -- the rows A2-I6's keyboard move can grab -- and prune one a
-    /// card no longer holds, the row-level twin of `sync_lane_tab_focus`.
-    fn sync_row_focus(&mut self, cx: &App) {
-        let Ok(boards) = self.shared.beads_boards.lock() else { return };
-        let live: HashMap<WorkspaceId, HashSet<String>> = self
-            .visible_beads_boards
-            .iter()
-            .map(|(workspace_id, _)| (*workspace_id, boards.eligible_row_ids(*workspace_id)))
-            .collect();
-        drop(boards);
-        self.row_focus.retain(|workspace_id, _| live.contains_key(workspace_id));
-        for (workspace_id, ids) in &live {
-            let handles = self.row_focus.entry(*workspace_id).or_default();
-            handles.retain(|issue_id, _| ids.contains(issue_id));
-            for issue_id in ids {
-                handles.entry(issue_id.clone()).or_insert_with(|| cx.focus_handle().tab_stop(true));
-            }
-        }
-    }
-
-    /// Ensure a stable Tab stop exists for each visible Flow strip's
-    /// `← LANES`/`LANES` exit controls, and fold keyboard focus on a Flow
-    /// node into the same hovered-node trace pointer hover already drives
-    /// (A3-I3: "hover and keyboard focus apply the same path trace"). Polled
-    /// here for the reason `sync_lane_tab_focus` documents: GPUI has no
-    /// per-element focus-in/out callback, only `Window::on_focus_in/out`
-    /// subscriptions a free-function board renderer cannot register.
-    fn sync_flow_focus(&mut self, window: &Window, cx: &App) {
-        let in_flow: HashSet<WorkspaceId> = {
-            let Ok(boards) = self.shared.beads_boards.lock() else { return };
-            self.visible_beads_boards
-                .iter()
-                .filter_map(|(workspace_id, _)| {
-                    boards.flow(*workspace_id).is_some().then_some(*workspace_id)
-                })
-                .collect()
-        };
-        self.flow_band_focus.retain(|workspace_id, _| in_flow.contains(workspace_id));
-        for workspace_id in &in_flow {
-            self.flow_band_focus.entry(*workspace_id).or_insert_with(|| {
-                (cx.focus_handle().tab_stop(true), cx.focus_handle().tab_stop(true))
-            });
-        }
-        let Ok(mut boards) = self.shared.beads_boards.lock() else { return };
-        let focused_this_frame = self.poll_flow_node_focus(window, &mut boards);
-        // Scroll only on the rising edge -- a node that already had focus
-        // last frame must not fight a wheel scroll the reader took since
-        // (A3-I6: Tab/Shift+Tab auto-scrolls the focused node into view,
-        // nothing else moves the strip on its own).
-        for (workspace_id, issue_id) in &focused_this_frame {
-            if self.flow_focused_node.get(workspace_id) != Some(issue_id) {
-                self.scroll_flow_focus_into_view(*workspace_id, issue_id, &mut boards, cx);
-            }
-        }
-        drop(boards);
-        self.flow_focused_node = focused_this_frame;
-    }
-
-    /// Feed every visible Flow node's live keyboard focus into the shared
-    /// hover trace (A3-I3), and report which node (if any) holds focus per
-    /// workspace this frame.
-    fn poll_flow_node_focus(
-        &self,
-        window: &Window,
-        boards: &mut BeadsBoards,
-    ) -> HashMap<WorkspaceId, String> {
-        let entries = self.flow_node_controls.iter().flat_map(|(workspace_id, controls)| {
-            controls.iter().map(move |(issue_id, control)| (*workspace_id, issue_id, control))
-        });
-        let mut focused = HashMap::new();
-        for (workspace_id, issue_id, control) in entries {
-            let is_focused = control.focus.is_focused(window);
-            boards.set_flow_hover(workspace_id, issue_id, FlowHoverSource::Focus, is_focused);
-            if is_focused {
-                focused.insert(workspace_id, issue_id.clone());
-            }
-        }
-        focused
     }
 
     /// A3-I6's scroll step for one workspace's newly focused node.
@@ -15761,49 +16432,6 @@ impl TerminalView {
             .collect()
     }
 
-    /// Give every painted Flow node a focus handle that outlives the frame.
-    ///
-    /// Run before the render pass rather than inside it: the board guard and
-    /// the control cache are both needed, and building handles under the lock
-    /// would hold it across GPUI allocation.
-    fn sync_flow_node_controls(&mut self, cx: &App) {
-        let open: Vec<(WorkspaceId, Vec<String>)> = self
-            .shared
-            .beads_boards
-            .lock()
-            .map(|boards| {
-                self.visible_beads_boards
-                    .iter()
-                    .filter_map(|(workspace_id, _)| {
-                        let flow = boards.flow(*workspace_id)?;
-                        let ids =
-                            flow.graph.nodes.iter().map(|node| node.id.clone()).collect::<Vec<_>>();
-                        Some((*workspace_id, ids))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let live: HashSet<WorkspaceId> =
-            open.iter().map(|(workspace_id, _)| *workspace_id).collect();
-        self.flow_node_controls.retain(|workspace_id, _| live.contains(workspace_id));
-        for (workspace_id, ids) in open {
-            let boards = Arc::clone(&self.shared.beads_boards);
-            let panels = Arc::clone(&self.shared.beads_panels);
-            let controls = self.flow_node_controls.entry(workspace_id).or_default();
-            controls.retain(|issue_id, _| ids.contains(issue_id));
-            let missing = ids.into_iter().filter(|issue_id| !controls.contains_key(issue_id));
-            for issue_id in missing.collect::<Vec<_>>() {
-                let control = flow_node_control(
-                    cx.focus_handle(),
-                    workspace_id,
-                    Arc::clone(&boards),
-                    Arc::clone(&panels),
-                );
-                controls.insert(issue_id, control);
-            }
-        }
-    }
-
     // @lat: [[client#Client#Beads Board CLI Data Source]]
     /// The Flow band's exit-control focus and callback for `workspace_id`.
     ///
@@ -15812,17 +16440,7 @@ impl TerminalView {
     /// shape serves both modes) but never mounts it, so a fresh throwaway
     /// pair costs nothing.
     fn flow_band_for(&self, workspace_id: WorkspaceId, cx: &App) -> FlowBandControl {
-        let (back_focus, lanes_focus) = self
-            .flow_band_focus
-            .get(&workspace_id)
-            .cloned()
-            .unwrap_or_else(|| (cx.focus_handle(), cx.focus_handle()));
-        flow_band_control(
-            back_focus,
-            lanes_focus,
-            workspace_id,
-            Arc::clone(&self.shared.beads_boards),
-        )
+        self.board_focus.flow_band(workspace_id, &self.shared.beads_boards, cx)
     }
 
     /// Get-or-create the workspace's cached strip view, updating it when the
@@ -15874,7 +16492,6 @@ impl TerminalView {
         &mut self,
         cx: &mut Context<Self>,
     ) -> (Vec<gpui::AnyElement>, Vec<gpui::AnyElement>) {
-        self.sync_flow_node_controls(cx);
         let visible = self.visible_beads_boards.clone();
         let live: HashSet<WorkspaceId> = visible.iter().map(|(id, _)| *id).collect();
         self.beads_strip_views.retain(|workspace_id, _| live.contains(workspace_id));
@@ -15894,7 +16511,7 @@ impl TerminalView {
             };
             let name = self.workspace_name(workspace_id).unwrap_or_else(|| "workspace".into());
             let Some((blocked_tab_focus, done_tab_focus)) =
-                self.lane_tab_focus.get(&workspace_id).cloned()
+                self.board_focus.lane_tabs(workspace_id)
             else {
                 continue;
             };
@@ -15925,18 +16542,14 @@ impl TerminalView {
                 lane_scroll: boards.lane_scroll(workspace_id),
                 blocked_tab_focus,
                 done_tab_focus,
-                row_focus: self.row_focus.get(&workspace_id).cloned().unwrap_or_default(),
+                row_focus: self.board_focus.rows(workspace_id),
                 scale,
                 colors,
-                flow_controls: self
-                    .flow_node_controls
-                    .get(&workspace_id)
-                    .cloned()
-                    .unwrap_or_default(),
+                flow_controls: self.board_focus.flow_nodes(workspace_id),
                 flow_band,
-                // Read here, under the guard this pass already holds. The
-                // strip painting inside it cannot take the same non-reentrant
-                // lock for itself.
+                // Read here, under the guard this iteration holds. The strip
+                // paints later from its cache, and only an input handed to
+                // the diff can invalidate that cache.
                 flow: boards.flow_snapshot(workspace_id),
             };
             let resizing = boards.resizing() == Some(workspace_id);
@@ -15960,7 +16573,8 @@ impl TerminalView {
     /// The live editor stays out of the diff on purpose — every editor
     /// mutation path forces its own uncached frame via `window.refresh()`,
     /// so this diff only carries the panel's owned data: layer content,
-    /// notices, geometry, palette, scale, and the write gate.
+    /// notices, unfolded pick row and comments, geometry, palette, scale,
+    /// and the write gate.
     fn sync_panel_view(
         &mut self,
         inputs: PanelLayerInputs,
@@ -16004,6 +16618,7 @@ impl TerminalView {
                             workspace_id,
                             panels.visible(workspace_id).cloned(),
                             panels.active_notice(workspace_id).cloned(),
+                            panels.disclosure(workspace_id),
                         )
                     })
                     .collect::<Vec<_>>();
@@ -16015,7 +16630,7 @@ impl TerminalView {
         let viewport = self.pane_viewport();
         let animations = AnimationSettings::from_config(&self.config.config().config);
         let mut out = Vec::with_capacity(layers.len());
-        for (workspace_id, panel, notice) in layers {
+        for (workspace_id, panel, notice, disclosure) in layers {
             let Some(region) = self.shell.workspace_rect(workspace_id, viewport, cx) else {
                 continue;
             };
@@ -16036,6 +16651,7 @@ impl TerminalView {
                 animations,
                 panel,
                 notice,
+                disclosure,
             };
             let (layer, changed) = self.sync_panel_view(inputs, cx);
             // Same full-band wrapper as the board strips: definite bounds
@@ -16096,21 +16712,23 @@ impl TerminalView {
         Some((pane, anchor))
     }
 
-    /// Never send a decision from a previous connection to its replacement.
-    fn dismiss_retired_consent(&mut self, cx: &mut Context<Self>) -> bool {
-        if self
-            .shared
-            .remote_target
-            .as_ref()
-            .is_some_and(|target| target.recovery.take_retired_consent())
-            && (self.clipboard.pending_prompt.take().is_some()
-                || self.pending_agent_prompt.take().is_some())
+    /// Never send a decision from a previous connection to its replacement:
+    /// a consent modal that connection raised comes down unanswered.
+    fn dismiss_retired_consent(&mut self, cx: &mut Context<Self>) {
+        if self.take_retired_consent()
+            && self.dialog.as_ref().is_some_and(|open| open.reply.is_consent())
         {
             self.dialog = None;
             cx.notify();
-            return true;
         }
-        false
+    }
+
+    /// Consume the remote connection's "consent prompts are void" signal.
+    fn take_retired_consent(&self) -> bool {
+        self.shared
+            .remote_target
+            .as_ref()
+            .is_some_and(|target| target.recovery.take_retired_consent())
     }
 
     fn remote_recovering(&self) -> bool {
@@ -16159,9 +16777,7 @@ impl TerminalView {
     }
 
     fn flow_node_has_keyboard_focus(&self, window: &Window) -> bool {
-        self.flow_node_controls
-            .values()
-            .any(|controls| controls.values().any(|control| control.focus.is_focused(window)))
+        self.board_focus.flow_node_has_focus(window)
     }
 
     /// Keep keyboard focus inside a modal, or restore it to terminal chrome
@@ -16170,7 +16786,7 @@ impl TerminalView {
         let modal = self
             .disconnect_dialog
             .as_ref()
-            .or(self.dialog.as_ref())
+            .or(self.dialog.as_ref().map(|open| &open.view))
             .map(|dialog| dialog.focus_handle(cx))
             .or_else(|| self.command_palette.as_ref().map(|palette| palette.focus_handle(cx)));
         if let Some(focus) = modal {
@@ -16226,8 +16842,8 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !event.is_held && event.keystroke.key.eq_ignore_ascii_case("z") {
-            self.swallowed_suspend_z = false;
+        if !event.is_held {
+            self.keys.forwarded.begin_press(&event.keystroke.key);
         }
         if self.focus.cursor_blink.show_now() {
             cx.notify();
@@ -16256,34 +16872,41 @@ impl TerminalView {
         self.on_key_down(event, cx);
     }
 
-    fn capture_reconnect_key(&self, event: &KeyDownEvent) -> bool {
-        let Some(target) = &self.shared.remote_target else { return false };
-        if self.disconnect_dialog.is_some() || !target.recovery.active() {
-            return false;
-        }
+    /// Answer the reconnect overlay: Escape and Enter choose, the rest is
+    /// swallowed.
+    fn answer_reconnect_key(&self, event: &KeyDownEvent) {
+        let Some(target) = &self.shared.remote_target else { return };
         if event.is_held {
-            return true;
+            return;
         }
         match event.keystroke.key.as_str() {
             "escape" => target.recovery.respond(PickerKey::Escape),
             "enter" | "return" => target.recovery.respond(PickerKey::Enter),
             _ => {}
         }
-        true
     }
 
     fn attach_root_interactions(root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         root.capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, ctx| {
-            if view.capture_reconnect_key(event) || view.compositor_overlay_active(event) {
+            // The owner is read once per press. The reconnect overlay, the
+            // remote picker and the palette claim it here, in the capture
+            // phase, so they beat any focused chrome control.
+            let owner = view.keyboard_owner();
+            if owner == KeyboardOwner::Reconnect {
+                view.answer_reconnect_key(event);
                 ctx.stop_propagation();
                 return;
             }
-            if view.passive_since.is_some() {
+            if view.compositor_overlay_active(event) {
+                ctx.stop_propagation();
+                return;
+            }
+            if owner == KeyboardOwner::Passive {
                 ctx.stop_propagation();
                 return;
             }
             view.dismiss_link_annotations(ctx);
-            if view.remote_connect.is_active() || view.command_palette.is_some() {
+            if matches!(owner, KeyboardOwner::RemotePicker | KeyboardOwner::Palette) {
                 ctx.stop_propagation();
                 view.handle_overlay_key(event, window, ctx);
             }
@@ -16411,26 +17034,25 @@ impl Render for TerminalView {
         self.sync_equalize_visibility(cx);
         self.sync_ci_run_strips(window, cx);
         self.sync_beads_board_strips(cx);
-        self.sync_lane_tab_focus(window, cx);
-        self.sync_row_focus(cx);
-        self.sync_flow_focus(window, cx);
+        self.flush_beads_outbox(cx);
+        self.sync_board_focus(window, cx);
         self.sync_grid_geometry(cx);
         // A prompt or CI state edge changes an internal strip without moving the
         // grid band, so the band probe never notices; republishing here keeps the
         // affected PTYs exactly the rows their strips leave visible.
         // Per-session no-change checks inside make this idempotent.
         self.publish_pane_sizes(cx);
-        self.capture_pane_frames(cx);
-        let ime = self.sync_ime(cx);
+        let frame = self.capture_pane_frames(cx);
+        let ime = self.sync_ime(&frame, cx);
         let modifiers = window.modifiers();
         let pointer = window.mouse_position();
         let bare_hover = !modifiers.modified();
         if bare_hover {
-            self.refresh_osc8_hover(pointer);
+            self.refresh_osc8_hover_from(pointer, Some(&frame));
         }
         let hover = bare_hover.then(|| self.osc8_hover.preview.clone()).flatten();
         let link = if modifiers.secondary() {
-            self.focused_session().zip(self.link_at(pointer)).map(|(session_id, link)| {
+            frame.focused.zip(self.frame_link_at(&frame, pointer)).map(|(session_id, link)| {
                 LinkUnderlinePaint { session_id, rows: link.rows, style: None }
             })
         } else {
@@ -16440,9 +17062,7 @@ impl Render for TerminalView {
                 style: Some(self.osc8_hover_underline_style()),
             })
         };
-        let grid = self.render_grid(ime, link, window, cx);
-        self.render_frames = None;
-        self.render_focused_session = None;
+        let grid = self.render_grid(GridPaint { frame: &frame, ime, link }, window, cx);
         let status_bar =
             self.render_status_bar(hover.as_ref().map(|preview| preview.uri.as_str()), window, cx);
         let share = self.build_share_overlay();
@@ -16469,7 +17089,7 @@ impl Render for TerminalView {
             .child(status_bar)
             .children(self.command_palette.clone())
             .children(self.context_menu.clone())
-            .children(self.dialog.clone())
+            .children(self.dialog.as_ref().map(|open| open.view.clone()))
             .children(remote_picker)
             .children(share)
             .children(workspace_drag_layers)
@@ -16503,8 +17123,14 @@ fn mark_remote_picker_awaiting_approval(view: &WeakEntity<TerminalView>, app: &m
 /// A Tokio-owned picker probe result, applied only after hopping back to the
 /// foreground thread that owns the GPUI view.
 enum RemotePickerProbe {
-    Windows { host: String, port: u16, windows: Vec<WindowInfo> },
+    Windows {
+        host: String,
+        port: u16,
+        windows: Vec<WindowInfo>,
+    },
     Failure(LanConnectOutcome),
+    /// The dial never left this machine, so the peer is not at fault.
+    LocalFailure,
 }
 
 /// Fold a completed remote-picker probe into the GPUI-owned picker state.
@@ -16521,9 +17147,26 @@ fn apply_remote_picker_probe(
             RemotePickerProbe::Failure(outcome) => {
                 this.remote_connect.on_dial_outcome(outcome);
             }
+            RemotePickerProbe::LocalFailure => this.remote_connect.on_local_dial_failure(),
         }
         view_cx.notify();
     });
+}
+
+/// What the picker shows for a dial that failed before its handshake, logged
+/// here because nothing else records why.
+///
+/// The picker pins no device, so a changed identity cannot be reported to
+/// it; one that were would read as a failed connection, never as this
+/// machine's fault.
+fn picker_dial_failure(error: &lan_dial::LanDialError, host: &str, port: u16) -> RemotePickerProbe {
+    tracing::warn!(%error, %host, port, "remote picker dial failed");
+    match error.kind() {
+        LanDialErrorKind::Local => RemotePickerProbe::LocalFailure,
+        LanDialErrorKind::Unreachable | LanDialErrorKind::PeerChanged => {
+            RemotePickerProbe::Failure(LanConnectOutcome::ConnectionFailure)
+        }
+    }
 }
 
 /// Probe a peer, through mutual TLS and its approval gate, before presenting
@@ -16533,16 +17176,28 @@ async fn probe_picker_windows(
     port: u16,
     pending_tx: UnboundedSender<()>,
 ) -> RemotePickerProbe {
-    let Ok(dialer) = LanDialer::build(host.clone(), port).await else {
-        return RemotePickerProbe::Failure(LanConnectOutcome::ConnectionFailure);
+    let dialer = match LanDialer::build(host.clone(), port).await {
+        Ok(dialer) => dialer,
+        Err(error) => return picker_dial_failure(&error, &host, port),
     };
-    let Ok(mut stream) = dialer.connect().await else {
-        return RemotePickerProbe::Failure(LanConnectOutcome::ConnectionFailure);
+    let mut stream = match dialer.connect().await {
+        Ok(stream) => stream,
+        Err(error) => return picker_dial_failure(&error, &host, port),
     };
-    let outcome = lan_dial::handshake(&mut stream, lan_dial::local_device_name(), move || {
+    // The same preamble and approval bounds a window's own dial runs under.
+    let pending = Notify::new();
+    let waiting = &pending;
+    let handshake = lan_dial::handshake(&mut stream, lan_dial::local_device_name(), move || {
+        waiting.notify_one();
         _ = pending_tx.send(());
-    })
-    .await;
+    });
+    let outcome = match remote_connection::await_approval(handshake, &pending).await {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            tracing::warn!(?failure, %host, port, "remote picker handshake gave up");
+            LanConnectOutcome::ConnectionFailure
+        }
+    };
     if outcome != LanConnectOutcome::Accepted {
         return RemotePickerProbe::Failure(outcome);
     }
@@ -16868,6 +17523,21 @@ impl PreparedWindowBackend {
     fn launch(self) {
         start_ipc_thread(self.ipc);
     }
+
+    /// Open this backend's platform window, and start its IPC thread only if
+    /// that produced one.
+    ///
+    /// The order is the point. A backend that is already connected when the
+    /// open fails keeps a server window claimed — and, for a deliberate new
+    /// window, a freshly created login shell running — with nothing on screen
+    /// to reach it. Dropped unlaunched, it never said `Hello`.
+    fn launch_if_opened(self, open: impl FnOnce(&Self) -> bool) -> bool {
+        let opened = open(&self);
+        if opened {
+            self.launch();
+        }
+        opened
+    }
 }
 
 /// Build one terminal window's backend without claiming it yet.
@@ -16901,18 +17571,14 @@ fn prepare_window_backend(
         claim,
         panes: Arc::new(Mutex::new(PaneGrids::new(usize::from(COLUMNS), usize::from(ROWS)))),
         attached: Arc::new(Mutex::new(HashSet::new())),
-        status: Arc::new(Mutex::new(String::new())),
         generation: Arc::new(RedrawSignal::default()),
-        active_session: Arc::new(Mutex::new(None)),
-        focused_size: Arc::new(Mutex::new(terminal_size)),
+        focus: SessionFocus::default(),
+        geometry: ReaderGeometry::new(terminal_size),
         tabs: Arc::new(Mutex::new(TabSessions::new())),
         connected: Arc::new(AtomicBool::new(false)),
         reclaim: Arc::new(AtomicBool::new(false)),
-        pi_provider: Arc::new(AtomicBool::new(false)),
-        workspace_transfer: Arc::new(AtomicBool::new(false)),
+        connection: Arc::default(),
         workspace_transfers: Arc::new(Mutex::new(WorkspaceTransfers::default())),
-        workspace_move: Arc::new(AtomicBool::new(false)),
-        tab_transfer: Arc::new(AtomicBool::new(false)),
         workspace_moves: Arc::new(Mutex::new(WorkspaceMoves::default())),
         session_list_seen: Arc::new(AtomicBool::new(false)),
         initial_session: Arc::new(InitialSessionBootstrap::new(
@@ -16923,7 +17589,6 @@ fn prepare_window_backend(
         ai: Arc::new(Mutex::new(AiChrome::new(
             load_config().unwrap_or_default().terminal.ai_session.ai_states,
         ))),
-        agent_activity: Arc::new(Mutex::new(HashSet::new())),
         chrome_metadata: Arc::new(Mutex::new(ChromeMetadata::new())),
         share: Arc::new(Mutex::new(ShareChrome::new())),
         update: Arc::new(Mutex::new(UpdateState::default())),
@@ -16933,9 +17598,9 @@ fn prepare_window_backend(
         lifecycle: Arc::new(Mutex::new(WindowLifecycle::new())),
         process_shutdown,
         bells: Arc::new(Mutex::new(Vec::new())),
+        server_errors: Arc::new(Mutex::new(Vec::new())),
         ai_notices: Arc::new(Mutex::new(Vec::new())),
         notification_focus: Arc::new(Mutex::new(Vec::new())),
-        deferred_grids: Arc::new(Mutex::new(Vec::new())),
         find: Arc::new(Mutex::new(FindResults::default())),
         lan: Arc::new(Mutex::new(LanChrome::new())),
         prompt_marks: Arc::new(Mutex::new(PromptMarks::new())),
@@ -16973,10 +17638,8 @@ fn start_window_backend(terminal_size: TerminalSize, window: WindowBackend) -> (
     handles
 }
 
-fn launchd_command_exit() -> Option<std::process::ExitCode> {
-    if let Some(active_slot) =
-        scribe_common::macos_launchd::LaunchdSlot::registration_from_args(std::env::args())
-    {
+fn launchd_command_exit(mode: &ClientMode) -> Option<std::process::ExitCode> {
+    if let ClientMode::RegisterLaunchdReplacement(active_slot) = *mode {
         let _ = active_slot;
         #[cfg(target_os = "macos")]
         return Some(
@@ -16999,11 +17662,7 @@ fn launchd_command_exit() -> Option<std::process::ExitCode> {
         #[cfg(not(target_os = "macos"))]
         return Some(std::process::ExitCode::FAILURE);
     }
-    if let Some(active_slot) =
-        scribe_common::macos_launchd::LaunchdSlot::inactive_unregistration_from_args(
-            std::env::args(),
-        )
-    {
+    if let ClientMode::UnregisterInactiveLaunchdSlot(active_slot) = *mode {
         let _ = active_slot;
         #[cfg(target_os = "macos")]
         return Some(
@@ -17026,7 +17685,7 @@ fn launchd_command_exit() -> Option<std::process::ExitCode> {
         #[cfg(not(target_os = "macos"))]
         return Some(std::process::ExitCode::FAILURE);
     }
-    if server_lifecycle::is_finish_update_restart(std::env::args()) {
+    if matches!(mode, ClientMode::FinishUpdateRestart) {
         return Some(match server_lifecycle::finish_update_restart() {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
@@ -17035,9 +17694,8 @@ fn launchd_command_exit() -> Option<std::process::ExitCode> {
             }
         });
     }
-    if let Some((old_server_pid, client_pids)) =
-        server_lifecycle::client_relaunch_request(std::env::args())
-    {
+    if let ClientMode::RelaunchClients { old_server_pid, clients } = mode {
+        let (old_server_pid, client_pids) = (*old_server_pid, clients.clone());
         let _ = (&old_server_pid, &client_pids);
         #[cfg(target_os = "macos")]
         return Some(
@@ -17180,14 +17838,9 @@ fn start_terminal_focus_listener(
     std::thread::Builder::new()
         .name("scribe-client-singleton".to_owned())
         .spawn(move || {
-            loop {
-                let stream = match listener.accept() {
-                    Ok((stream, _)) => stream,
-                    Err(error) => {
-                        tracing::warn!(%error, "terminal singleton listener stopped");
-                        return;
-                    }
-                };
+            use scribe_client::settings::singleton::accept_connection;
+            // A failed accept is waited out; only a dead listener ends this.
+            while let Some(stream) = accept_connection(&listener, "terminal singleton") {
                 handle_terminal_focus_connection(&stream, &listener_broker, &focus_tx);
             }
         })
@@ -17506,9 +18159,11 @@ fn run_terminal_app(
     terminal_size: TerminalSize,
     cold_start: ColdStart,
     focus_setup: TerminalFocusSetup,
-) {
+) -> bool {
     let restore_child_runtime = Arc::new(Mutex::new(None));
     let runtime_slot = Arc::clone(&restore_child_runtime);
+    let window_opened = Arc::new(AtomicBool::new(true));
+    let open_outcome = Arc::clone(&window_opened);
     let application = application();
     if shared.remote_target.is_some() {
         app_shortcuts::open_local_client_on_reopen(&application);
@@ -17546,12 +18201,21 @@ fn run_terminal_app(
                 }
             },
         };
-        if let Some(terminal_window) = open_window(cx, &shared, &sink, terminal_size, cold_start) {
-            RECENT_TERMINAL_WINDOW.with(|recent| recent.replace(Some(terminal_window)));
-            cx.on_action(move |_: &Quit, cx| {
-                defer_terminal_window_close(terminal_window, cx);
-            });
-        }
+        let Some(terminal_window) = open_window(cx, &shared, &sink, terminal_size, cold_start)
+        else {
+            open_outcome.store(false, Ordering::Release);
+            fail_unopened_bootstrap(&shared);
+            // Nothing else can end this process: quit is otherwise reached
+            // only through a window. Requested from a task rather than here
+            // because on Linux a quit asked for before the run loop starts is
+            // discarded when the loop resets its stop flag on entry.
+            cx.spawn(async move |app| app.update(|quitting| quitting.quit())).detach();
+            return;
+        };
+        RECENT_TERMINAL_WINDOW.with(|recent| recent.replace(Some(terminal_window)));
+        cx.on_action(move |_: &Quit, cx| {
+            defer_terminal_window_close(terminal_window, cx);
+        });
         if let Some(focus_rx) = focus_rx {
             cx.spawn(async move |app| drive_terminal_focus(focus_rx, app).await).detach();
         }
@@ -17560,69 +18224,24 @@ fn run_terminal_app(
     if let Ok(mut slot) = restore_child_runtime.lock() {
         drop(slot.take());
     }
+    window_opened.load(Ordering::Acquire)
 }
 
-/// One Flow node's focus handle and its activation seam.
+/// The process's first window could not be opened.
 ///
-/// Activation moves the frozen graph's cursor and retargets the open detail
-/// panel at the same issue. The epic and the layout are untouched, so the
-/// strip stays on the graph it opened with and only the panel follows.
-///
-/// The cursor move is the gate. It already refuses a re-click on the cursor
-/// and any id outside the frozen graph, so hanging the panel request off its
-/// result is what keeps a re-click free of a request rather than sending one
-/// that happens to produce the same view.
-fn flow_node_control(
-    focus: gpui::FocusHandle,
-    workspace_id: WorkspaceId,
-    boards: Arc<Mutex<BeadsBoards>>,
-    panels: Arc<Mutex<BeadsPanels>>,
-) -> FlowNodeControl {
-    let hover_boards = Arc::clone(&boards);
-    FlowNodeControl {
-        focus: focus.tab_stop(true),
-        on_activate: Arc::new(move |issue_id, window, _app| {
-            let Ok(mut boards) = boards.lock() else { return };
-            if !boards.move_flow_cursor(workspace_id, &issue_id) {
-                return;
-            }
-            drop(boards);
-            if let Ok(mut panels) = panels.lock() {
-                panels.navigate_to_issue(workspace_id, &issue_id);
-            }
-            window.refresh();
-        }),
-        on_hover: Arc::new(move |issue_id, entered, window, _app| {
-            let Ok(mut hovered) = hover_boards.lock() else { return };
-            if !hovered.set_flow_hover(workspace_id, &issue_id, FlowHoverSource::Pointer, entered) {
-                return;
-            }
-            drop(hovered);
-            // One refresh per real change repaints every node and wire
-            // together, so entering and leaving each land in a single frame.
-            window.refresh();
-        }),
-    }
-}
-
-/// The Flow band's `← LANES`/`LANES` exit controls: real pointer, keyboard,
-/// and AccessKit Buttons that return to A2 (specs/028's Flow return
-/// controls). Both share this one callback -- the destination is identical.
-fn flow_band_control(
-    back_focus: gpui::FocusHandle,
-    lanes_focus: gpui::FocusHandle,
-    workspace_id: WorkspaceId,
-    boards: Arc<Mutex<BeadsBoards>>,
-) -> FlowBandControl {
-    FlowBandControl {
-        back_focus: back_focus.tab_stop(true),
-        lanes_focus: lanes_focus.tab_stop(true),
-        on_exit: Arc::new(move |window, _app| {
-            let Ok(mut boards) = boards.lock() else { return };
-            if boards.exit_flow(workspace_id) {
-                window.refresh();
-            }
-        }),
+/// Its backend is already connected — the bootstrap deliberately dials while
+/// GPUI brings the GPU up, so the first prompt is not held behind that — and
+/// without a window nothing could ever quit the process: it would sit holding
+/// the terminal singleton, answering every later launch with a focus request
+/// for a window that does not exist. The caller quits; this fails whatever was
+/// waiting on the window. A shell the backend already created stays in a
+/// server window with no client, which the next launch is offered back.
+fn fail_unopened_bootstrap(shared: &Shared) {
+    tracing::error!("the first terminal window could not be opened; exiting");
+    if let Some(completion) = shared.initial_session.take_action_completion()
+        && let Err(error) = completion.report(AgentActionOutcome::Failed, None)
+    {
+        tracing::warn!(%error, "initial action failure report dropped");
     }
 }
 
@@ -17630,10 +18249,10 @@ fn flow_band_control(
 /// IPC or GPUI initialization. Exec preserves PID/arguments without mutating
 /// environment variables in a process that may already have library threads.
 #[cfg(target_os = "linux")]
-fn native_window_exit() -> Option<std::process::ExitCode> {
+fn native_window_exit(mode: &ClientMode) -> Option<std::process::ExitCode> {
     use std::os::unix::process::CommandExt as _;
 
-    match scribe_client::native_window::relaunch_command() {
+    match scribe_client::native_window::relaunch_command(mode) {
         Ok(None) => None,
         Ok(Some(mut command)) => {
             write_client_stderr(
@@ -17650,31 +18269,44 @@ fn native_window_exit() -> Option<std::process::ExitCode> {
     }
 }
 
+/// Run a one-shot probe mode to completion, if this process is one.
+fn probe_mode_exit(mode: &ClientMode) -> Option<std::process::ExitCode> {
+    match mode {
+        ClientMode::VulkanProbe => {
+            if let Err(error) = probe_vulkan() {
+                tracing::error!(%error, "Scribe Vulkan probe failed");
+                return Some(std::process::ExitCode::FAILURE);
+            }
+            Some(std::process::ExitCode::SUCCESS)
+        }
+        ClientMode::TerminalImageRendererProbe => {
+            terminal_image_renderer_probe::run();
+            Some(std::process::ExitCode::SUCCESS)
+        }
+        _ => None,
+    }
+}
+
 fn main() -> std::process::ExitCode {
-    if let Some(exit) = client_argument_exit() {
+    // The one read of the arguments: every step below asks `mode`.
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let mode = parse_client_args(args.iter().map(String::as_str));
+    if let Some(exit) = client_argument_exit(&mode) {
         return exit;
     }
 
     #[cfg(target_os = "linux")]
-    if let Some(exit) = native_window_exit() {
+    if let Some(exit) = native_window_exit(&mode) {
         return exit;
     }
 
     PROCESS_START.get_or_init(Instant::now);
     init_tracing();
-    if let Some(exit) = launchd_command_exit() {
+    if let Some(exit) = launchd_command_exit(&mode) {
         return exit;
     }
-    if std::env::args().skip(1).any(|arg| arg == "--vulkan-probe") {
-        if let Err(error) = probe_vulkan() {
-            tracing::error!(%error, "Scribe Vulkan probe failed");
-            return std::process::ExitCode::FAILURE;
-        }
-        return std::process::ExitCode::SUCCESS;
-    }
-    if std::env::args().skip(1).any(|arg| arg == "--terminal-image-renderer-probe") {
-        terminal_image_renderer_probe::run();
-        return std::process::ExitCode::SUCCESS;
+    if let Some(exit) = probe_mode_exit(&mode) {
+        return exit;
     }
     // Arm the perf rig's runtime probe before anything can paint or type; it
     // stays inert unless `SCRIBE_PERF_PROBE` names a report path.
@@ -17686,10 +18318,16 @@ fn main() -> std::process::ExitCode {
     // of the terminal shell. The singleton absorbs the retired settings app's
     // `settings.lock`/`settings.sock`: a second launch hands focus to the
     // running window and exits here.
-    if std::env::args().skip(1).any(|arg| arg == "--settings") {
+    if mode == ClientMode::Settings {
         run_settings();
         return std::process::ExitCode::SUCCESS;
     }
+    // Every other mode has run and returned above. One without a branch must
+    // not fall through into opening a terminal.
+    let ClientMode::Terminal { restore_child } = mode else {
+        tracing::error!(?mode, "client mode has no startup path");
+        return std::process::ExitCode::FAILURE;
+    };
 
     let process_shutdown = match ProcessShutdown::install() {
         Ok(shutdown) => shutdown,
@@ -17703,7 +18341,6 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
 
-    let restore_child = restore_replay::is_restore_child(std::env::args());
     let (terminal_socket_path, focus_setup) = match prepare_terminal_focus_launch(restore_child) {
         Ok(TerminalFocusLaunch::AlreadyRunning) => {
             tracing::info!("terminal client already running; sent focus and exiting");
@@ -17725,7 +18362,8 @@ fn main() -> std::process::ExitCode {
     // Claimed before the backend connects: the claimed snapshot's geometry is
     // what the window is opened at, and it is only findable under that
     // snapshot's own (pre-crash) window id.
-    let cold_start = if remote { ColdStart::for_window(None) } else { ColdStart::resolve() };
+    let cold_start =
+        if remote { ColdStart::for_window(None) } else { ColdStart::resolve(restore_child) };
     let terminal_size = default_terminal_size();
     // `SCRIBE_JOIN_WINDOW` (unset for a user-launched client) names a window
     // another local process already holds: the server resolves that non-takeover
@@ -17758,11 +18396,11 @@ fn main() -> std::process::ExitCode {
         },
     );
 
-    run_terminal_app(shared, sink, terminal_size, cold_start, focus_setup);
+    let window_opened = run_terminal_app(shared, sink, terminal_size, cold_start, focus_setup);
     if let Some(socket_path) = terminal_socket_path {
         scribe_client::settings::singleton::cleanup_socket(&socket_path);
     }
-    std::process::ExitCode::SUCCESS
+    if window_opened { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE }
 }
 
 /// Reopen the remote windows an update closed, each as the separate client
@@ -17849,16 +18487,19 @@ fn run_settings() {
         let animations = load_config().map_or(true, |config| config.appearance.animations);
         AnimationSettings::resolve(animations).apply_to_app(cx);
         app_shortcuts::register(cx);
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        // The handle is only useful to a caller that can be asked twice; this
-        // process exists to show one settings window and exit with it.
-        open_settings_window(cx, anchor);
+        // The singleton socket is this process's second entry point: a later
+        // `--settings` launch asks the window to come forward over it, and the
+        // server asks it to quit.
+        let window = open_settings_window(cx, anchor);
+        cx.on_action(move |_: &Quit, cx| {
+            scribe_client::settings::quit_settings_process(window, cx);
+        });
+        scribe_client::settings::serve_settings_singleton(listener, window, cx);
         cx.activate(true);
     });
 
-    // Hold the singleton guards for the window's lifetime, then clean up.
+    // The socket owns the singleton for the window's lifetime; remove it last.
     singleton::cleanup_socket(&socket_path);
-    drop(listener);
 }
 
 fn open_claimed_window(
@@ -17868,19 +18509,12 @@ fn open_claimed_window(
     cold_start: ColdStart,
     initial_bounds: Option<Bounds<Pixels>>,
 ) -> bool {
-    let prepared = prepare_window_backend(terminal_size, WindowBackend::claimed(window_id));
-    let opened = open_window(
-        cx,
-        &prepared.shared,
-        &prepared.sink,
-        terminal_size,
-        cold_start.with_initial_bounds(initial_bounds),
+    let cold_start = cold_start.with_initial_bounds(initial_bounds);
+    prepare_window_backend(terminal_size, WindowBackend::claimed(window_id)).launch_if_opened(
+        |prepared| {
+            open_window(cx, &prepared.shared, &prepared.sink, terminal_size, cold_start).is_some()
+        },
     )
-    .is_some();
-    if opened {
-        prepared.launch();
-    }
-    opened
 }
 
 /// Open a window the server holds but this machine is not showing, for the
@@ -17908,10 +18542,11 @@ fn open_server_window(
         geometry.state = geometry.effective_state();
         geometry.desktop = None;
     }
-    let opened = open_window(cx, &prepared.shared, &prepared.sink, terminal_size, cold_start);
-    if opened.is_some() {
-        prepared.launch();
-    }
+    let mut opened = None;
+    prepared.launch_if_opened(|prepared| {
+        opened = open_window(cx, &prepared.shared, &prepared.sink, terminal_size, cold_start);
+        opened.is_some()
+    });
     opened
 }
 
@@ -17933,10 +18568,7 @@ fn open_window(
     if let Some(geometry) = cold_start.geometry.as_ref()
         && let Ok(mut boards) = shared.beads_boards.lock()
     {
-        boards.restore_pins(geometry.beads_pinned.iter().copied());
-        boards.restore_lane_pins(geometry.beads_lane_pinned.iter().copied());
-        boards.restore_heights(geometry.beads_heights.iter().copied());
-        boards.restore_text_scale_steps(geometry.beads_text_scale_steps);
+        boards.restore(&geometry.boards());
     }
     // Restored geometry wins over the grid-derived startup size. Non-X11
     // platforms receive its bounds and state in GPUI's creation options; X11
@@ -18049,6 +18681,23 @@ fn x11_fresh_window_position(cold_start: &ColdStart, bounds: Bounds<Pixels>) -> 
     })
 }
 
+/// Tell this machine's own server to re-read the config file this window
+/// just reapplied, so its live surfaces (clipboard policy, env store,
+/// remote/share listeners) follow.
+///
+/// A remote window says nothing. The file that changed is on this machine,
+/// and the frame would only ask the HOST to re-read its own unchanged one; a
+/// host drops it from a peer for that reason. This machine's server hears
+/// about the edit from the local windows on its own socket.
+fn announce_config_reload(shared: &Shared, sink: &IpcSink) {
+    if shared.remote_target.is_some() {
+        return;
+    }
+    if let Err(error) = sink.config_reloaded() {
+        tracing::warn!(%error, "ConfigReloaded dropped: IPC writer closed");
+    }
+}
+
 /// Strip GPUI's stateful X11 toggle from restored creation bounds.
 #[cfg(target_os = "linux")]
 fn x11_creation_bounds(bounds: WindowBounds) -> WindowBounds {
@@ -18095,16 +18744,36 @@ impl IpcThread {
     }
 }
 
+/// Says so when the IPC thread dies of a panic.
+///
+/// Nothing joins that thread. A panic on it used to leave `connected` set, so
+/// the connection dot stayed lit over a window whose reader, writer and
+/// supervisor were all gone and which nothing would ever redial.
+struct IpcThreadGuard {
+    connected: Arc<AtomicBool>,
+    generation: Arc<RedrawSignal>,
+}
+
+impl Drop for IpcThreadGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.connected.store(false, Ordering::Release);
+            tracing::error!("the IPC thread panicked; this window is no longer connected");
+            self.generation.bump();
+        }
+    }
+}
+
 fn start_ipc_thread(ctx: IpcThread) {
     std::thread::spawn(move || {
+        let _guard = IpcThreadGuard {
+            connected: Arc::clone(&ctx.shared.connected),
+            generation: Arc::clone(&ctx.shared.generation),
+        };
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime,
             Err(error) => {
-                set_status(
-                    &ctx.shared.status,
-                    &ctx.shared.generation,
-                    format!("IPC runtime failed: {error}"),
-                );
+                log_window_status(&ctx.shared.generation, &format!("IPC runtime failed: {error}"));
                 return;
             }
         };
@@ -18114,10 +18783,9 @@ fn start_ipc_thread(ctx: IpcThread) {
 
 /// Why the writer tore a stream that had not failed on its own.
 ///
-/// Named once because it is both the writer's error and the phrasing the status
-/// strip shows: the cap is only ever reached behind a server that has stopped
-/// reading, and the user needs to be told that rather than left typing into a
-/// queue that is going nowhere.
+/// Named once because it is both the writer's error and the phrasing of the
+/// window-status log line: the cap is only ever reached behind a server that
+/// has stopped reading, and the log has to say so.
 const OUTBOUND_TEAR_REASON: &str = "outbound queue full; the server is not draining";
 
 /// Keep a local client attached across a server handoff.
@@ -18138,11 +18806,7 @@ async fn supervise_connection(mut ctx: IpcThread) {
     let mut reclaiming = false;
     let Some(in_rx) = ctx.in_rx.take() else {
         tracing::error!("IPC inbound receiver was already consumed");
-        set_status(
-            &ctx.shared.status,
-            &ctx.shared.generation,
-            "IPC inbound receiver unavailable".to_owned(),
-        );
+        log_window_status(&ctx.shared.generation, "IPC inbound receiver unavailable");
         return;
     };
     spawn_drain(in_rx, ctx.sink.clone(), &ctx.shared);
@@ -18157,32 +18821,31 @@ async fn supervise_connection(mut ctx: IpcThread) {
     }
     loop {
         let result = run_local_connection(&mut ctx).await;
+        let reclaim = || redial_for_reclaim(&ctx.shared.reclaim, &mut reclaiming);
+        let step = local_step(&result, reclaim);
         // A killed window's backend is done: its sessions are destroyed and its
         // window is gone from the workspace manager, so a redial would claim
         // (see [`IpcThread::window_claim`]) a window id the server no longer
         // has, resurrecting it as a ghost. The process outlives this thread
         // because it may still be hosting other windows.
-        if ctx.shared.lifecycle.lock().is_ok_and(|lifecycle| lifecycle.window_closed()) {
+        if step == LocalStep::Stop {
             tracing::info!("window closed — its IPC backend is shutting down");
             return;
         }
-        // Reader and writer failures also end connections that were fully live,
-        // so the Result alone cannot distinguish them from failed dial attempts.
-        // Consume the shared connection marker before choosing the next delay:
-        // every new outage starts at the short initial retry interval.
+        // A failed dial and a lost stream are both `Err`. Only a stream that
+        // was up left the connection marker set, so consuming it is what
+        // starts every new outage at the short initial retry interval.
         if connection_ended(&ctx) {
             reconnect_delay = INITIAL_RECONNECT_DELAY;
         }
-
-        if redial_for_reclaim(&ctx.shared.reclaim, &mut reclaiming) {
+        if step == LocalStep::RedialNow {
             continue;
         }
 
-        match result {
-            Ok(()) => tracing::info!("server connection closed"),
+        match &result {
+            Ok(end) => tracing::info!(?end, "server connection closed"),
             Err(error) => {
-                // Logged as well as published: the status line is one line wide
-                // and the reason a connect failed — a stale socket, a refused
+                // The reason a connect failed — a stale socket, a refused
                 // autostart, a rejected dial — is the first thing anyone
                 // diagnosing a dead window needs, long after the window is gone.
                 tracing::warn!(%error, "server connection failed");
@@ -18191,7 +18854,8 @@ async fn supervise_connection(mut ctx: IpcThread) {
 
         // A queue still at its cap outranks the generic "connection lost" line:
         // the user is typing into a window that is refusing input, and that is
-        // the fact that has to be on screen while the redial backs off.
+        // the fact the log has to carry while the redial backs off. The call
+        // also requests the repaint that turns the connection dot red.
         let reason = if ctx.out_rx.is_refusing() {
             format!(
                 "input refused: {OUTBOUND_TEAR_REASON} ({OUTBOUND_QUEUE_FRAMES} frames queued); \
@@ -18201,9 +18865,35 @@ async fn supervise_connection(mut ctx: IpcThread) {
         } else {
             format!("server connection lost; retrying in {} ms", reconnect_delay.as_millis())
         };
-        set_status(&ctx.shared.status, &ctx.shared.generation, reason);
+        log_window_status(&ctx.shared.generation, &reason);
         tokio::time::sleep(reconnect_delay).await;
         reconnect_delay = (reconnect_delay * 2).min(MAX_RECONNECT_DELAY);
+    }
+}
+
+/// What the local supervisor does with the connection that just ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalStep {
+    /// The window was closed for good: the supervisor returns.
+    Stop,
+    /// The user asked for a displaced window back: dial at once.
+    RedialNow,
+    /// Dial again after the current backoff delay.
+    Backoff,
+}
+
+/// Decide the local supervisor's next step from how the connection ended.
+///
+/// `reclaim` is consulted only for a window that still exists. The three
+/// remote-only ends cannot come off the local socket; one that did is
+/// treated as any other closed stream and redialled.
+fn local_step(result: &Result<LinkEnd, String>, reclaim: impl FnOnce() -> bool) -> LocalStep {
+    match result {
+        Ok(LinkEnd::WindowClosed) => LocalStep::Stop,
+        _ if reclaim() => LocalStep::RedialNow,
+        Ok(LinkEnd::Severed(_) | LinkEnd::SessionsGone | LinkEnd::RejoinAvailable) | Err(_) => {
+            LocalStep::Backoff
+        }
     }
 }
 
@@ -18244,7 +18934,7 @@ fn connection_ended(ctx: &IpcThread) -> bool {
 /// answers on their own transient sockets, so they have to be separate
 /// connections either way; running them up front means the window has both
 /// summaries before the first frame paints.
-async fn run_local_connection(ctx: &mut IpcThread) -> Result<(), String> {
+async fn run_local_connection(ctx: &mut IpcThread) -> Result<LinkEnd, String> {
     let probes = Box::new(LocalProbes {
         lan_env: probe_lan_env().await,
         remote_env: probe_remote_env().await,
@@ -18278,16 +18968,12 @@ async fn run_local_connection(ctx: &mut IpcThread) -> Result<(), String> {
     }
     // Connected — but possibly to a server older than the installed binary
     // (a package upgrade or a local rebuild landed under a live process). Say so
-    // on the status bar instead of leaving the mismatch to surface as a protocol
-    // oddity later.
+    // in the log instead of leaving the mismatch to surface as a protocol oddity
+    // later.
     if let Some(reason) = server_lifecycle::connected_server_staleness(&stream) {
-        set_status(
-            &ctx.shared.status,
-            &ctx.shared.generation,
-            format!("stale scribe-server: {reason}"),
-        );
+        log_window_status(&ctx.shared.generation, &format!("stale scribe-server: {reason}"));
     } else {
-        set_status(&ctx.shared.status, &ctx.shared.generation, String::new());
+        log_window_status(&ctx.shared.generation, "");
     }
     // Socket is up: light the status-bar connection dot green.
     ctx.shared.connected.store(true, Ordering::Release);
@@ -18304,35 +18990,25 @@ async fn dial_remote(
     use remote_connection::Failure;
     let (host, port, route) = (target.host.clone(), target.port, target.route);
     let lan = &shared.lan;
-    let status = &shared.status;
     let generation = &shared.generation;
     tracing::info!(%host, port, ?route, "dialing a remote peer instead of the local socket");
-    publish_lan_status(lan, status, generation, false, |chrome| chrome.begin_dial(route));
+    publish_lan_status(lan, generation, false, |chrome| chrome.begin_dial(route));
 
-    let dialer = LanDialer::build(host, port)
-        .await
-        .map_err(|error| Failure::Transport(error.to_string()))?;
-    let (mut stream, peer) =
-        dialer.connect_to_peer(target.peer.get().copied()).await.map_err(|error| {
-            if error.peer_changed() {
-                Failure::ChangedPeer
-            } else {
-                Failure::Transport(error.to_string())
-            }
-        })?;
+    let dialer = LanDialer::build(host, port).await?;
+    let (mut stream, peer) = dialer.connect_to_peer(target.peer.get().copied()).await?;
     target.peer.get_or_init(|| peer);
 
     // The gate can block on a human for as long as the peer's approval hold
-    // allows, so the interim "waiting" state is pushed to the window the moment
-    // the peer reports it rather than after the decision.
+    // allows, so the interim "waiting" state is folded into the LAN chrome and
+    // logged the moment the peer reports it rather than after the decision.
     let pending = Notify::new();
     let handshake = lan_dial::handshake(&mut stream, lan_dial::local_device_name(), || {
         pending.notify_one();
-        publish_lan_status(lan, status, generation, true, LanChrome::awaiting_approval);
+        publish_lan_status(lan, generation, true, LanChrome::awaiting_approval);
     });
     let outcome = remote_connection::await_approval(handshake, &pending).await?;
 
-    publish_lan_status(lan, status, generation, outcome != LanConnectOutcome::Accepted, |chrome| {
+    publish_lan_status(lan, generation, outcome != LanConnectOutcome::Accepted, |chrome| {
         chrome.settle_dial(outcome);
     });
     match outcome {
@@ -18344,13 +19020,13 @@ async fn dial_remote(
     }
 }
 
-/// Apply `mutate` to the LAN chrome, publishing only warning/error copy.
+/// Apply `mutate` to the LAN chrome, logging only warning/error copy, and
+/// request a repaint.
 ///
-/// The dial path runs before any [`ReaderCtx`] exists, so it holds the three
+/// The dial path runs before any [`ReaderCtx`] exists, so it holds the two
 /// shared handles directly rather than going through [`update_lan_chrome`].
 fn publish_lan_status(
     lan: &Arc<Mutex<LanChrome>>,
-    status: &Arc<Mutex<String>>,
     generation: &Arc<RedrawSignal>,
     publish: bool,
     mutate: impl FnOnce(&mut LanChrome),
@@ -18362,7 +19038,7 @@ fn publish_lan_status(
     mutate(&mut guard);
     let line = publish.then(|| guard.status_line()).flatten();
     drop(guard);
-    set_status(status, generation, line.unwrap_or_default());
+    log_window_status(generation, &line.unwrap_or_default());
 }
 
 /// The pre-`Hello` environment answers a LOCAL connection carries in from its
@@ -18407,7 +19083,7 @@ async fn serve_connection<R, W>(
     reader: R,
     mut writer: W,
     transport: Transport,
-) -> Result<(), String>
+) -> Result<LinkEnd, String>
 where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
@@ -18438,14 +19114,9 @@ where
     // One-shot: the bootstrap's first handshake reopens the server's other
     // windows, and no later handshake on this or any other connection does.
     let fan_out_other_windows = std::mem::take(&mut ctx.fan_out);
-    // Capabilities belong to this connection. Reset before `Hello` so a queued
-    // Pi launch or future workspace tear-out cannot reuse a newer server's answer
-    // while reconnecting to an older one.
-    ctx.shared.pi_provider.store(false, Ordering::Release);
-    ctx.shared.workspace_transfer.store(false, Ordering::Release);
-    ctx.shared.workspace_move.store(false, Ordering::Release);
-    ctx.shared.tab_transfer.store(false, Ordering::Release);
-    ctx.sink.reset_session_controls();
+    // Before `Hello`: a queued Pi launch or workspace tear-out must not reuse
+    // a newer server's answer while reconnecting to an older one.
+    begin_connection(ctx);
 
     let join_window = !matches!(ctx.join_intent, LocalJoinIntent::Plain);
 
@@ -18491,6 +19162,7 @@ where
             lan_approval_dismiss: true,
             binary_output: true,
             program_resume: true,
+            protocol_generation: Some(scribe_common::protocol::LOCAL_PROTOCOL_GENERATION),
         },
     )
     .await
@@ -18526,8 +19198,10 @@ where
     };
     let result = tokio::select! {
         result = run_reader(reader, reader_ctx, &watch, claim_window) => result,
-        result = run_writer(writer, &mut ctx.out_rx) => result,
-        result = watch.monitor(&ctx.shared, &ctx.sink), if ctx.shared.remote_target.is_some() => result,
+        result = run_writer(writer, &mut ctx.out_rx) => result.map(|never| match never {}),
+        result = watch.monitor(&ctx.shared, &ctx.sink), if ctx.shared.remote_target.is_some() => {
+            result.map(|never| match never {})
+        }
     };
     // A fully written create may never have been acknowledged. Invalidate
     // before any redial can dispatch replies against the surviving FIFO.
@@ -18536,51 +19210,47 @@ where
     result
 }
 
+/// Start a connection knowing nothing the previous one was told.
+///
+/// The one place connection-scoped state is forgotten, for both transports,
+/// before `Hello` is written:
+///
+/// - [`ConnectionScoped`] is replaced whole: the negotiated capabilities and
+///   the agent-activity set.
+/// - The sink waits for this connection's `Welcome` before it lets input out,
+///   and trusts create answers by arrival order again unless a create from
+///   the old stream is still unanswered.
+/// - The lost-control banner and the sever reason are retired. Both were
+///   delivered on the old stream, and the server says so again, right after
+///   `Welcome`, on every connection that lands on a window someone else
+///   holds. A claim that got its window back is never told it was displaced.
+///
+/// What a stream leaves behind when it ENDS is not here, because it must not
+/// run for a dial that never produced one: the unprovable create origin and
+/// the unsent input ([`serve_connection`]'s tail) and the in-flight transfers
+/// ([`connection_ended`]). Nor is what only `Welcome` can answer
+/// ([`on_welcome`]) or the remote consent policy
+/// ([`remote_connection::Recovery`]).
+fn begin_connection(ctx: &IpcThread) {
+    *ctx.shared.connection.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        ConnectionScoped::default();
+    ctx.sink.reset_session_controls();
+    ctx.sink.renew_create_origin();
+    if let Ok(mut remote) = ctx.shared.remote.lock() {
+        remote.retire_link();
+    }
+    ctx.shared.generation.bump();
+}
+
 /// Clone the durable per-window handles for one connection reader.
 ///
 /// The supervisor keeps the channels themselves so a writer that stops during
 /// an upgrade can resume draining the same ordered queue after the redial.
 fn reader_ctx(ctx: &IpcThread, fan_out_other_windows: bool) -> ReaderCtx {
     ReaderCtx {
+        shared: ctx.shared.clone(),
         is_remote: ctx.shared.remote_target.is_some(),
         fan_out_other_windows,
-        panes: Arc::clone(&ctx.shared.panes),
-        attached: Arc::clone(&ctx.shared.attached),
-        status: Arc::clone(&ctx.shared.status),
-        generation: Arc::clone(&ctx.shared.generation),
-        active_session: Arc::clone(&ctx.shared.active_session),
-        focused_size: Arc::clone(&ctx.shared.focused_size),
-        ai: Arc::clone(&ctx.shared.ai),
-        ai_launch_origin: Arc::clone(&ctx.shared.ai_launch_origin),
-        agent_activity: Arc::clone(&ctx.shared.agent_activity),
-        chrome_metadata: Arc::clone(&ctx.shared.chrome_metadata),
-        tabs: Arc::clone(&ctx.shared.tabs),
-        pi_provider: Arc::clone(&ctx.shared.pi_provider),
-        workspace_transfer: Arc::clone(&ctx.shared.workspace_transfer),
-        workspace_transfers: Arc::clone(&ctx.shared.workspace_transfers),
-        workspace_move: Arc::clone(&ctx.shared.workspace_move),
-        tab_transfer: Arc::clone(&ctx.shared.tab_transfer),
-        workspace_moves: Arc::clone(&ctx.shared.workspace_moves),
-        session_list_seen: Arc::clone(&ctx.shared.session_list_seen),
-        initial_session: Arc::clone(&ctx.shared.initial_session),
-        share: Arc::clone(&ctx.shared.share),
-        update: Arc::clone(&ctx.shared.update),
-        ci_runs: Arc::clone(&ctx.shared.ci_runs),
-        mirror_feeds: Arc::clone(&ctx.shared.mirror_feeds),
-        lifecycle: Arc::clone(&ctx.shared.lifecycle),
-        bells: Arc::clone(&ctx.shared.bells),
-        ai_notices: Arc::clone(&ctx.shared.ai_notices),
-        deferred_grids: Arc::clone(&ctx.shared.deferred_grids),
-        find: Arc::clone(&ctx.shared.find),
-        lan: Arc::clone(&ctx.shared.lan),
-        prompt_marks: Arc::clone(&ctx.shared.prompt_marks),
-        workspaces: Arc::clone(&ctx.shared.workspaces),
-        server_topology: Arc::clone(&ctx.shared.server_topology),
-        clipboard: Arc::clone(&ctx.shared.clipboard),
-        agent_prompt: Arc::clone(&ctx.shared.agent_prompt),
-        remote: Arc::clone(&ctx.shared.remote),
-        beads_boards: Arc::clone(&ctx.shared.beads_boards),
-        beads_panels: Arc::clone(&ctx.shared.beads_panels),
         out_tx: ctx.out_tx.clone(),
         in_tx: ctx.in_tx.clone(),
         sink: ctx.sink.clone(),
@@ -18660,18 +19330,25 @@ fn adopt_remote_surface(ctx: &ReaderCtx, remote_env: Option<ServerMessage>) {
 /// so neither a dead socket nor a deliberate tear costs the user a keystroke;
 /// the queue is never pruned across the redial either, because a `CreateSession`
 /// queued before the stream died is still a session the user asked for.
-async fn run_writer<W>(mut writer: W, out_rx: &mut OutboundReceiver) -> Result<(), String>
+async fn run_writer<W>(
+    mut writer: W,
+    out_rx: &mut OutboundReceiver,
+) -> Result<std::convert::Infallible, String>
 where
     W: AsyncWriteExt + Unpin,
 {
     let tear = out_rx.tear_watch();
     loop {
-        // A refusal that lands between two writes still tears this stream; the
-        // race with an in-progress write is handled inside `write_or_tear`.
-        if out_rx.take_tear_request() {
-            return Err(OUTBOUND_TEAR_REASON.to_owned());
-        }
-        let Some(message) = out_rx.recv().await else {
+        // A tear asked for between two writes ends this stream too, at once: a
+        // reclaim asks for one on a connection that may have nothing to send
+        // until its next probe, and used to wait for that. The race with an
+        // in-progress write is handled inside `write_or_tear`.
+        let next = tokio::select! {
+            biased;
+            () = tear.wait() => return Err(OUTBOUND_TEAR_REASON.to_owned()),
+            next = out_rx.recv() => next,
+        };
+        let Some(message) = next else {
             return Err("IPC writer channel closed".to_owned());
         };
         match write_or_tear(&mut writer, &message, &tear).await {
@@ -18689,6 +19366,7 @@ where
 }
 
 /// What applying one batch left behind on the panes it touched.
+#[derive(Default)]
 struct BatchOutcome {
     /// Repaints the batch owes the redraw generation.
     changed_sessions: HashSet<SessionId>,
@@ -18696,6 +19374,9 @@ struct BatchOutcome {
     sync_armed: bool,
     /// A pane still has committed bursts queued, so the pacer has work.
     frames_queued: bool,
+    /// Which panes panicked and which had a rebuild applied, for the drain's
+    /// repair bookkeeping.
+    report: BatchReport,
 }
 
 /// Spawns the coalescing drain with synchronized-frame queueing in front of
@@ -18718,20 +19399,31 @@ struct BatchOutcome {
 /// `sink` is the drain's own outbound handle: the inbound queue is bounded, so
 /// whatever it had to drop is repaired by a `RequestSnapshot` per affected pane
 /// once the drain catches up.
+///
+/// The three tasks are spawned once per window and outlive every reconnect, so
+/// none of them may end because one pass panicked: a pass parses whatever a
+/// program wrote to its PTY. Each contains the panic to the panes it touched
+/// and has them repainted from the server; see [`run_drain`] and
+/// [`PaneWorker::run_pass`].
 fn spawn_drain(in_rx: InboundReceiver, sink: IpcSink, shared: &Shared) {
-    let panes = Arc::clone(&shared.panes);
-    let generation = Arc::clone(&shared.generation);
+    let worker = PaneWorker {
+        panes: Arc::clone(&shared.panes),
+        generation: Arc::clone(&shared.generation),
+        sink: sink.clone(),
+    };
     let attached = Arc::clone(&shared.attached);
     let prompt_marks = Arc::clone(&shared.prompt_marks);
     let expiry_wake = Arc::new(Notify::new());
     let pacer_wake = Arc::new(Notify::new());
 
-    let panes_task = Arc::clone(&panes);
-    let generation_task = Arc::clone(&generation);
+    let panes_task = Arc::clone(&worker.panes);
+    let generation_task = Arc::clone(&worker.generation);
+    let attached_task = Arc::clone(&attached);
+    let marks_task = Arc::clone(&prompt_marks);
     let expiry_task = Arc::clone(&expiry_wake);
     let pacer_task = Arc::clone(&pacer_wake);
-    tokio::spawn(run_drain(in_rx, sink, move |batch| {
-        let outcome = apply_batch(&batch, &panes_task, &attached, &prompt_marks);
+    let apply = move |batch: CoalescedBatch| {
+        let outcome = apply_batch(&batch, &panes_task, &attached_task, &marks_task);
         for session in outcome.changed_sessions {
             generation_task.grid_changed(session);
         }
@@ -18741,10 +19433,140 @@ fn spawn_drain(in_rx: InboundReceiver, sink: IpcSink, shared: &Shared) {
         if outcome.frames_queued {
             pacer_task.notify_one();
         }
-    }));
+        // A pane whose work panicked is replaced here, where its locks are
+        // known; the drain asks the server to repaint it.
+        if !outcome.report.panicked.is_empty() {
+            recover_from_batch_panic(&panes_task, &attached_task, &marks_task, &generation_task);
+        }
+        outcome.report
+    };
+    let panes = Arc::clone(&worker.panes);
+    let generation = Arc::clone(&worker.generation);
+    let recover = move |_panicked: &[SessionId]| {
+        recover_from_batch_panic(&panes, &attached, &prompt_marks, &generation);
+    };
+    tokio::spawn(run_drain(in_rx, sink, apply, recover));
 
-    tokio::spawn(run_sync_expiry(Arc::clone(&panes), Arc::clone(&generation), expiry_wake));
-    tokio::spawn(run_frame_pacer(panes, generation, pacer_wake));
+    tokio::spawn(run_sync_expiry(worker.clone(), expiry_wake));
+    tokio::spawn(run_frame_pacer(worker, pacer_wake));
+}
+
+/// Put back what a batch that panicked may have left unusable.
+///
+/// A panic while a lock is held poisons it, and this client degrades a
+/// poisoned lock to a no-op everywhere it is taken. Left alone, the pane being
+/// parsed would stay frozen on its last frame, and a poisoned `attached` set
+/// would make every later batch resolve to no panes at all, on this thread and
+/// on the reader's. So the shared locks are cleared (the batch worker only
+/// reads `attached`; a half-recorded prompt mark is better than none ever
+/// again), and each poisoned grid is dropped so the next lookup mints a fresh
+/// one. [`run_drain`] asks the server to repaint the batch's panes.
+fn recover_from_batch_panic(
+    panes: &Mutex<PaneGrids>,
+    attached: &Mutex<HashSet<SessionId>>,
+    prompt_marks: &Mutex<PromptMarks>,
+    generation: &RedrawSignal,
+) {
+    attached.clear_poison();
+    prompt_marks.clear_poison();
+    for session_id in forget_poisoned_panes(panes) {
+        tracing::warn!(%session_id, "replaced a pane grid a batch worker panic left unusable");
+        generation.grid_changed(session_id);
+    }
+}
+
+/// Drop every poisoned grid from the registry, recovering the registry's own
+/// lock first, and name the sessions that lost theirs.
+fn forget_poisoned_panes(panes: &Mutex<PaneGrids>) -> Vec<SessionId> {
+    panes.clear_poison();
+    panes.lock().map(|mut grids| grids.forget_poisoned()).unwrap_or_default()
+}
+
+/// How many passes a pacing or expiry task may lose whole to a panic before it
+/// stops. A panic inside one pane's work is contained to that pane and does not
+/// count; this is for one that escapes, which nothing here knows how to repair.
+/// The count is for the task's life: resetting it on a clean pass let a pass
+/// that panics every other time run for ever.
+const MAX_WORKER_PANICS: u32 = 3;
+
+/// Run one pane's share of a pass, containing a panic in it to that pane.
+///
+/// `None` when the work panicked. Asserting unwind safety is sound because of
+/// what the callers do with that answer, not because the work leaves nothing
+/// behind: the pane's own stream is poisoned by the unwind and the pane is
+/// dropped from the registry for it, and the shared locks the work may have
+/// held (the attached set, which it only reads, and the prompt marks) have
+/// their poison cleared by [`recover_from_batch_panic`]. Nothing else the
+/// closure can reach is left half-written.
+fn contain_pane_panic<T>(session_id: SessionId, work: impl FnOnce() -> T) -> Option<T> {
+    let contained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    if contained.is_err() {
+        tracing::error!(%session_id, "a pane's work panicked; replacing the pane");
+    }
+    contained.ok()
+}
+
+/// What the pacing and expiry tasks need to present panes and to repair them.
+#[derive(Clone)]
+struct PaneWorker {
+    panes: Arc<Mutex<PaneGrids>>,
+    generation: Arc<RedrawSignal>,
+    sink: IpcSink,
+}
+
+impl PaneWorker {
+    /// Run one presenting pass over every pane on the blocking pool.
+    ///
+    /// Returns whether the task should keep going. A pane whose work panics
+    /// is poisoned, and a poisoned pane keeps reporting the deadline or queued
+    /// frames that woke the task, so it is always replaced rather than left to
+    /// spin a loop, and its repaint goes through the same per-pane bounds the
+    /// drain's does ([`IpcSink::settle_pane_repairs`]): what clears a pane's
+    /// strikes is a rebuild applying to it, never this task's next clean pass.
+    /// The task itself stops only when the runtime is going away or after more
+    /// than [`MAX_WORKER_PANICS`] panics that escaped a pane's own containment.
+    async fn run_pass(
+        &self,
+        panics: &mut u32,
+        present: impl Fn(&PaneGrid) -> usize + Send + 'static,
+    ) -> bool {
+        let grids = Arc::clone(&self.panes);
+        let signal = Arc::clone(&self.generation);
+        let pass =
+            tokio::task::spawn_blocking(move || present_pane_frames(&grids, &signal, present));
+        match pass.await {
+            Ok(panicked) => {
+                if !panicked.is_empty() {
+                    self.replace_poisoned_panes();
+                }
+                true
+            }
+            Err(error) if error.is_panic() => {
+                *panics += 1;
+                let keep_going = *panics <= MAX_WORKER_PANICS;
+                tracing::error!(%error, keep_going, "pane presenting pass panicked");
+                self.replace_poisoned_panes();
+                keep_going
+            }
+            Err(error) => {
+                // Cancelled: the runtime is going away, and the task with it.
+                tracing::error!(%error, "pane presenting task stopped");
+                false
+            }
+        }
+    }
+
+    /// Replace the panes a panic left poisoned and put each one's repaint to
+    /// the shared repair bounds, the way a replay that fails to decode is
+    /// repaired.
+    fn replace_poisoned_panes(&self) {
+        let panicked = forget_poisoned_panes(&self.panes);
+        for session_id in &panicked {
+            self.generation.grid_changed(*session_id);
+        }
+        let report = BatchReport { panicked, rebuilt: Vec::new() };
+        self.sink.settle_pane_repairs(&report.panicked, &report);
+    }
 }
 
 /// Applies one coalesced batch pane by pane, reporting what it owes the redraw
@@ -18755,8 +19577,44 @@ fn apply_batch(
     attached: &Mutex<HashSet<SessionId>>,
     prompt_marks: &Arc<Mutex<PromptMarks>>,
 ) -> BatchOutcome {
-    let mut outcome =
-        BatchOutcome { changed_sessions: HashSet::new(), sync_armed: false, frames_queued: false };
+    apply_batch_with(batch, panes, attached, |op, session, stream| {
+        apply_pane_op(op, session, stream, prompt_marks)
+    })
+}
+
+/// Apply one operation to its pane, unless it is a prompt mark for a session
+/// that has since been retired.
+///
+/// Marks outlive individual grid handles. An exit during an earlier parse must
+/// not recreate a retired session's mark store.
+fn apply_live_op(
+    (op, session): (&PaneOp, SessionId),
+    attached: &Mutex<HashSet<SessionId>>,
+    stream: &mut PaneStream,
+    apply_op: &impl Fn(&PaneOp, SessionId, &mut PaneStream) -> usize,
+) -> usize {
+    let live = matches!(op, PaneOp::PromptMark { .. })
+        .then(|| attached.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    if live.as_ref().is_some_and(|ids| !ids.contains(&session)) {
+        return 0;
+    }
+    apply_op(op, session, stream)
+}
+
+/// [`apply_batch`] with the per-operation step handed in.
+///
+/// A panic in one pane's operation is contained to that pane: the rest of its
+/// operations in the batch are dropped and it is named in the outcome's
+/// report, while every other pane's operations, before and after, are applied.
+/// One panic used to cost the whole batch, so a busy healthy pane coalesced
+/// with a bad one lost output it never had a part in losing.
+fn apply_batch_with(
+    batch: &CoalescedBatch,
+    panes: &Arc<Mutex<PaneGrids>>,
+    attached: &Mutex<HashSet<SessionId>>,
+    apply_op: impl Fn(&PaneOp, SessionId, &mut PaneStream) -> usize,
+) -> BatchOutcome {
+    let mut outcome = BatchOutcome::default();
     if batch.is_empty() {
         return outcome;
     }
@@ -18765,17 +19623,20 @@ fn apply_batch(
         // Each pane advances its own grid, so a background pane's burst can
         // never land in the focused pane's scrollback.
         let Some(pane) = batch_panes.get(&session) else { continue };
-        let applied = pane.with_stream(|stream| {
-            // Marks outlive individual grid handles. An exit during an earlier
-            // parse must not recreate a retired session's mark store.
-            let live = matches!(op, PaneOp::PromptMark { .. })
-                .then(|| attached.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-            if live.as_ref().is_some_and(|ids| !ids.contains(&session)) {
-                return 0;
-            }
-            apply_pane_op(op, session, stream, prompt_marks)
+        if outcome.report.panicked.contains(&session) {
+            continue;
+        }
+        let contained = contain_pane_panic(session, || {
+            pane.with_stream(|stream| apply_live_op((op, session), attached, stream, &apply_op))
         });
+        let Some(applied) = contained else {
+            outcome.report.panicked.push(session);
+            continue;
+        };
         let Some((redraws, edited)) = applied else { continue };
+        if matches!(op, PaneOp::Rebuild { .. }) {
+            outcome.report.rebuilt.push(session);
+        }
         if redraws > 0 || edited {
             outcome.changed_sessions.insert(session);
         }
@@ -18794,25 +19655,15 @@ fn apply_batch(
 /// pane past [`sync_frames::OUTPUT_FRAME_CATCH_UP_THRESHOLD`] is drained through
 /// in a single pass, so a firehose is presented at the batch's own rate and only
 /// a caught-up pane is actually paced.
-async fn run_frame_pacer(
-    panes: Arc<Mutex<PaneGrids>>,
-    generation: Arc<RedrawSignal>,
-    wake: Arc<Notify>,
-) {
+async fn run_frame_pacer(worker: PaneWorker, wake: Arc<Notify>) {
+    let mut panics = 0;
     loop {
-        if !any_pane_has_frames(&panes) {
+        if !any_pane_has_frames(&worker.panes) {
             wake.notified().await;
             continue;
         }
         tokio::time::sleep(REDRAW_INTERVAL).await;
-        let grids = Arc::clone(&panes);
-        let signal = Arc::clone(&generation);
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            present_pane_frames(&grids, &signal, PaneGrid::present_next_burst);
-        })
-        .await
-        {
-            tracing::error!(%error, "terminal frame pacer stopped");
+        if !worker.run_pass(&mut panics, PaneGrid::present_next_burst).await {
             return;
         }
     }
@@ -18926,6 +19777,43 @@ fn apply_pane_op(
     }
 }
 
+/// Size every pane's display ring to the configured `terminal.scrollback_lines`.
+///
+/// The server builds each session's grid with that capacity and re-applies it
+/// to live sessions on a config reload, so the display grids have to follow or
+/// the two rings disagree about how much history exists: a deeper server ring
+/// holds find matches the client cannot scroll to, and a shallower one makes
+/// the client show rows that vanish at the next rebuild. The value is clamped
+/// to the same maximum the server clamps to.
+///
+/// A no-op when the capacity is unchanged. Otherwise it is recorded for panes
+/// minted later and applied to every live one; a shrink that drops rows shifts
+/// that pane's absolute-row anchors exactly as a server-driven trim does.
+fn apply_scrollback_capacity(
+    panes: &Mutex<PaneGrids>,
+    prompt_marks: &Arc<Mutex<PromptMarks>>,
+    terminal: &scribe_common::config::TerminalConfig,
+) {
+    let capped = terminal.scrollback_lines.min(scribe_common::config::MAX_SCROLLBACK_LINES);
+    let lines = usize::try_from(capped).unwrap_or(usize::MAX);
+    let live = {
+        let Ok(mut grids) = panes.lock() else {
+            tracing::warn!("pane grid mutex poisoned; dropping a scrollback capacity change");
+            return;
+        };
+        if !grids.set_scrollback_lines(lines) {
+            return;
+        }
+        grids.entries()
+    };
+    for (session, pane) in live {
+        pane.with_stream(|stream| {
+            let dropped = stream.terminal.set_scrollback_lines(lines);
+            apply_trim_scrollback(prompt_marks, session, dropped, lines, &stream.terminal)
+        });
+    }
+}
+
 /// Shift a pane's absolute-row anchors past the scrollback rows the trim just
 /// dropped, returning whether the pane needs a redraw.
 ///
@@ -18994,47 +19882,44 @@ fn apply_prompt_mark(
 /// expires, so an unterminated `CSI ? 2026 h` still flushes after 150 ms even
 /// while the inbound channel is idle. When nothing is buffering, it parks until
 /// the drain task arms a fresh deadline.
-async fn run_sync_expiry(
-    panes: Arc<Mutex<PaneGrids>>,
-    generation: Arc<RedrawSignal>,
-    wake: Arc<Notify>,
-) {
+async fn run_sync_expiry(worker: PaneWorker, wake: Arc<Notify>) {
+    let mut panics = 0;
     loop {
-        match next_sync_deadline(&panes) {
-            None => wake.notified().await,
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                tokio::select! {
-                    () = tokio::time::sleep(remaining) => {
-                        let grids = Arc::clone(&panes);
-                        let signal = Arc::clone(&generation);
-                        if let Err(error) = tokio::task::spawn_blocking(move || {
-                            let now = Instant::now();
-                            present_pane_frames(&grids, &signal, |pane| pane.flush_expired_sync(now));
-                        }).await {
-                            tracing::error!(%error, "terminal sync expiry stopped");
-                            return;
-                        }
-                    },
-                    () = wake.notified() => {}
-                }
-            }
+        let Some(deadline) = next_sync_deadline(&worker.panes) else {
+            wake.notified().await;
+            continue;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        tokio::select! {
+            () = tokio::time::sleep(remaining) => {}
+            () = wake.notified() => continue,
+        }
+        let now = Instant::now();
+        if !worker.run_pass(&mut panics, move |pane| pane.flush_expired_sync(now)).await {
+            return;
         }
     }
 }
 
 /// Run a paced or expired update on the blocking pool, outside the registry.
+///
+/// Returns the panes whose presenting panicked. Each panic is contained to its
+/// pane, so the rest of the pass still reaches every other one.
 fn present_pane_frames(
     panes: &Mutex<PaneGrids>,
     generation: &RedrawSignal,
     present: impl Fn(&PaneGrid) -> usize,
-) {
+) -> Vec<SessionId> {
     let entries = panes.lock().map(|panes| panes.entries()).unwrap_or_default();
+    let mut panicked = Vec::new();
     for (session, pane) in entries {
-        if present(&pane) > 0 {
-            generation.grid_changed(session);
+        match contain_pane_panic(session, || present(&pane)) {
+            Some(0) => {}
+            Some(_) => generation.grid_changed(session),
+            None => panicked.push(session),
         }
     }
+    panicked
 }
 
 /// Nearest synchronized-update deadline across every pane's raw-frame queue and
@@ -19051,91 +19936,13 @@ fn live_panes(panes: &Arc<Mutex<PaneGrids>>) -> Vec<Arc<PaneGrid>> {
 
 /// Handles owned by the inbound read loop.
 struct ReaderCtx {
+    /// The window's shared state: the same object the view holds, so a new
+    /// reader-to-view channel is one field on [`Shared`] and nothing here.
+    shared: Shared,
     is_remote: bool,
     /// Whether this connection may act on `Welcome`'s `other_windows` — true
     /// only for the process bootstrap's first, window-less claim.
     fan_out_other_windows: bool,
-    /// Per-session display grids, so an exited session's grid can be dropped.
-    panes: Arc<Mutex<PaneGrids>>,
-    /// Sessions the client has attached; the pane-output gate reads it.
-    attached: Arc<Mutex<HashSet<SessionId>>>,
-    status: Arc<Mutex<String>>,
-    generation: Arc<RedrawSignal>,
-    active_session: Arc<Mutex<Option<SessionId>>>,
-    /// The focused pane's live grid; see the `focused_size` field of `Shared`.
-    focused_size: Arc<Mutex<TerminalSize>>,
-    /// AI state + prompt history the chrome renders from.
-    ai: Arc<Mutex<AiChrome>>,
-    ai_launch_origin: Arc<Mutex<HashMap<SessionId, bool>>>,
-    /// Server-owned agent activity leases the tab strip renders from.
-    agent_activity: Arc<Mutex<HashSet<SessionId>>>,
-    /// Server-reported terminal chrome the status bar renders from.
-    chrome_metadata: Arc<Mutex<ChromeMetadata>>,
-    /// Ordered tab strip the reader rebuilds from server session traffic.
-    tabs: Arc<Mutex<TabSessions>>,
-    /// Negotiated workspace-transfer support for this connection.
-    workspace_transfer: Arc<AtomicBool>,
-    /// Correlated tear-out state shared with the foreground window.
-    workspace_transfers: Arc<Mutex<WorkspaceTransfers>>,
-    /// Negotiated existing-window move support for this connection.
-    workspace_move: Arc<AtomicBool>,
-    /// Negotiated cross-window tab move and tab tear-out support.
-    tab_transfer: Arc<AtomicBool>,
-    /// Correlated existing-window move state shared with the foreground window.
-    workspace_moves: Arc<Mutex<WorkspaceMoves>>,
-    /// Negotiated structured Pi provider support for this connection.
-    pi_provider: Arc<AtomicBool>,
-    /// Latched by the first `SessionList`; see the `session_list_seen` field of
-    /// `Shared`.
-    session_list_seen: Arc<AtomicBool>,
-    /// One-shot first-shell state; see the `initial_session` field of `Shared`.
-    initial_session: Arc<InitialSessionBootstrap>,
-    /// Feature-015 share state the reader folds roster and control notices into.
-    share: Arc<Mutex<ShareChrome>>,
-    /// Update availability / progress the centred status-bar CTA renders from.
-    update: Arc<Mutex<UpdateState>>,
-    /// Repository-keyed CI snapshots the workspace-region bands render from.
-    ci_runs: Arc<Mutex<CiWindow>>,
-    /// Program-rendered mirror grids; see the `mirror_feeds` field of `Shared`.
-    mirror_feeds: mirror_window::MirrorFeeds,
-    /// Window-lifecycle state the reader adopts a window id into and folds the
-    /// server's close / quit / window-list answers onto.
-    lifecycle: Arc<Mutex<WindowLifecycle>>,
-    /// Bell queue the reader appends to and the foreground's [`BellController`]
-    /// drains; see the `bells` field of `Shared`.
-    bells: Arc<Mutex<Vec<SessionId>>>,
-    /// AI transitions queued for the foreground's notification gate; see the
-    /// `ai_notices` field of `Shared`.
-    ai_notices: Arc<Mutex<Vec<AiNotice>>>,
-    /// Panes whose grid the reattach left unannounced; see the `deferred_grids`
-    /// field of `Shared`.
-    deferred_grids: Arc<Mutex<Vec<SessionId>>>,
-    /// Latest `SearchResults` reply the find overlay renders and highlights.
-    find: Arc<Mutex<FindResults>>,
-    /// Feature-014 LAN state the reader parks approval requests in and folds the
-    /// peer-list, environment, and dial-gate answers onto.
-    lan: Arc<Mutex<LanChrome>>,
-    /// Per-session OSC 133 command records. The reader shifts them on a
-    /// `TrimScrollback`; the drain anchors new marks into them.
-    prompt_marks: Arc<Mutex<PromptMarks>>,
-    /// `WorkspaceInfo` answers the reader parks for the shell's reconcile pass;
-    /// see the `workspaces` field of `Shared`.
-    workspaces: Arc<Mutex<Vec<WorkspaceInfo>>>,
-    /// The server's persisted workspace tree parked for the shell's reconcile
-    /// pass; see the `server_topology` field of `Shared`.
-    server_topology: ServerTopologySlot,
-    /// Spec-010 OSC 52 state the reader records gating on, parks confirmation
-    /// requests in, and queues host clipboard jobs onto.
-    clipboard: Arc<Mutex<ClipboardBridge>>,
-    /// Spec-027 agent capability prompt the reader parks for the foreground.
-    agent_prompt: Arc<Mutex<AgentPromptSlot>>,
-    /// Feature-013 tailnet state the reader folds every remote answer onto and
-    /// queues inbound automation actions in.
-    remote: Arc<Mutex<RemoteChrome>>,
-    /// Beads-board states written by the reader and painted by the window.
-    beads_boards: Arc<Mutex<BeadsBoards>>,
-    /// Beads issue detail panels written by the reader and painted by the window.
-    beads_panels: Arc<Mutex<BeadsPanels>>,
     out_tx: OutboundSender,
     in_tx: InboundSender,
     sink: IpcSink,
@@ -19148,7 +19955,7 @@ struct ReaderCtx {
 /// opens at, so a poisoned lock costs at most the resize a first redraw would
 /// have published anyway.
 fn reader_attach_size(ctx: &ReaderCtx) -> TerminalSize {
-    ctx.focused_size.lock().map_or_else(|_| default_terminal_size(), |size| *size)
+    ctx.shared.geometry.focused().unwrap_or_else(default_terminal_size)
 }
 
 /// Park a clicked notification's session for the foreground's lifecycle tick.
@@ -19171,7 +19978,7 @@ fn record_notification_click(clicks: &Mutex<Vec<SessionId>>, session_id: Session
 /// dispatcher handle the view owns. A poisoned queue costs notifications, never
 /// the pane's output stream.
 fn queue_ai_notice(ctx: &ReaderCtx, notice: AiNotice) {
-    if let Ok(mut queue) = ctx.ai_notices.lock() {
+    if let Ok(mut queue) = ctx.shared.ai_notices.lock() {
         queue.push(notice);
     } else {
         tracing::warn!("AI notice queue mutex poisoned; dropping notice");
@@ -19184,14 +19991,14 @@ fn queue_ai_notice(ctx: &ReaderCtx, notice: AiNotice) {
 /// indicator update must never tear down the reader and with it the pane's
 /// terminal output.
 fn update_ai_chrome(ctx: &ReaderCtx, mutate: impl FnOnce(&mut AiChrome)) {
-    let Ok(mut guard) = ctx.ai.lock() else {
+    let Ok(mut guard) = ctx.shared.ai.lock() else {
         tracing::warn!("AI chrome mutex poisoned; dropping update");
         return;
     };
     guard.tracker.advance_wall_clock();
     mutate(&mut guard);
     drop(guard);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Apply one server-owned activity transition to the active session set.
@@ -19205,14 +20012,14 @@ fn apply_agent_activity(
 
 /// Consume an `AgentActivity` edge and repaint the tab strip when it changes.
 fn on_agent_activity(ctx: &ReaderCtx, session_id: SessionId, active: bool) {
-    let Ok(mut active_sessions) = ctx.agent_activity.lock() else {
-        tracing::warn!("agent activity mutex poisoned; dropping update");
+    let Ok(mut connection) = ctx.shared.connection.lock() else {
+        tracing::warn!("connection state mutex poisoned; dropping agent activity");
         return;
     };
-    let changed = apply_agent_activity(&mut active_sessions, session_id, active);
-    drop(active_sessions);
+    let changed = apply_agent_activity(&mut connection.agent_activity, session_id, active);
+    drop(connection);
     if changed {
-        ctx.generation.bump();
+        ctx.shared.generation.bump();
     }
 }
 
@@ -19237,13 +20044,13 @@ fn on_ai_message(ctx: &ReaderCtx, message: ServerMessage) {
         ServerMessage::AiStateCleared { session_id } => {
             queue_ai_notice(ctx, AiNotice::Cleared { session_id });
             let label_changed =
-                ctx.tabs.lock().is_ok_and(|mut tabs| tabs.set_task_label(session_id, None));
+                ctx.shared.tabs.lock().is_ok_and(|mut tabs| tabs.set_task_label(session_id, None));
             // `forget`, not just the tracker halves: the provider exiting must
             // also take the prompt bar down with it, or the pane keeps a stale
             // prompt history the next conversation never clears.
             update_ai_chrome(ctx, |ai| ai.clear(session_id));
             if label_changed {
-                ctx.generation.bump();
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::PromptReceived { session_id, text, .. } => {
@@ -19259,13 +20066,13 @@ fn on_ai_message(ctx: &ReaderCtx, message: ServerMessage) {
 /// Same failure contract as [`update_ai_chrome`]: a poisoned mutex costs one
 /// status-bar segment update, never the pane's output stream.
 fn update_chrome_metadata(ctx: &ReaderCtx, mutate: impl FnOnce(&mut ChromeMetadata)) {
-    let Ok(mut guard) = ctx.chrome_metadata.lock() else {
+    let Ok(mut guard) = ctx.shared.chrome_metadata.lock() else {
         tracing::warn!("chrome metadata mutex poisoned; dropping update");
         return;
     };
     mutate(&mut guard);
     drop(guard);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Apply `mutate` to the shared feature-015 share chrome and request a repaint.
@@ -19273,13 +20080,13 @@ fn update_chrome_metadata(ctx: &ReaderCtx, mutate: impl FnOnce(&mut ChromeMetada
 /// Like [`update_ai_chrome`], a poisoned mutex is dropped silently: losing a
 /// roster update must never tear down the reader and with it the pane's output.
 fn update_share_chrome(ctx: &ReaderCtx, mutate: impl FnOnce(&mut ShareChrome)) {
-    let Ok(mut guard) = ctx.share.lock() else {
+    let Ok(mut guard) = ctx.shared.share.lock() else {
         tracing::warn!("share chrome mutex poisoned; dropping update");
         return;
     };
     mutate(&mut guard);
     drop(guard);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Apply `mutate` to the shared update state and request a repaint.
@@ -19288,13 +20095,13 @@ fn update_share_chrome(ctx: &ReaderCtx, mutate: impl FnOnce(&mut ShareChrome)) {
 /// losing an update banner must never tear down the reader and with it every
 /// attached pane's output.
 fn update_update_state(ctx: &ReaderCtx, mutate: impl FnOnce(&mut UpdateState)) {
-    let Ok(mut guard) = ctx.update.lock() else {
+    let Ok(mut guard) = ctx.shared.update.lock() else {
         tracing::warn!("update state mutex poisoned; dropping update");
         return;
     };
     mutate(&mut guard);
     drop(guard);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Apply `mutate` to the shared window-lifecycle state and request a repaint.
@@ -19304,13 +20111,13 @@ fn update_update_state(ctx: &ReaderCtx, mutate: impl FnOnce(&mut UpdateState)) {
 /// repaint matters even for the shutdown arms, because the foreground's
 /// lifecycle tick is what turns an acknowledged exit into a real quit.
 fn update_lifecycle(ctx: &ReaderCtx, mutate: impl FnOnce(&mut WindowLifecycle)) {
-    let Ok(mut guard) = ctx.lifecycle.lock() else {
+    let Ok(mut guard) = ctx.shared.lifecycle.lock() else {
         tracing::warn!("window lifecycle mutex poisoned; dropping update");
         return;
     };
     mutate(&mut guard);
     drop(guard);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Ask the server to permanently close this window through the one shared
@@ -19343,21 +20150,21 @@ fn request_permanent_window_close(lifecycle: &Mutex<WindowLifecycle>, sink: &Ipc
 /// the same reason it does for the lifecycle state: the foreground's tick is
 /// what turns a parked approval request into a real modal on screen.
 fn update_lan_chrome(ctx: &ReaderCtx, mutate: impl FnOnce(&mut LanChrome)) {
-    let Ok(mut guard) = ctx.lan.lock() else {
+    let Ok(mut guard) = ctx.shared.lan.lock() else {
         tracing::warn!("LAN chrome mutex poisoned; dropping update");
         return;
     };
     mutate(&mut guard);
     drop(guard);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
-/// Fold a LAN warning/error and mirror it onto the status bar.
+/// Fold a LAN update into the chrome and log its warning/error line, if any.
 fn update_lan_chrome_and_status(ctx: &ReaderCtx, mutate: impl FnOnce(&mut LanChrome)) {
     update_lan_chrome(ctx, mutate);
-    let line = ctx.lan.lock().ok().and_then(|lan| lan.status_line());
+    let line = ctx.shared.lan.lock().ok().and_then(|lan| lan.status_line());
     if let Some(line) = line {
-        set_status(&ctx.status, &ctx.generation, line);
+        log_window_status(&ctx.shared.generation, &line);
     }
 }
 
@@ -19367,21 +20174,21 @@ fn update_lan_chrome_and_status(ctx: &ReaderCtx, mutate: impl FnOnce(&mut LanChr
 /// losing one remote update must never tear the reader down and with it the
 /// pane's terminal output.
 fn update_remote_chrome(ctx: &ReaderCtx, mutate: impl FnOnce(&mut RemoteChrome)) {
-    let Ok(mut guard) = ctx.remote.lock() else {
+    let Ok(mut guard) = ctx.shared.remote.lock() else {
         tracing::warn!("remote chrome mutex poisoned; dropping update");
         return;
     };
     mutate(&mut guard);
     drop(guard);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
-/// Fold a tailnet warning/error and mirror it onto the status bar.
+/// Fold a tailnet update into the chrome and log its warning/error line, if any.
 fn update_remote_chrome_and_status(ctx: &ReaderCtx, mutate: impl FnOnce(&mut RemoteChrome)) {
     update_remote_chrome(ctx, mutate);
-    let line = ctx.remote.lock().ok().and_then(|remote| remote.status_line());
+    let line = ctx.shared.remote.lock().ok().and_then(|remote| remote.status_line());
     if let Some(line) = line {
-        set_status(&ctx.status, &ctx.generation, line);
+        log_window_status(&ctx.shared.generation, &line);
     }
 }
 
@@ -19916,10 +20723,10 @@ fn unroutable_action(action: &str, reason: &str) {
 /// Wire name of a [`ServerMessage`] variant, for the unhandled-message warning.
 ///
 /// The match is deliberately exhaustive and deliberately not shortened with a
-/// `_` arm: it is the compile-time half of the reachability gate. Adding a
-/// protocol variant breaks this build until someone names it, at which point
-/// `tools/check-reachability.sh` requires the variant to be either handled by
-/// [`dispatch_server_message`] or recorded in the unhandled baseline.
+/// `_` arm: together with [`dispatch_server_message`], which has no wildcard
+/// either, it is the reachability gate for inbound messages. Adding a protocol
+/// variant breaks this build until someone names it here and either handles
+/// it in the dispatcher or adds it to the arm of variants a window drops.
 fn server_message_variant(message: &ServerMessage) -> &'static str {
     match message {
         ServerMessage::PtyOutput { .. } => "PtyOutput",
@@ -20122,6 +20929,17 @@ fn tab_adoption_candidate(
     active.filter(|session| !assigned.contains(session))
 }
 
+/// Where [`TerminalView::adopt_unplaced_session`] put a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Adoption {
+    /// No pane could take it yet.
+    None,
+    /// The pane a split, or a workspace split's seed, had queued for it.
+    QueuedPane,
+    /// Its own tab's pane.
+    Tab,
+}
+
 fn active_session_after_pane_reconcile(
     active: Option<SessionId>,
     active_has_tab: bool,
@@ -20137,7 +20955,7 @@ fn on_session_exited(
     attached: Option<SessionId>,
 ) -> Result<(), String> {
     let existed = registry.on_session_exited(session_id);
-    if let Ok(mut origins) = ctx.ai_launch_origin.lock() {
+    if let Ok(mut origins) = ctx.shared.ai_launch_origin.lock() {
         origins.remove(&session_id);
     }
     update_ai_chrome(ctx, |ai| ai.forget(session_id));
@@ -20149,16 +20967,16 @@ fn on_session_exited(
     // The pane that showed it is retired by the view's reconcile pass; the
     // grid and the output gate are dropped here so a recycled session id can
     // never inherit the dead pane's scrollback.
-    if let Ok(mut streaming) = ctx.attached.lock() {
+    if let Ok(mut streaming) = ctx.shared.attached.lock() {
         streaming.remove(&session_id);
     }
-    if let Ok(mut grids) = ctx.panes.lock() {
+    if let Ok(mut grids) = ctx.shared.panes.lock() {
         grids.forget(session_id);
     }
-    if let Ok(mut marks) = ctx.prompt_marks.lock() {
+    if let Ok(mut marks) = ctx.shared.prompt_marks.lock() {
         marks.forget(session_id);
     }
-    let (refocused, tabs_empty) = ctx.tabs.lock().map_or((None, false), |mut tabs| {
+    let (refocused, tabs_empty) = ctx.shared.tabs.lock().map_or((None, false), |mut tabs| {
         let refocused = tabs.remove(session_id);
         (refocused, tabs.is_empty())
     });
@@ -20166,24 +20984,22 @@ fn on_session_exited(
         if ctx.is_remote {
             update_lifecycle(ctx, WindowLifecycle::on_quit_requested);
         } else {
-            request_permanent_window_close(&ctx.lifecycle, &ctx.sink);
+            request_permanent_window_close(&ctx.shared.lifecycle, &ctx.sink);
         }
     }
     match session_exit_focus(attached, session_id, refocused) {
         SessionExitFocus::Preserve => {}
         SessionExitFocus::Refocus(next) => attach_session(ctx, next)?,
         SessionExitFocus::Clear => {
-            if let Ok(mut active) = ctx.active_session.lock() {
-                *active = None;
-            }
+            ctx.shared.focus.post(AttachIntent::Clear);
         }
     }
     if existed && Some(session_id) == attached {
-        set_status(&ctx.status, &ctx.generation, "attached pane exited".to_owned());
+        log_window_status(&ctx.shared.generation, "attached pane exited");
     }
-    // A background tab's exit reaches neither `set_status` nor `attach_session`,
+    // A background tab's exit reaches neither `log_window_status` nor `attach_session`,
     // so nothing above would repaint the tab strip until an unrelated tick.
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
     Ok(())
 }
 
@@ -20191,9 +21007,8 @@ fn on_session_exited(
 ///
 /// The snapshot's ANSI starts with RIS, so the pane is replaced rather than
 /// appended onto — everything on screen afterwards came out of this snapshot.
-/// That is also what makes the repaint assertable from
-/// outside the process, which the `RequestSnapshot` E2E relies on, so the
-/// applied grid's dimensions are logged alongside the session.
+/// That is also what makes the repaint assertable from outside the process, so
+/// the applied grid's dimensions are logged alongside the session.
 ///
 /// The snapshot's own `cols`/`rows` and `scrollback_rows` go with the bytes
 /// rather than being dropped here: they are the geometry and history count the
@@ -20247,9 +21062,13 @@ async fn forward_replay(ctx: &ReaderCtx, session_id: SessionId, replay: SessionR
                 InboundEvent::PaneRebuild { session_id, bytes, cols, rows, scrollback_rows },
             )
             .await;
+            // Assertable from outside the process, like the line in
+            // `apply_screen_snapshot`: the server answers a `RequestSnapshot`
+            // with this frame.
+            tracing::info!(%session_id, cols, rows, "repainted pane from server replay");
         }
         Err(error) => {
-            set_status(&ctx.status, &ctx.generation, error.to_string());
+            log_window_status(&ctx.shared.generation, &error.to_string());
             if let Err(sink_error) = ctx.sink.request_snapshot(session_id) {
                 tracing::warn!(%sink_error, "replay-failure snapshot request dropped");
             } else {
@@ -20259,83 +21078,171 @@ async fn forward_replay(ctx: &ReaderCtx, session_id: SessionId, replay: SessionR
     }
 }
 
+/// Running total of frames the reader skipped because this build has no name
+/// for their message type.
+///
+/// Incremented by [`next_server_message`]. Like [`UNHANDLED_SERVER_MESSAGES`],
+/// a non-zero value means the server is sending something this window does not
+/// act on; here it is a newer server talking to an older window.
+static UNDECODABLE_SERVER_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// How much of a skipped frame's message type is logged.
+const LOGGED_MESSAGE_TYPE_CHARS: usize = 64;
+
+/// Read the next server message, skipping only frames that are safe to skip.
+///
+/// One frame this build could not decode used to end the connection; the
+/// supervisor redialled, the server replayed the same state, and a window that
+/// outlived a server upgrade reconnected without end. The server has always
+/// skipped such frames. The reader cannot simply do the same, because it pairs
+/// some replies with requests by arrival order and waits on others: dropping a
+/// `SessionCreated` or `SessionList` whose body failed to decode would leave
+/// the window connected but silently out of step, which is worse than a
+/// visible reconnect. So only one kind of frame is skipped:
+///
+/// - a complete frame ([`read_frame`] already separates those from a broken
+///   stream),
+/// - on the local socket (a remote link is exact-version, so an undecodable
+///   frame there is a protocol fault),
+/// - whose `type` names no message this build knows. Such a message cannot be
+///   an answer this build is waiting for, since this build has no request that
+///   it answers.
+///
+/// A known type with an undecodable body and a frame with no type at all still
+/// end the connection, as every undecodable frame did before.
+///
+/// There is deliberately no cap on how many frames are skipped, by count or by
+/// rate. A skipped frame costs what an accepted one does: it was read whole
+/// under the same [`scribe_common::framing::MAX_MESSAGE_SIZE`] bound and the
+/// stream is aligned behind it. A stream of garbage does not get this far: a
+/// junk length prefix is an oversized frame or a short read, and a junk
+/// payload is not a tagged message, all of which are fatal above. What is left
+/// is a well-formed run of tagged messages this build has no name for, which
+/// is exactly a newer server's notices, and nothing about their number tells
+/// them from anything else: an idle window receives no known frame between
+/// two of them, so a run-length cap turned a periodic notice into a periodic
+/// reconnect, the loop this function exists to end.
+async fn next_server_message<R>(reader: &mut R, is_remote: bool) -> Result<ServerMessage, String>
+where
+    R: AsyncReadExt + Unpin,
+{
+    loop {
+        let Undecodable { source, unknown_type } =
+            match read_frame(reader).await.map_err(|error| error.to_string())? {
+                Frame::Message(message) => return Ok(message),
+                Frame::Undecodable(frame) => frame,
+            };
+        let Some(message_type) = unknown_type.filter(|_| !is_remote) else {
+            return Err(scribe_common::error::ScribeError::from(source).to_string());
+        };
+        let dropped = UNDECODABLE_SERVER_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        // A periodic notice would otherwise fill the log: say so at the first
+        // and then at each doubling of the running total.
+        if dropped.is_power_of_two() {
+            let message_type: String =
+                message_type.chars().take(LOGGED_MESSAGE_TYPE_CHARS).collect();
+            tracing::warn!(
+                message_type,
+                dropped,
+                "server sent a message this build cannot read; restart this window to update it"
+            );
+        }
+    }
+}
+
+/// What the reader does with a frame once the remote gate has ruled on it.
+enum Gated {
+    /// Hand it to [`dispatch_server_message`].
+    Dispatch,
+    /// It was consumed or dropped here; read the next frame.
+    Next,
+    /// The connection is over.
+    End(LinkEnd),
+}
+
+/// Carry out the remote gate's ruling on one frame.
+///
+/// [`remote_connection::RemoteGate::admit`] decides; the effects it names run
+/// here because they touch the sink, the watchdog and the shared chrome, and
+/// one of them waits for the drain.
+async fn admit_remote(
+    gate: &mut remote_connection::RemoteGate,
+    ctx: &ReaderCtx,
+    watch: &remote_connection::LinkWatch,
+    message: &ServerMessage,
+    seen: remote_connection::Seen,
+) -> Result<Gated, String> {
+    use remote_connection::Admit;
+    let attached = || ctx.shared.attached.lock().is_ok_and(|ids| !ids.is_empty());
+    match gate.admit(message, seen, attached) {
+        Admit::Dispatch => {}
+        // No shell was ever acknowledged and the host still has none.
+        Admit::DispatchArmingShell => {
+            ctx.shared.initial_session.armed.store(true, Ordering::Release);
+        }
+        Admit::Skip => return Ok(Gated::Next),
+        Admit::Reply { after_drain } => {
+            if after_drain {
+                ctx.in_tx.wait_applied().await.map_err(|error| error.to_string())?;
+            }
+            watch.received_reply();
+            return Ok(Gated::Next);
+        }
+        Admit::Displaced => {
+            ctx.sink.reset_session_controls();
+            if matches!(message, ServerMessage::ShareEnded { .. }) {
+                dispatch_share_message(message.clone(), ctx);
+            } else {
+                on_remote_message(ctx, message.clone());
+            }
+            watch.inventory_received();
+            return Ok(Gated::Next);
+        }
+        Admit::End(end) => {
+            match end {
+                LinkEnd::Severed(_) => on_remote_message(ctx, message.clone()),
+                // The last PTY exited while offline. Match a live last-session exit.
+                LinkEnd::SessionsGone => update_lifecycle(ctx, WindowLifecycle::on_quit_requested),
+                LinkEnd::RejoinAvailable | LinkEnd::WindowClosed => {}
+            }
+            return Ok(Gated::End(end));
+        }
+        Admit::Reject(reason) => return Err(reason.to_owned()),
+    }
+    Ok(Gated::Dispatch)
+}
+
 async fn run_reader<R>(
     mut reader: R,
     ctx: ReaderCtx,
     watch: &remote_connection::LinkWatch,
     claim: Option<WindowId>,
-) -> Result<(), String>
+) -> Result<LinkEnd, String>
 where
     R: AsyncReadExt + Unpin,
 {
     let mut registry = session_lifecycle::SessionRegistry::new();
     let mut first_session_list = true;
-    let resuming = ctx.is_remote && ctx.session_list_seen.load(Ordering::Acquire);
-    let mut occupancy = remote_connection::Occupancy::default();
-    let mut restoring = ctx.is_remote;
-    let mut displaced = false;
+    let resuming = ctx.is_remote && ctx.shared.session_list_seen.load(Ordering::Acquire);
+    let mut gate = ctx.is_remote.then(|| remote_connection::RemoteGate::new(resuming, claim));
     loop {
-        let message: ServerMessage =
-            read_message(&mut reader).await.map_err(|error| error.to_string())?;
-        match &message {
-            _ if !ctx.is_remote => {}
-            ServerMessage::RemoteDisconnect { .. } => {
-                on_remote_message(&ctx, message);
-                return Ok(());
+        let message = next_server_message(&mut reader, ctx.is_remote).await?;
+        if let Some(gate) = gate.as_mut() {
+            let seen = remote_connection::Seen {
+                adopted: registry.adopted_window().is_some(),
+                first_session_list,
+            };
+            match admit_remote(gate, &ctx, watch, &message, seen).await? {
+                Gated::Dispatch => {}
+                Gated::Next => continue,
+                Gated::End(end) => return Ok(end),
             }
-            ServerMessage::Welcome { window_id, .. }
-                if registry.adopted_window().is_some()
-                    || claim.is_some_and(|id| id != *window_id) =>
-            {
-                return Err("unexpected remote window assignment".into());
-            }
-            ServerMessage::Welcome { .. } => {}
-            _ if registry.adopted_window().is_none() => {
-                return Err("remote application frame arrived before Welcome".into());
-            }
-            ServerMessage::WindowList { windows } => {
-                if resuming
-                    && displaced
-                    && first_session_list
-                    && let Some(window) = windows.iter().find(|row| Some(row.window_id) == claim)
-                    && occupancy.released(window)
-                {
-                    return Err("remote window is available to rejoin".into());
-                }
-                if restoring && !displaced {
-                    ctx.in_tx.wait_applied().await.map_err(|error| error.to_string())?;
-                    restoring = false;
-                }
-                watch.received_reply();
-                continue;
-            }
-            ServerMessage::WindowTakenOver { .. } => {
-                displaced = true;
-                ctx.sink.reset_session_controls();
-                on_remote_message(&ctx, message);
-                watch.inventory_received();
-                continue;
-            }
-            ServerMessage::QuitRequested | ServerMessage::WindowClosed { .. } => {}
-            _ if displaced => continue,
-            ServerMessage::SessionList { sessions, .. }
-                if resuming && first_session_list && sessions.is_empty() =>
-            {
-                if ctx.attached.lock().is_ok_and(|ids| !ids.is_empty()) {
-                    // The last PTY exited while offline. Match a live last-session exit.
-                    update_lifecycle(&ctx, WindowLifecycle::on_quit_requested);
-                    return Ok(());
-                }
-                // No shell was ever acknowledged and the host still has none.
-                ctx.initial_session.armed.store(true, Ordering::Release);
-            }
-            _ => {}
         }
         let is_session_list = matches!(&message, ServerMessage::SessionList { .. });
         // The focused tab is shared state: the view moves it for `next_tab` /
         // `select_tab_N`, so output gating reads it fresh on every message
         // rather than caching a local `attached`.
-        let attached = ctx.active_session.lock().ok().and_then(|guard| *guard);
+        let attached = ctx.shared.focus.current();
         dispatch_server_message(message, &ctx, &mut registry, attached, first_session_list).await?;
         if is_session_list && first_session_list {
             first_session_list = false;
@@ -20348,18 +21255,20 @@ where
         // reader, and the window it serves is already being torn down on the
         // GPUI thread. Stop here rather than draining frames for sessions the
         // server destroyed.
-        if ctx.lifecycle.lock().is_ok_and(|lifecycle| lifecycle.window_closed()) {
-            return Ok(());
+        if ctx.shared.lifecycle.lock().is_ok_and(|lifecycle| lifecycle.window_closed()) {
+            return Ok(LinkEnd::WindowClosed);
         }
     }
 }
 
 /// Route one inbound message onto the live client state.
 ///
-/// Every arm below is a variant this client actually implements; the trailing
-/// arm hands everything else to [`unhandled_server_message`], which names the
-/// variant from the exhaustive table in [`server_message_variant`] and counts
-/// the drop instead of discarding it in silence. Session-scoped output arms
+/// Every arm but the last is a variant this client actually implements. The
+/// trailing arm names the variants a window deliberately drops and hands them
+/// to [`unhandled_server_message`], which counts the drop instead of discarding
+/// it in silence. There is no wildcard, so the match is exhaustive and a new
+/// `ServerMessage` variant is a compile error until it is routed or added to
+/// that arm. Session-scoped output arms
 /// gate on `attached` inside the arm rather than in a match guard, so a frame
 /// for a background pane stays a deliberate no-op instead of being reported as
 /// an unhandled message. The terminal-chrome family is named here but handled
@@ -20390,9 +21299,9 @@ async fn dispatch_server_message(
             }
             park_server_topology(ctx, registry, &sessions, workspace_tree, first_session_list);
             on_session_list(ctx, registry, &sessions, &workspaces, first_session_list)?;
-            if first_session_list && let Ok(mut ci) = ctx.ci_runs.lock() {
+            if first_session_list && let Ok(mut ci) = ctx.shared.ci_runs.lock() {
                 ci.replaying = false;
-                ctx.generation.bump();
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::SessionCreated {
@@ -20400,9 +21309,11 @@ async fn dispatch_server_message(
             workspace_id,
             shell_name,
             ai_launch_origin,
+            create_launch_id,
         } => {
             registry.on_session_created(session_id, workspace_id);
-            open_created_tab(ctx, session_id, workspace_id, shell_name, ai_launch_origin)?;
+            let created = CreatedSession { session_id, workspace_id, shell_name, ai_launch_origin };
+            open_created_tab(ctx, created, create_launch_id.as_deref())?;
         }
         ServerMessage::SessionExited { session_id, .. } => {
             on_session_exited(ctx, registry, session_id, attached)?;
@@ -20447,19 +21358,19 @@ async fn dispatch_server_message(
         info @ ServerMessage::WorkspaceInfo { .. } => on_workspace_info(ctx, info),
         ServerMessage::BeadsBoard { workspace_id, state, .. } => {
             let loading = matches!(state, scribe_common::protocol::BeadsBoardState::Loading { .. });
-            if let Ok(mut panels) = ctx.beads_panels.lock() {
+            if let Ok(mut panels) = ctx.shared.beads_panels.lock() {
                 panels.sync_board(workspace_id, &state);
             }
-            let classifier_won = ctx.beads_boards.lock().map_or_else(
+            let classifier_won = ctx.shared.beads_boards.lock().map_or_else(
                 |_| Vec::new(),
                 |mut boards| {
                     let classifier_won = boards.update(workspace_id, state);
-                    ctx.generation.bump();
+                    ctx.shared.generation.bump();
                     classifier_won
                 },
             );
             if let Some((card, lane)) = classifier_won.into_iter().last()
-                && let Ok(mut panels) = ctx.beads_panels.lock()
+                && let Ok(mut panels) = ctx.shared.beads_panels.lock()
             {
                 panels.classifier_won(workspace_id, &card, lane);
             }
@@ -20472,19 +21383,19 @@ async fn dispatch_server_message(
             }
         }
         ServerMessage::BeadsIssueDetail { workspace_id, issue_id, detail } => {
-            if let Ok(mut panels) = ctx.beads_panels.lock() {
+            if let Ok(mut panels) = ctx.shared.beads_panels.lock() {
                 panels.update(workspace_id, &issue_id, detail);
-                ctx.generation.bump();
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::BeadsEpicGraph { workspace_id, epic_id, outcome } => {
             // Every refusal, and every reply the fence has outlived, leaves
             // the board in lanes without a notice: the panel already opened,
             // so there is nothing for the reader to recover from.
-            if let Ok(mut boards) = ctx.beads_boards.lock()
+            if let Ok(mut boards) = ctx.shared.beads_boards.lock()
                 && boards.apply_epic_graph(workspace_id, &epic_id, outcome)
             {
-                ctx.generation.bump();
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::IssueFocused { session_id, issue_id } => {
@@ -20492,17 +21403,17 @@ async fn dispatch_server_message(
             // arriving binding is by construction live in this window. `None`
             // is the clear the agent's departure, session end, or disconnect
             // all produce, which is what stops a halo outliving its work.
-            if let Ok(mut boards) = ctx.beads_boards.lock()
+            if let Ok(mut boards) = ctx.shared.beads_boards.lock()
                 && boards.set_focused_issue(session_id, issue_id)
             {
-                ctx.generation.bump();
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::BeadsIssueWriteResult { workspace_id, issue_id, result, project_root } => {
             // Issue IDs can repeat across forks. A late acknowledgement must
             // never complete the new project's pending edit or optimistic drop.
             if let Some(root) = project_root
-                && !ctx.chrome_metadata.lock().is_ok_and(|metadata| {
+                && !ctx.shared.chrome_metadata.lock().is_ok_and(|metadata| {
                     metadata.workspace_root(workspace_id) == Some(root.as_path())
                 })
             {
@@ -20510,19 +21421,18 @@ async fn dispatch_server_message(
                     scribe_common::protocol::BeadsIssueWriteResult::Applied { .. } => "saved",
                     _ => "not saved",
                 };
-                set_status(
-                    &ctx.status,
-                    &ctx.generation,
-                    format!("{issue_id} {outcome} in {}", root.display()),
+                log_window_status(
+                    &ctx.shared.generation,
+                    &format!("{issue_id} {outcome} in {}", root.display()),
                 );
                 return Ok(());
             }
-            if let Ok(mut boards) = ctx.beads_boards.lock() {
+            if let Ok(mut boards) = ctx.shared.beads_boards.lock() {
                 boards.finish_card_drop(workspace_id, &issue_id, &result);
             }
-            if let Ok(mut panels) = ctx.beads_panels.lock() {
+            if let Ok(mut panels) = ctx.shared.beads_panels.lock() {
                 panels.finish_write(workspace_id, &issue_id, result);
-                ctx.generation.bump();
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::WorkspaceTransferResult { transfer_id, result } => {
@@ -20552,7 +21462,9 @@ async fn dispatch_server_message(
         ServerMessage::SearchResults { session_id, query, matches } => {
             on_search_results(ctx, session_id, query, matches, attached);
         }
-        ServerMessage::Error { message } => on_server_error(ctx, message),
+        ServerMessage::Error { message, create_launch_id } => {
+            on_server_error(ctx, &message, create_launch_id.as_deref());
+        }
         // Feature 015: the four share/control notices are routed as one group so
         // this table stays a screen of routing decisions; the arm names each
         // variant, so none of them can fall through to the drop counter.
@@ -20628,13 +21540,13 @@ async fn dispatch_server_message(
         // the mirror paints from, and a lost stream drops it so the mirror
         // returns to its own rendering.
         ServerMessage::MirrorOutput { session_id, size, data } => {
-            mirror_window::feed_mirror_frame(&ctx.mirror_feeds, session_id, size, &data);
-            ctx.generation.bump();
+            mirror_window::feed_mirror_frame(&ctx.shared.mirror_feeds, session_id, size, &data);
+            ctx.shared.generation.bump();
         }
         ServerMessage::MirrorFeed { session_id, available } => {
             if !available {
-                mirror_window::drop_mirror_feed(&ctx.mirror_feeds, session_id);
-                ctx.generation.bump();
+                mirror_window::drop_mirror_feed(&ctx.shared.mirror_feeds, session_id);
+                ctx.shared.generation.bump();
             }
         }
         // Addressed to the mirror stream, never to a window; a server that sent
@@ -20643,7 +21555,17 @@ async fn dispatch_server_message(
         | ServerMessage::MirrorScroll { session_id, .. } => {
             tracing::debug!(%session_id, "stream-bound mirror message reached a window");
         }
-        other => unhandled_server_message(&other),
+        // Deliberately not acted on by a window: these are replies to the
+        // settings window's and the CLI's own transient connections. They are
+        // named rather than caught by a wildcard so a new `ServerMessage`
+        // variant fails to compile here until someone decides where it goes.
+        other @ (ServerMessage::AgentRequestAccepted { .. }
+        | ServerMessage::AgentResponse(_)
+        | ServerMessage::EnvPreflightResult { .. }
+        | ServerMessage::ReleaseList { .. }
+        | ServerMessage::TrustedDeviceList { .. }
+        | ServerMessage::TrustedNetworkList { .. }
+        | ServerMessage::UpdateCheckResult { .. }) => unhandled_server_message(&other),
     }
     Ok(())
 }
@@ -20668,7 +21590,7 @@ fn park_server_topology(
     else {
         return;
     };
-    if let Ok(mut parked) = ctx.server_topology.lock() {
+    if let Ok(mut parked) = ctx.shared.server_topology.lock() {
         *parked = Some(topology);
     } else {
         tracing::warn!("server topology mutex poisoned; dropping workspace tree");
@@ -20689,7 +21611,7 @@ fn on_session_list(
     first_on_connection: bool,
 ) -> Result<(), String> {
     registry.rebuild_from_session_list(sessions);
-    if let Ok(mut origins) = ctx.ai_launch_origin.lock() {
+    if let Ok(mut origins) = ctx.shared.ai_launch_origin.lock() {
         let live: HashSet<_> = sessions.iter().map(|session| session.session_id).collect();
         origins.retain(|session, _| live.contains(session));
         for session in sessions {
@@ -20701,7 +21623,7 @@ fn on_session_list(
     // Latched before anything else folds the list in: the cold-restart replay
     // reads this to tell "the server has nothing" from "the server has not
     // answered yet", and only the former may replay a persisted snapshot.
-    ctx.session_list_seen.store(true, Ordering::Release);
+    ctx.shared.session_list_seen.store(true, Ordering::Release);
     tracing::info!(
         sessions = registry.len(),
         workspaces = registry.reconnect_topology().len(),
@@ -20738,7 +21660,7 @@ fn on_session_list(
         seed_ai_chrome_from_session_list(ctx, sessions);
         reattach_visible_sessions(ctx, sessions)?;
     }
-    let attached = ctx.active_session.lock().ok().and_then(|guard| *guard);
+    let attached = ctx.shared.focus.current();
     sync_tab_strip(ctx, sessions, attached)?;
     request_initial_session(ctx, sessions.len(), first_on_connection)
 }
@@ -20754,7 +21676,7 @@ fn file_tree_pane_sessions(ctx: &ReaderCtx, tree: &WorkspaceTreeNode) {
     if panes.is_empty() {
         return;
     }
-    let Ok(mut tabs) = ctx.tabs.lock() else { return };
+    let Ok(mut tabs) = ctx.shared.tabs.lock() else { return };
     for (session_id, workspace_id) in panes {
         tabs.insert_pane(session_id, workspace_id);
     }
@@ -20788,10 +21710,13 @@ fn request_initial_session(
     session_count: usize,
     first_on_connection: bool,
 ) -> Result<(), String> {
-    if !ctx.initial_session.claim(first_on_connection, session_count) {
+    if !ctx.shared.initial_session.claim(first_on_connection, session_count) {
         return Ok(());
     }
     // A manual retry may be the first successful dial of a new remote window.
+    // The watchdog opens the outbox only after its first probe reply, and the
+    // create below is not one of the restore frames, so it would be refused
+    // until then. Nothing was restored here, so opening early reorders nothing.
     if ctx.is_remote {
         ctx.sink.finish_remote_restore();
     }
@@ -20799,9 +21724,9 @@ fn request_initial_session(
     let workspace_id = WorkspaceId::new();
     let binding = restore_replay::new_shell_binding(None);
     let launch_id = binding.launch_id.clone();
-    let Ok(mut pending) = ctx.initial_session.binding.lock() else {
-        ctx.initial_session.armed.store(true, Ordering::Release);
-        if let Some(completion) = ctx.initial_session.take_action_completion()
+    let Ok(mut pending) = ctx.shared.initial_session.binding.lock() else {
+        ctx.shared.initial_session.armed.store(true, Ordering::Release);
+        if let Some(completion) = ctx.shared.initial_session.take_action_completion()
             && let Err(error) = completion.report(AgentActionOutcome::Failed, None)
         {
             tracing::warn!(%error, "initial action failure report dropped");
@@ -20821,7 +21746,7 @@ fn request_initial_session(
         launch_id,
         resume_program: None,
     };
-    let action_completion = ctx.initial_session.take_action_completion();
+    let action_completion = ctx.shared.initial_session.take_action_completion();
     let result = match action_completion.as_ref() {
         Some(completion) => ctx.sink.create_session_for_action(launch, completion.clone()),
         None => ctx.sink.create_session(launch),
@@ -20829,7 +21754,7 @@ fn request_initial_session(
     if let Err(error) = result {
         // The request never entered the ordered queue, so let the next
         // connection retry rather than leaving this fresh window empty.
-        ctx.initial_session.armed.store(true, Ordering::Release);
+        ctx.shared.initial_session.armed.store(true, Ordering::Release);
         if let Some(completion) = action_completion
             && let Err(report_error) = completion.report(AgentActionOutcome::Failed, None)
         {
@@ -20851,12 +21776,61 @@ fn is_codex_session(info: &SessionInfo) -> bool {
         == Some(scribe_common::ai_state::AiProvider::CodexCode)
 }
 
-/// One retained pane's reattach: the grid its `AttachSessions` announces, and
-/// whether the reconnect may follow that attach with a `Resize`.
+/// One session's attach as the reader announces it: the grid its
+/// `AttachSessions` carries, and whether a `Resize` may follow that attach.
 struct ReattachPane {
     session_id: SessionId,
     size: TerminalSize,
     resize_now: bool,
+}
+
+/// The reader's one rule for what an attach announces.
+///
+/// `grid` is the display grid the session already streams into, when it has
+/// one, and that — not the focused pane's — is the geometry it comes back at.
+/// With no grid, or when `defer` holds, the attach announces a zero size and
+/// takes no `Resize`: the server then replays the session at its current
+/// dimensions, and [`send_reader_attach`] parks it so the view's next publish
+/// announces the grid it measures. The callers decide `defer`: a shared display
+/// grid may be another participant's smaller size, and a reattaching Codex pane
+/// repaints over its replay on `SIGWINCH`.
+fn reader_attach(
+    session_id: SessionId,
+    grid: Option<GridSize>,
+    cell_size: (f32, f32),
+    defer: bool,
+) -> ReattachPane {
+    ReattachPane {
+        session_id,
+        size: attach_dimensions_for_session(grid, cell_size, defer),
+        resize_now: grid.is_some() && !defer,
+    }
+}
+
+/// Put `panes` on the wire the one way the reader does it: a single
+/// `AttachSessions` naming every pane's grid, a `Resize` behind it for each
+/// pane that announced one, the rest parked for the view's next publish, and
+/// the `Subscribe` last.
+///
+/// A pane that announced no grid must not stay at the size the view last
+/// published, or [`TerminalView::publish_pane_sizes`] would skip it forever
+/// and the server would never hear the real one.
+fn send_reader_attach(ctx: &ReaderCtx, panes: &[ReattachPane]) -> Result<(), String> {
+    let session_ids: Vec<SessionId> = panes.iter().map(|pane| pane.session_id).collect();
+    ctx.out_tx
+        .send(ClientMessage::AttachSessions {
+            session_ids: session_ids.clone(),
+            dimensions: panes.iter().map(|pane| pane.size).collect(),
+        })
+        .map_err(|error| error.to_string())?;
+    // Announce the client size through the sink, ahead of any KeyInput.
+    for pane in panes.iter().filter(|pane| pane.resize_now) {
+        ctx.sink.resize(pane.session_id, pane.size).map_err(|error| error.to_string())?;
+    }
+    ctx.shared
+        .geometry
+        .defer(panes.iter().filter(|pane| !pane.resize_now).map(|pane| pane.session_id));
+    ctx.sink.subscribe(session_ids).map_err(|error| error.to_string())
 }
 
 /// Decide what each retained pane announces when its connection is replaced.
@@ -20867,8 +21841,7 @@ struct ReattachPane {
 /// `TIOCSWINSZ` only for a size that has a grid, and Codex renders through Ink,
 /// which repaints on `SIGWINCH` and would paint over the history the replay has
 /// just restored. The real grid is not lost — it is deferred to the ordinary
-/// publish cycle, which is why the caller also parks the pane in
-/// `Shared::deferred_grids`.
+/// publish cycle, which is why [`send_reader_attach`] also parks the pane.
 fn reattach_panes(
     sessions: &[SessionInfo],
     retained: &[SessionId],
@@ -20884,11 +21857,7 @@ fn reattach_panes(
         .map(|(session_id, grid)| {
             // A shared display grid may be another participant's smaller size.
             let defer = shared_grid || codex.contains(session_id);
-            ReattachPane {
-                session_id: *session_id,
-                size: attach_dimensions_for_session(Some(*grid), cell_size, defer),
-                resize_now: !defer,
-            }
+            reader_attach(*session_id, Some(*grid), cell_size, defer)
         })
         .collect()
 }
@@ -20903,7 +21872,7 @@ fn reattach_panes(
 /// and Codex panes wait for the next measured publish.
 fn reattach_visible_sessions(ctx: &ReaderCtx, sessions: &[SessionInfo]) -> Result<(), String> {
     let live: HashSet<_> = sessions.iter().map(|session| session.session_id).collect();
-    let retained = ctx.attached.lock().map_or_else(
+    let retained = ctx.shared.attached.lock().map_or_else(
         |_| Vec::new(),
         |mut attached| {
             attached.retain(|session_id| live.contains(session_id));
@@ -20920,7 +21889,7 @@ fn reattach_visible_sessions(ctx: &ReaderCtx, sessions: &[SessionInfo]) -> Resul
 
     let focused = reader_attach_size(ctx);
     let fallback = GridSize { cols: focused.cols, rows: focused.rows };
-    let grids: Vec<GridSize> = ctx.panes.lock().map_or_else(
+    let grids: Vec<GridSize> = ctx.shared.panes.lock().map_or_else(
         |_| vec![fallback; retained.len()],
         |panes| {
             retained
@@ -20930,7 +21899,7 @@ fn reattach_visible_sessions(ctx: &ReaderCtx, sessions: &[SessionInfo]) -> Resul
         },
     );
     let cell_size = (f32::from(focused.cell_width), f32::from(focused.cell_height));
-    let shared_grid = ctx.share.lock().is_ok_and(|share| share.shared_grid());
+    let shared_grid = ctx.shared.share.lock().is_ok_and(|share| share.shared_grid());
     let panes = reattach_panes(sessions, &retained, &grids, cell_size, shared_grid);
 
     tracing::info!(sessions = retained.len(), "reattaching visible sessions");
@@ -20943,25 +21912,7 @@ fn reattach_visible_sessions(ctx: &ReaderCtx, sessions: &[SessionInfo]) -> Resul
             "attaching to session"
         );
     }
-    ctx.out_tx
-        .send(ClientMessage::AttachSessions {
-            session_ids: retained.clone(),
-            dimensions: panes.iter().map(|pane| pane.size).collect(),
-        })
-        .map_err(|error| error.to_string())?;
-    for pane in panes.iter().filter(|pane| pane.resize_now) {
-        ctx.sink.resize(pane.session_id, pane.size).map_err(|error| error.to_string())?;
-    }
-    // The GPUI half of the retired client's `mark_reconnected_grids`: a pane
-    // that announced no grid must not stay at the size the view last published,
-    // or `publish_pane_sizes` would skip it forever and the server would never
-    // hear the real one.
-    if let Ok(mut deferred) = ctx.deferred_grids.lock() {
-        deferred.extend(panes.iter().filter(|pane| !pane.resize_now).map(|pane| pane.session_id));
-    } else {
-        tracing::warn!("deferred-grid queue poisoned; a reattached pane may keep a stale size");
-    }
-    ctx.sink.subscribe(retained).map_err(|error| error.to_string())
+    send_reader_attach(ctx, &panes)
 }
 
 /// A pane's current display grid, when it has one the protocol can carry.
@@ -20988,14 +21939,14 @@ fn on_search_results(
         tracing::debug!(%session_id, "dropped SearchResults for a background pane");
         return;
     }
-    let Ok(mut results) = ctx.find.lock() else {
+    let Ok(mut results) = ctx.shared.find.lock() else {
         tracing::warn!("find results mutex poisoned; dropping SearchResults");
         return;
     };
     tracing::info!(%session_id, %query, matches = matches.len(), "search results received");
     results.accept(query, matches);
     drop(results);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 fn on_workspace_transfer_result(
@@ -21004,6 +21955,7 @@ fn on_workspace_transfer_result(
     result: WorkspaceTransferResult,
 ) {
     let disposition = ctx
+        .shared
         .workspace_transfers
         .lock()
         .map_or(WorkspaceTransferResultDisposition::Ignored, |mut transfers| {
@@ -21012,7 +21964,7 @@ fn on_workspace_transfer_result(
     match disposition {
         WorkspaceTransferResultDisposition::Accepted => {
             tracing::info!(transfer_id, ?result, "workspace transfer result accepted");
-            ctx.generation.bump();
+            ctx.shared.generation.bump();
         }
         WorkspaceTransferResultDisposition::Ignored => {
             tracing::debug!(transfer_id, "workspace transfer result ignored");
@@ -21027,6 +21979,7 @@ fn on_workspace_transfer_result(
 /// authoritative tree, and [`TerminalView::adopt_server_topology`] adopts it.
 fn on_workspace_move_result(ctx: &ReaderCtx, move_id: u64, result: WorkspaceMoveResult) {
     let disposition = ctx
+        .shared
         .workspace_moves
         .lock()
         .map_or(WorkspaceTransferResultDisposition::Ignored, |mut moves| {
@@ -21035,7 +21988,7 @@ fn on_workspace_move_result(ctx: &ReaderCtx, move_id: u64, result: WorkspaceMove
     match disposition {
         WorkspaceTransferResultDisposition::Accepted => {
             tracing::info!(move_id, ?result, "workspace move result accepted");
-            ctx.generation.bump();
+            ctx.shared.generation.bump();
         }
         WorkspaceTransferResultDisposition::Ignored => {
             tracing::debug!(move_id, "workspace move result ignored");
@@ -21043,10 +21996,82 @@ fn on_workspace_move_result(ctx: &ReaderCtx, move_id: u64, result: WorkspaceMove
     }
 }
 
-/// Surface one server rejection on the status line.
-fn on_server_error(ctx: &ReaderCtx, message: String) {
-    ctx.sink.invalidate_pending_create_origin();
-    set_status(&ctx.status, &ctx.generation, message);
+/// Log one server rejection as window status, and show one that names no
+/// create to the user.
+///
+/// A refusal that names the `CreateSession` it refuses retires exactly that
+/// request, so every other pairing is left as it was. One that names nothing
+/// is either some other error (discarded input, a refused paste) or a refusal
+/// from a server that names none: an older one, or any on a remote
+/// connection. Where the connection has named an answer it cannot be the
+/// second, so nothing about arrival order became uncertain. Everywhere else
+/// it could be about any request, and arrival order stops being proof of
+/// anything.
+fn on_server_error(ctx: &ReaderCtx, message: &str, create_launch_id: Option<&str>) {
+    if let Some(launch_id) = create_launch_id {
+        ctx.shared.note_named_answer();
+        fail_refused_create(ctx, launch_id);
+    } else {
+        if !ctx.shared.names_answers() {
+            ctx.sink.invalidate_pending_create_origin();
+        }
+        park_server_error(ctx, message);
+    }
+    log_window_status(&ctx.shared.generation, message);
+}
+
+/// Most characters of a server error a toast shows.
+const SERVER_ERROR_TOAST_CHARS: usize = 160;
+
+/// Most server errors held for the foreground at once; a window that is not
+/// ticking must not grow the queue without bound.
+const MAX_PARKED_SERVER_ERRORS: usize = 8;
+
+/// Park an unnamed server error for [`TerminalView::poll_server_errors`].
+///
+/// The text is the sending server's, and on a remote window that is another
+/// machine: only its first line is kept, without control characters and at a
+/// bounded length. A message already waiting is not parked twice.
+fn park_server_error(ctx: &ReaderCtx, message: &str) {
+    let text: String = message
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(SERVER_ERROR_TOAST_CHARS)
+        .collect();
+    if text.is_empty() {
+        return;
+    }
+    let Ok(mut parked) = ctx.shared.server_errors.lock() else {
+        tracing::warn!("server error queue mutex poisoned; the error is only logged");
+        return;
+    };
+    if parked.len() < MAX_PARKED_SERVER_ERRORS && !parked.contains(&text) {
+        parked.push(text);
+    }
+}
+
+/// Retire the create the server refused by name and tell whoever waits on it.
+///
+/// The GPUI thread retires its own half — the launch binding and, for a
+/// split, the empty pane — from [`IpcSink::take_refused_creates`].
+fn fail_refused_create(ctx: &ReaderCtx, launch_id: &str) {
+    let Some(PendingCreate::Tab(completion) | PendingCreate::Pane(completion)) =
+        ctx.sink.refuse_named_create(launch_id)
+    else {
+        tracing::debug!(launch_id, "a create refusal named no outstanding request");
+        return;
+    };
+    let Some(completion) = completion else { return };
+    if let Err(error) = completion.report(AgentActionOutcome::Failed, None) {
+        tracing::warn!(
+            %error,
+            correlation_id = completion.correlation_id(),
+            "session action failure dropped: IPC writer closed"
+        );
+    }
 }
 
 /// Fold one `WorkspaceInfo` onto the window's chrome and park it for the shell.
@@ -21083,7 +22108,7 @@ fn on_workspace_info(ctx: &ReaderCtx, message: ServerMessage) {
     });
     tracing::info!(%workspace_id, ?name, accent_color, "workspace info received");
     park_workspace_info(ctx, [WorkspaceInfo { workspace_id, name, accent, project_root }]);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Park server-owned workspace metadata for the GPUI thread, asking for the
@@ -21095,7 +22120,7 @@ fn on_workspace_info(ctx: &ReaderCtx, message: ServerMessage) {
 /// `WorkspaceNamed` all route through here so neither transition gets parked
 /// without a request.
 fn park_workspace_info(ctx: &ReaderCtx, infos: impl IntoIterator<Item = WorkspaceInfo>) {
-    let Ok(mut parked) = ctx.workspaces.lock() else {
+    let Ok(mut parked) = ctx.shared.workspaces.lock() else {
         tracing::warn!("workspace info mutex poisoned; dropping workspace metadata");
         return;
     };
@@ -21124,13 +22149,19 @@ fn park_workspace_info(ctx: &ReaderCtx, infos: impl IntoIterator<Item = Workspac
 fn on_chrome_message(ctx: &ReaderCtx, message: ServerMessage) {
     match message {
         ServerMessage::TitleChanged { session_id, title } => {
-            if ctx.tabs.lock().is_ok_and(|mut tabs| tabs.set_title(session_id, Some(title))) {
-                ctx.generation.bump();
+            if ctx.shared.tabs.lock().is_ok_and(|mut tabs| tabs.set_title(session_id, Some(title)))
+            {
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::IconTitleChanged { session_id, title } => {
-            if ctx.tabs.lock().is_ok_and(|mut tabs| tabs.set_icon_title(session_id, Some(title))) {
-                ctx.generation.bump();
+            if ctx
+                .shared
+                .tabs
+                .lock()
+                .is_ok_and(|mut tabs| tabs.set_icon_title(session_id, Some(title)))
+            {
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::CwdChanged { session_id, cwd } => {
@@ -21193,13 +22224,13 @@ async fn on_pane_output_message(ctx: &ReaderCtx, message: ServerMessage) {
                 scribe_common::perf_probe::record_pty_output(session_id, data.len());
                 // Activity is continuity state, not a chrome change. The
                 // committed visible burst below owns the redraw wake.
-                let expired = ctx.ai.lock().is_ok_and(|mut ai| {
+                let expired = ctx.shared.ai.lock().is_ok_and(|mut ai| {
                     let expired = ai.tracker.advance_wall_clock();
                     ai.tracker.note_activity(session_id);
                     expired
                 });
                 if expired {
-                    ctx.generation.bump();
+                    ctx.shared.generation.bump();
                 }
                 forward_inbound(ctx, InboundEvent::PaneOutput { session_id, bytes: data }).await;
             }
@@ -21219,8 +22250,8 @@ async fn on_pane_output_message(ctx: &ReaderCtx, message: ServerMessage) {
     }
 }
 
-/// Route live image records through the pane FIFO and show typed attach
-/// mismatches in the existing window status bar.
+/// Route live image records through the pane FIFO and log typed attach
+/// mismatches as window status.
 async fn on_terminal_image_message(ctx: &ReaderCtx, message: ServerMessage) {
     match message {
         ServerMessage::TerminalImageLive { session_id, message } => {
@@ -21236,7 +22267,7 @@ async fn on_terminal_image_message(ctx: &ReaderCtx, message: ServerMessage) {
         }
         ServerMessage::TerminalImageCapabilityMismatch { session_id, mismatch } => {
             tracing::warn!(%session_id, ?mismatch, "terminal image capability mismatch");
-            set_status(&ctx.status, &ctx.generation, capability_mismatch_message(mismatch));
+            log_window_status(&ctx.shared.generation, &capability_mismatch_message(mismatch));
         }
         other => unhandled_server_message(&other),
     }
@@ -21276,7 +22307,7 @@ async fn on_positional_pane_message(ctx: &ReaderCtx, message: ServerMessage) {
 
 /// Whether this window has a pane streaming `session_id`.
 fn is_attached(ctx: &ReaderCtx, session_id: SessionId) -> bool {
-    ctx.attached.lock().is_ok_and(|attached| attached.contains(&session_id))
+    ctx.shared.attached.lock().is_ok_and(|attached| attached.contains(&session_id))
 }
 
 /// Fold one provider task-label notice onto the tab strip.
@@ -21313,10 +22344,13 @@ fn on_task_label_message(ctx: &ReaderCtx, message: ServerMessage) {
             return;
         }
     };
-    let changed =
-        ctx.tabs.lock().is_ok_and(|mut tabs| tabs.set_task_label(session_id, label.as_deref()));
+    let changed = ctx
+        .shared
+        .tabs
+        .lock()
+        .is_ok_and(|mut tabs| tabs.set_task_label(session_id, label.as_deref()));
     if changed {
-        ctx.generation.bump();
+        ctx.shared.generation.bump();
     }
     // The tab strip is pixels only, so log the transition: a scripted E2E can
     // then prove the label reached the strip and not just the socket.
@@ -21359,7 +22393,7 @@ fn on_update_message(ctx: &ReaderCtx, message: ServerMessage) {
 
 /// Fold one repository-scoped CI replacement or clear onto workspace chrome.
 fn on_ci_run_message(ctx: &ReaderCtx, message: ServerMessage) {
-    let Ok(mut ci) = ctx.ci_runs.lock() else {
+    let Ok(mut ci) = ctx.shared.ci_runs.lock() else {
         tracing::warn!("CI run state mutex poisoned; dropping update");
         return;
     };
@@ -21375,7 +22409,7 @@ fn on_ci_run_message(ctx: &ReaderCtx, message: ServerMessage) {
         }
     }
     drop(ci);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Queue a terminal bell for the foreground's [`BellController`] gate.
@@ -21387,14 +22421,14 @@ fn on_ci_run_message(ctx: &ReaderCtx, message: ServerMessage) {
 /// Recording it unconditionally is deliberate: whether this bell is suppressed
 /// depends on the focus state at drain time, not at arrival time.
 fn on_bell_message(ctx: &ReaderCtx, session_id: SessionId) {
-    let Ok(mut queued) = ctx.bells.lock() else {
+    let Ok(mut queued) = ctx.shared.bells.lock() else {
         tracing::warn!("bell queue mutex poisoned; dropping bell");
         return;
     };
     queued.push(session_id);
     drop(queued);
     tracing::info!(%session_id, "terminal bell received");
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Fold one feature-014 LAN answer onto the shared [`LanChrome`].
@@ -21465,7 +22499,7 @@ fn on_lan_message(ctx: &ReaderCtx, message: ServerMessage) {
             };
             if current_network_addable {
                 update_lan_chrome(ctx, update);
-                set_status(&ctx.status, &ctx.generation, String::new());
+                log_window_status(&ctx.shared.generation, "");
             } else {
                 update_lan_chrome_and_status(ctx, update);
             }
@@ -21485,7 +22519,7 @@ fn on_lan_message(ctx: &ReaderCtx, message: ServerMessage) {
             let outcome = lan_approval_outcome(approved, refusal);
             if outcome == LanConnectOutcome::Accepted {
                 update_lan_chrome(ctx, |lan| lan.settle_dial(outcome));
-                set_status(&ctx.status, &ctx.generation, String::new());
+                log_window_status(&ctx.shared.generation, "");
             } else {
                 update_lan_chrome_and_status(ctx, |lan| lan.settle_dial(outcome));
             }
@@ -21543,7 +22577,7 @@ fn on_remote_message(ctx: &ReaderCtx, message: ServerMessage) {
             };
             if tailscale_detected {
                 update_remote_chrome(ctx, update);
-                set_status(&ctx.status, &ctx.generation, String::new());
+                log_window_status(&ctx.shared.generation, "");
             } else {
                 update_remote_chrome_and_status(ctx, update);
             }
@@ -21563,8 +22597,11 @@ fn on_remote_message(ctx: &ReaderCtx, message: ServerMessage) {
             // Logged because the banner is pixels only: a scripted E2E can then
             // prove the notice reached the chrome and not just the socket.
             tracing::info!(%device_name, "window taken over by another controller");
+            let device_name = controller_label(ctx, device_name);
             update_remote_chrome(ctx, |remote| {
-                remote.displace(LostControlState::new(device_name));
+                // A share that ended said why just before this frame.
+                let reason = remote.displaced().and_then(LostControlState::share_ended);
+                remote.displace(LostControlState::after_share(device_name, reason));
             });
         }
         ServerMessage::RunAction { action } => {
@@ -21577,6 +22614,7 @@ fn on_remote_message(ctx: &ReaderCtx, message: ServerMessage) {
         ServerMessage::RunActionCorrelated { correlation_id, action } => {
             tracing::info!(correlation_id, ?action, "correlated automation action received");
             let admitted = ctx
+                .shared
                 .remote
                 .lock()
                 .is_ok_and(|mut remote| remote.queue_correlated_action(correlation_id, action));
@@ -21630,23 +22668,32 @@ fn on_welcome(
         workspace_transfer,
         workspace_move,
         tab_transfer,
+        config_fallback,
+        protocol_generation,
         ..
     } = welcome
     else {
         return;
     };
+    tracing::info!(server_generation = ?protocol_generation, "welcome: server protocol generation");
     registry.adopt_window(window_id);
-    if let Ok(mut ci) = ctx.ci_runs.lock() {
+    if let Ok(mut ci) = ctx.shared.ci_runs.lock() {
         ci.begin_replay();
     }
     ctx.sink.reset_session_controls();
     if let Err(error) = ctx.sink.negotiate_session_controls(session_controls) {
-        set_status(&ctx.status, &ctx.generation, format!("session input unavailable: {error}"));
+        log_window_status(&ctx.shared.generation, &format!("session input unavailable: {error}"));
     }
-    ctx.pi_provider.store(pi_provider, Ordering::Release);
-    ctx.workspace_transfer.store(workspace_transfer, Ordering::Release);
-    ctx.workspace_move.store(workspace_move, Ordering::Release);
-    ctx.tab_transfer.store(tab_transfer, Ordering::Release);
+    if let Ok(mut connection) = ctx.shared.connection.lock() {
+        connection.caps = ConnectionCaps::default()
+            .with(Cap::PiProvider, pi_provider)
+            .with(Cap::WorkspaceTransfer, workspace_transfer)
+            .with(Cap::WorkspaceMove, workspace_move)
+            .with(Cap::TabTransfer, tab_transfer);
+        // Replaced, not merged: a `Welcome` without the line is the only way
+        // a reconnecting window learns the fallback ended.
+        connection.config_fallback = config_fallback;
+    }
     update_lifecycle(ctx, |lifecycle| lifecycle.adopt_window(window_id));
     if ctx.fan_out_other_windows && !other_windows.is_empty() {
         tracing::info!(
@@ -21659,16 +22706,21 @@ fn on_welcome(
     // Spec 010 C7: the server echoes back whether it will route OSC 52 through
     // this client. Recording it here is what lets the clipboard arms below
     // refuse to act on a frame that arrived without a negotiated capability.
-    if let Ok(mut bridge) = ctx.clipboard.lock() {
+    if let Ok(mut bridge) = ctx.shared.clipboard.lock() {
         bridge.set_gating(clipboard_gating);
     }
-    if let Ok(mut panels) = ctx.beads_panels.lock() {
+    if let Ok(mut panels) = ctx.shared.beads_panels.lock() {
         panels.set_enabled(beads_detail);
         panels.set_write_enabled(beads_write);
         panels.reconnected();
     }
-    if let Ok(mut boards) = ctx.beads_boards.lock() {
+    if let Ok(mut boards) = ctx.shared.beads_boards.lock() {
         boards.set_flow_enabled(beads_flow);
+        // The server dropped its focused-issue bindings with the old
+        // connection and will not send their clears on this one.
+        if boards.reconnected() {
+            ctx.shared.generation.bump();
+        }
     }
     tracing::info!(
         adopted = ?registry.adopted_window(),
@@ -21692,7 +22744,7 @@ fn on_welcome(
 /// have sent them, and acting on one would touch the host clipboard on the say
 /// so of a peer that never agreed to gate.
 fn on_clipboard_message(ctx: &ReaderCtx, message: ServerMessage) {
-    let Ok(mut bridge) = ctx.clipboard.lock() else {
+    let Ok(mut bridge) = ctx.shared.clipboard.lock() else {
         tracing::warn!("clipboard bridge mutex poisoned; dropping the OSC 52 message");
         return;
     };
@@ -21736,7 +22788,7 @@ fn on_clipboard_message(ctx: &ReaderCtx, message: ServerMessage) {
         other => unhandled_server_message(&other),
     }
     drop(bridge);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Spec 027 — persist the capability mode an `Always*` consent choice settled.
@@ -21811,13 +22863,13 @@ fn on_agent_prompt_request(ctx: &ReaderCtx, prompt: AgentConsentDialog) {
         capability = ?prompt.capability(),
         "agent capability prompt requested",
     );
-    let Ok(mut slot) = ctx.agent_prompt.lock() else {
+    let Ok(mut slot) = ctx.shared.agent_prompt.lock() else {
         tracing::warn!("agent prompt mutex poisoned; dropping the capability prompt");
         return;
     };
     slot.parked = Some(prompt);
     drop(slot);
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Withdraw one spec-027 agent capability prompt the server can no longer
@@ -21829,7 +22881,7 @@ fn on_agent_prompt_request(ctx: &ReaderCtx, prompt: AgentConsentDialog) {
 /// dialog already on screen is closed by the foreground tick, never answered:
 /// sending a decision here would fabricate consent the user never gave.
 fn on_agent_prompt_dismiss(ctx: &ReaderCtx, prompt_id: PromptId) {
-    let Ok(mut slot) = ctx.agent_prompt.lock() else {
+    let Ok(mut slot) = ctx.shared.agent_prompt.lock() else {
         tracing::warn!("agent prompt mutex poisoned; dropping the capability dismissal");
         return;
     };
@@ -21839,7 +22891,7 @@ fn on_agent_prompt_dismiss(ctx: &ReaderCtx, prompt_id: PromptId) {
         return;
     }
     tracing::info!(prompt_id = prompt_id.0, "agent capability prompt withdrawn by the server");
-    ctx.generation.bump();
+    ctx.shared.generation.bump();
 }
 
 /// Fold one window-lifecycle answer into the shared [`WindowLifecycle`].
@@ -21903,20 +22955,31 @@ fn dispatch_share_message(message: ServerMessage, ctx: &ReaderCtx) {
                 mode_changed = was_shared != share.shared_grid();
             });
             // A live mode switch clears the server's viewport inventory.
-            if mode_changed
-                && let Ok(attached) = ctx.attached.lock()
-                && let Ok(mut deferred) = ctx.deferred_grids.lock()
-            {
-                deferred.extend(attached.iter().copied());
-                ctx.generation.bump();
+            if mode_changed && let Ok(attached) = ctx.shared.attached.lock() {
+                ctx.shared.geometry.defer(attached.iter().copied());
+                ctx.shared.generation.bump();
             }
         }
         ServerMessage::ShareEnded { window_id, reason } => {
             tracing::info!(%window_id, ?reason, "share ended");
             update_share_chrome(ctx, |share| share.end(reason));
+            if let Some(target) = &ctx.shared.remote_target {
+                let lost = LostControlState::after_share(target.label.clone(), Some(reason));
+                update_remote_chrome(ctx, |remote| remote.displace(lost));
+            }
         }
         // Unreachable: the caller only routes the two variants above here.
         other => unhandled_server_message(&other),
+    }
+}
+
+/// The name of a window's new controller as this machine knows it. The host
+/// calls its own client "this machine", which on a remote window's screen
+/// would name the wrong one.
+fn controller_label(ctx: &ReaderCtx, device_name: String) -> String {
+    match &ctx.shared.remote_target {
+        Some(target) if device_name == "this machine" => target.label.clone(),
+        _ => device_name,
     }
 }
 
@@ -21926,28 +22989,48 @@ fn dispatch_share_message(message: ServerMessage, ctx: &ReaderCtx) {
 /// `AttachSessions`, so only a genuine insert counts as a new tab — attaching
 /// on the echo would attach in an unbounded loop.
 ///
-/// Which of the two routes a genuine insert takes is decided by
-/// [`IpcSink::claim_pending_create`]: the answer to a `CreateSession` this
-/// window sent is already attached and already at the geometry the request
-/// named, so it is adopted rather than re-attached.
+/// Which of the two routes a genuine insert takes is decided by the claim: the
+/// answer to a `CreateSession` this window sent is already attached and
+/// already at the geometry the request named, so it is adopted rather than
+/// re-attached.
+///
+/// `create_launch_id` is the server naming the request it answers. Such an
+/// answer claims that request and no other ([`IpcSink::claim_named_create`]),
+/// so one refused or unanswered create cannot shift every later pairing. An
+/// older server, and any remote connection, names nothing; the answer then
+/// claims the oldest outstanding request, as it always did.
 fn open_created_tab(
     ctx: &ReaderCtx,
-    session_id: SessionId,
-    workspace_id: WorkspaceId,
-    shell_name: String,
-    ai_launch_origin: Option<bool>,
+    created: CreatedSession,
+    create_launch_id: Option<&str>,
 ) -> Result<(), String> {
+    let CreatedSession { session_id, workspace_id, shell_name, ai_launch_origin } = created;
     // The tab's label tracks the OSC 0/2 title once one arrives, so the shell a
     // pane actually runs is recorded separately — that, not the label, is what a
-    // dropped file path has to be quoted for.
+    // dropped file path has to be quoted for. A named answer also says which
+    // launch the session is, which is what picks its launch binding.
     update_chrome_metadata(ctx, |metadata| {
         metadata.set_shell_name(session_id, shell_name.clone());
+        if let Some(launch_id) = create_launch_id {
+            metadata.set_launch_id(session_id, launch_id.to_owned());
+        }
     });
-    let existing = ctx.tabs.lock().is_ok_and(|tabs| tabs.workspace_of(session_id).is_some());
-    let pending = if existing { None } else { ctx.sink.claim_pending_create() };
+    let existing = ctx.shared.tabs.lock().is_ok_and(|tabs| tabs.workspace_of(session_id).is_some());
+    let pending = match create_launch_id {
+        // Only a genuine create answer is named, so it claims its request even
+        // when a `SessionList` put the session in the strip first.
+        Some(launch_id) => {
+            ctx.shared.note_named_answer();
+            ctx.sink.claim_named_create(launch_id)
+        }
+        // An attach echo, or an unnamed frame from a server that names its
+        // answers: not an answer to anything this window asked for.
+        None if existing || ctx.shared.names_answers() => None,
+        None => ctx.sink.claim_pending_create(),
+    };
     if let Some(origin) =
         ai_launch_origin.or_else(|| pending.as_ref().and_then(|(_, origin)| *origin))
-        && let Ok(mut origins) = ctx.ai_launch_origin.lock()
+        && let Ok(mut origins) = ctx.shared.ai_launch_origin.lock()
     {
         origins.insert(session_id, origin);
     }
@@ -21956,7 +23039,7 @@ fn open_created_tab(
     // of its own: it is filed in the strip's pane set and adopted straight into
     // the pending pane, and the "opened a new tab" insert below is skipped.
     if let Some(PendingCreate::Pane(completion)) = pending {
-        if let Ok(mut tabs) = ctx.tabs.lock() {
+        if let Ok(mut tabs) = ctx.shared.tabs.lock() {
             tabs.insert_pane(session_id, workspace_id);
         }
         adopt_created_session(ctx, session_id)?;
@@ -21964,7 +23047,13 @@ fn open_created_tab(
         return Ok(());
     }
     let entry = TabEntry::new(session_id, workspace_id, shell_name);
-    if !ctx.tabs.lock().is_ok_and(|mut tabs| tabs.insert_active(entry)) {
+    if !ctx.shared.tabs.lock().is_ok_and(|mut tabs| tabs.insert_active(entry)) {
+        // Already in the strip: an attach echo, or a named answer that a
+        // `SessionList` overtook. Only the latter holds a claim; the strip is
+        // left as the list made it and whoever waits on the create is told.
+        if let Some(PendingCreate::Tab(completion)) = pending {
+            report_created_session_completion(completion, session_id);
+        }
         return Ok(());
     }
     match pending {
@@ -21972,14 +23061,24 @@ fn open_created_tab(
             adopt_created_session(ctx, session_id)?;
             report_created_session_completion(completion, session_id);
         }
-        // An attach echo claims no create; the session is one this client did
-        // not ask for and has to attach to explicitly.
+        // Neither a create this window is waiting on nor a session it already
+        // lists. The server sends `SessionCreated` only to the connection that
+        // created or attached the session, so nothing reaches here today; if
+        // something does, the session is attached and shown like any new tab.
         Some(PendingCreate::Pane(_)) | None => attach_session(ctx, session_id)?,
     }
     // The tab strip is pixels only; log the insert so a scripted E2E can prove
     // a split's session never reached this path.
     tracing::info!(session = %session_id, "opened a new tab");
     Ok(())
+}
+
+/// One `SessionCreated`, as the reader hands it to [`open_created_tab`].
+struct CreatedSession {
+    session_id: SessionId,
+    workspace_id: WorkspaceId,
+    shell_name: String,
+    ai_launch_origin: Option<bool>,
 }
 
 fn report_created_session_completion(completion: Option<ActionCompletion>, session_id: SessionId) {
@@ -22004,16 +23103,17 @@ fn sync_tab_strip(
     attached: Option<SessionId>,
 ) -> Result<(), String> {
     let entries = sessions.iter().map(tab_entry_for).collect();
-    let focused = ctx.tabs.lock().ok().and_then(|mut tabs| tabs.reconcile(entries, attached));
+    let focused =
+        ctx.shared.tabs.lock().ok().and_then(|mut tabs| tabs.reconcile(entries, attached));
     match focused {
         Some(session_id) if Some(session_id) != attached => {
             attach_session(ctx, session_id)?;
-            ctx.generation.bump();
+            ctx.shared.generation.bump();
         }
         // Already attached to the focused tab (or nothing focused); just
         // repaint so any label change carried by the list lands in the tab row.
         Some(_) | None => {
-            ctx.generation.bump();
+            ctx.shared.generation.bump();
         }
     }
     Ok(())
@@ -22043,7 +23143,7 @@ fn tab_entry_for(info: &SessionInfo) -> TabEntry {
 /// a subscription for an unattached session, which the shared ordered writer
 /// channel makes impossible by construction.
 fn attach_session(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), String> {
-    // Logged (not just surfaced in the status bar) because "the client is
+    // Logged because "the client is
     // showing a live pane" is the readiness gate the visual E2E rig waits on
     // before it drives the window; a screenshot cannot tell an unattached
     // client from an idle one.
@@ -22059,33 +23159,18 @@ fn attach_session(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), String> 
     // PTY to it crushes the session's real screen. A zero size makes the
     // server replay at the session's current dimensions; the deferred entry
     // makes the first measured publish announce the real grid.
-    let size = if ctx.share.lock().is_ok_and(|share| share.shared_grid()) {
-        None
-    } else {
-        ctx.panes.lock().ok().and_then(|panes| pane_display_grid(&panes, session_id)).map(|grid| {
-            TerminalSize { cols: grid.cols, rows: grid.rows, ..reader_attach_size(ctx) }
-        })
-    };
-    let announced = size.unwrap_or_default();
+    let shared_grid = ctx.shared.share.lock().is_ok_and(|share| share.shared_grid());
+    let grid = ctx.shared.panes.lock().ok().and_then(|panes| pane_display_grid(&panes, session_id));
+    let focused = reader_attach_size(ctx);
+    let cell_size = (f32::from(focused.cell_width), f32::from(focused.cell_height));
+    let pane = reader_attach(session_id, grid, cell_size, shared_grid);
     tracing::info!(
         %session_id,
-        cols = announced.cols,
-        rows = announced.rows,
+        cols = pane.size.cols,
+        rows = pane.size.rows,
         "attaching to session"
     );
-    ctx.out_tx
-        .send(ClientMessage::AttachSessions {
-            session_ids: vec![session_id],
-            dimensions: vec![announced],
-        })
-        .map_err(|error| error.to_string())?;
-    // Announce the client size through the sink, ahead of any KeyInput.
-    if let Some(size) = size {
-        ctx.sink.resize(session_id, size).map_err(|error| error.to_string())?;
-    } else if let Ok(mut deferred) = ctx.deferred_grids.lock() {
-        deferred.push(session_id);
-    }
-    ctx.sink.subscribe(vec![session_id]).map_err(|error| error.to_string())?;
+    send_reader_attach(ctx, &[pane])?;
     adopt_attached_session(ctx, session_id);
     Ok(())
 }
@@ -22114,12 +23199,10 @@ fn adopt_created_session(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), S
 
 /// Record that this client now streams and types into `session_id`.
 fn adopt_attached_session(ctx: &ReaderCtx, session_id: SessionId) {
-    if let Ok(mut attached) = ctx.attached.lock() {
+    if let Ok(mut attached) = ctx.shared.attached.lock() {
         attached.insert(session_id);
     }
-    if let Ok(mut guard) = ctx.active_session.lock() {
-        *guard = Some(session_id);
-    }
+    ctx.shared.focus.post(AttachIntent::Show(session_id));
 }
 
 /// Preserve pane order without requesting another bulk replay over a slow link.
@@ -22131,17 +23214,18 @@ async fn forward_inbound(ctx: &ReaderCtx, event: InboundEvent) {
     }
 }
 
-fn set_status(status: &Arc<Mutex<String>>, generation: &RedrawSignal, message: String) {
-    // The status string is deliberately not rendered anywhere: transient
-    // connection / pane errors are internal plumbing noise, so the log is
-    // their only user-reachable surface.
+/// Log a window-status line and request a repaint.
+///
+/// Window status is deliberately not rendered anywhere: transient connection
+/// and pane errors are internal plumbing noise, so the log is their only
+/// user-reachable surface. An empty message logs nothing. The repaint is
+/// requested either way, because callers pair this with state the chrome does
+/// draw — the connection dot, the tab strip — and rely on it to show the change.
+fn log_window_status(generation: &RedrawSignal, message: &str) {
     if !message.is_empty() {
         tracing::warn!(%message, "window status");
     }
-    if let Ok(mut status) = status.lock() {
-        *status = message;
-        generation.bump();
-    }
+    generation.bump();
 }
 
 #[cfg(test)]
@@ -22240,6 +23324,16 @@ mod tests {
         window: &mut Window,
         app: &mut App,
     ) -> Entity<SuspendRouterProbe> {
+        let view = test_terminal_view(backend, window, app);
+        app.new(|_| SuspendRouterProbe(view))
+    }
+
+    /// The real view over a test backend, with a detached default config.
+    fn test_terminal_view(
+        backend: &PreparedWindowBackend,
+        window: &mut Window,
+        app: &mut App,
+    ) -> Entity<TerminalView> {
         let runtime = WindowRuntime {
             seed: WindowSeed {
                 terminal_size: TerminalSize::default(),
@@ -22252,7 +23346,7 @@ mod tests {
             )),
             x11_focus: (None, None),
         };
-        let view = app.new(|ctx| {
+        app.new(|ctx| {
             TerminalView::new_with_runtime(
                 backend.shared.clone(),
                 backend.sink.clone(),
@@ -22260,8 +23354,7 @@ mod tests {
                 window,
                 ctx,
             )
-        });
-        app.new(|_| SuspendRouterProbe(view))
+        })
     }
 
     fn suspend_test_window(
@@ -22281,7 +23374,7 @@ mod tests {
         let mut backend = suspend_test_backend();
         let shared = backend.shared.clone();
         let session = SessionId::new();
-        *shared.active_session.lock().unwrap() = Some(session);
+        shared.focus.post(AttachIntent::Show(session));
         shared.generation.visible.lock().unwrap().insert(session);
         let window = suspend_test_window(cx, &backend);
         window
@@ -22318,7 +23411,7 @@ mod tests {
                     let frame = pane.frame().unwrap();
                     assert!(frame.selection_spans.is_empty());
                     assert_eq!(frame.content.display_offset, 0);
-                    assert!(!view.focused_terminal_mode().app_cursor);
+                    assert!(!view.focused_terminal_mode(view.focused_session()).app_cursor);
                     pane.with_terminal(|term| assert!(term.scroll(Scroll::Delta(1))));
                     let generation = shared.generation.generation.load(Ordering::Acquire);
                     view.snap_to_bottom_for_input(session, b"x");
@@ -22340,7 +23433,7 @@ mod tests {
         let shell = SessionId::new();
         let workspace = WorkspaceId::new();
         shared.tabs.lock().unwrap().insert_active(TabEntry::new(session, workspace, "bash".into()));
-        *shared.active_session.lock().unwrap() = Some(session);
+        shared.focus.post(AttachIntent::Show(session));
         shared.ai_launch_origin.lock().unwrap().insert(session, true);
         let window = suspend_test_window(cx, &backend);
         window.update(cx, |probe, window, cx| probe.0.update(cx, |view, cx| {
@@ -22350,8 +23443,8 @@ mod tests {
                     let pane = view.pane_for(focused).unwrap();
                     pane.with_terminal(|terminal| terminal.feed_output(if kitty { b"\x1b[>3u" } else { b"\x1b[<u" }));
                 }
-                *shared.active_session.lock().unwrap() = Some(session);
-                assert_eq!(view.focused_terminal_mode().kitty.report_event_types(), kitty);
+                shared.focus.post(AttachIntent::Show(session));
+                assert_eq!(view.focused_terminal_mode(view.focused_session()).kitty.report_event_types(), kitty);
                 let before = shared.tabs.lock().unwrap().live_session_ids();
                 let mut event = key_down("z", ctrl);
                 view.handle_root_key_down(&event, window, cx);
@@ -22360,12 +23453,11 @@ mod tests {
                 assert!(backend.ipc.out_rx.try_recv().is_none(), "protected press/repeat emitted IPC");
                 assert_eq!(shared.tabs.lock().unwrap().live_session_ids(), before);
                 assert_eq!(view.focused_session(), Some(session));
-                *shared.active_session.lock().unwrap() = Some(shell);
+                shared.focus.post(AttachIntent::Show(shell));
                 view.on_key_up(&KeyUpEvent { keystroke: key_down("z", gpui::Modifiers::default()).keystroke });
                 assert!(backend.ipc.out_rx.try_recv().is_none(), "paired release leaked after focus/modifier change");
-                assert!(!view.swallowed_suspend_z);
                 view.handle_root_key_down(&key_down("z", ctrl), window, cx);
-                let expected = encode_key_down(&key_down("z", ctrl), view.focused_terminal_mode()).unwrap();
+                let expected = encode_key_down(&key_down("z", ctrl), view.focused_terminal_mode(view.focused_session())).unwrap();
                 assert!(matches!(backend.ipc.out_rx.try_recv(), Some(ClientMessage::KeyInput { session_id, data, .. }) if session_id == shell && data == expected));
                 if !kitty { assert_eq!(expected, b"\x1a"); }
             }
@@ -22384,7 +23476,7 @@ mod tests {
             WorkspaceId::new(),
             "bash".into(),
         ));
-        *shared.active_session.lock().unwrap() = Some(session);
+        shared.focus.post(AttachIntent::Show(session));
         let window = suspend_test_window(cx, &backend);
         window.update(cx, |probe, window, cx| probe.0.update(cx, |view, cx| {
             let ctrl = gpui::Modifiers { control: true, ..Default::default() };
@@ -22401,7 +23493,7 @@ mod tests {
             for modifiers in [gpui::Modifiers { shift: true, ..ctrl }, gpui::Modifiers { platform: true, ..ctrl }, gpui::Modifiers { function: true, ..ctrl }] {
                 let event = key_down("z", modifiers);
                 view.handle_root_key_down(&event, window, cx);
-                assert!(!view.swallowed_suspend_z, "an extra modifier was guarded");
+                assert!(!view.guards_suspend(session, &event.keystroke), "an extra modifier was guarded");
                 while backend.ipc.out_rx.try_recv().is_some() {}
             }
             view.handle_root_key_down(&key_down("z", gpui::Modifiers { alt: true, ..ctrl }), window, cx);
@@ -22413,12 +23505,964 @@ mod tests {
             view.handle_root_key_down(&key_down("z", ctrl), window, cx);
             assert!(matches!(backend.ipc.out_rx.try_recv(), Some(ClientMessage::CreateSession { .. })));
             assert!(backend.ipc.out_rx.try_recv().is_none(), "configured action executes exactly once");
-            assert!(!view.swallowed_suspend_z);
             view.open_find_overlay(cx);
             view.handle_root_key_down(&key_down("z", ctrl), window, cx);
             assert!(backend.ipc.out_rx.try_recv().is_none(), "overlay must retain keyboard ownership");
-            assert!(!view.swallowed_suspend_z);
         })).unwrap();
+    }
+
+    /// Drain the outbound queue, keeping only the bytes bound for a PTY.
+    fn drain_key_input(backend: &mut PreparedWindowBackend) -> Vec<Vec<u8>> {
+        drain_outbound(backend)
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::KeyInput { data, .. } => Some(data),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A focused session in its own tab.
+    fn focused_test_session(backend: &PreparedWindowBackend) -> SessionId {
+        let session = SessionId::new();
+        let shared = &backend.shared;
+        shared.tabs.lock().unwrap().insert_active(TabEntry::new(
+            session,
+            WorkspaceId::new(),
+            "bash".into(),
+        ));
+        shared.focus.post(AttachIntent::Show(session));
+        session
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#Composed text follows the keyboard owner]]
+    #[gpui::test]
+    fn composed_text_follows_the_keyboard_owner(cx: &mut gpui::TestAppContext) {
+        const COMPOSED: &str = "\u{691c}\u{7d22}";
+        let mut backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let session = focused_test_session(&backend);
+        let window = suspend_test_window(cx, &backend);
+        // Arrange an owner, then send it one IME commit.
+        let step =
+            |app: &mut gpui::TestAppContext,
+             arrange: &dyn Fn(&mut TerminalView, &mut Context<TerminalView>)| {
+                window
+                    .update(app, |probe, _, ctx| {
+                        probe.0.update(ctx, |view, view_cx| {
+                            arrange(view, view_cx);
+                            view.commit_ime_text(COMPOSED.into(), view_cx);
+                            view.keyboard_owner()
+                        })
+                    })
+                    .unwrap()
+            };
+
+        // The terminal owns the keyboard: the text arrives.
+        let terminal = step(cx, &|_, _| {});
+        assert_eq!(terminal, KeyboardOwner::Terminal);
+        assert_eq!(drain_key_input(&mut backend), [COMPOSED.as_bytes().to_vec()]);
+
+        // Vi mode swallows a bare press, so it keeps the text too.
+        let vi = step(cx, &|view, view_cx| view.toggle_vi_mode(view_cx));
+        assert_eq!(vi, KeyboardOwner::Vi);
+        assert!(drain_key_input(&mut backend).is_empty(), "vi mode leaked to the PTY");
+
+        // The find field takes composed text as its query.
+        let find = step(cx, &|view, view_cx| {
+            view.toggle_vi_mode(view_cx);
+            view.open_find_overlay(view_cx);
+        });
+        assert_eq!(find, KeyboardOwner::Find);
+        cx.run_until_parked();
+        assert!(drain_key_input(&mut backend).is_empty(), "the find field leaked to the PTY");
+        let query = window
+            .update(cx, |probe, _, ctx| {
+                let overlay = probe.0.read(ctx).find_overlay.clone().unwrap();
+                overlay.read(ctx).query().to_owned()
+            })
+            .unwrap();
+        assert_eq!(query, COMPOSED);
+
+        // A modal dialog and a pending share prompt have no text field at all.
+        let dialog = step(cx, &|view, view_cx| {
+            view.close_find_overlay();
+            let close = AnyDialog::Close(CloseDialog::new(1));
+            assert!(view.open_dialog(close, ModalReply::Plain, view_cx));
+        });
+        assert_eq!(dialog, KeyboardOwner::Dialog);
+        assert!(drain_key_input(&mut backend).is_empty(), "a modal dialog leaked to the PTY");
+        let share_prompt = step(cx, &|view, _| {
+            view.dialog = None;
+            let request = scribe_common::protocol::SessionControlRequest {
+                session_id: session,
+                request_id: 1,
+                device_name: "phone".into(),
+            };
+            shared.share.lock().unwrap().set_session_controls(Vec::new(), &[request], Vec::new());
+        });
+        assert_eq!(share_prompt, KeyboardOwner::SharePrompt);
+        assert!(drain_key_input(&mut backend).is_empty(), "a share prompt leaked to the PTY");
+    }
+
+    // @lat: [[client#GPUI Overlays#Window Manager#A passive window takes no keys or composed text]]
+    #[gpui::test]
+    fn a_passive_window_takes_no_keys_or_composed_text(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        focused_test_session(&backend);
+        let window = suspend_test_window(cx, &backend);
+        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+        // A press and an IME commit, and who owned the keyboard for them.
+        let type_into = |app: &mut gpui::TestAppContext, passive: bool| {
+            window
+                .update(app, |probe, window, ctx| {
+                    probe.0.update(ctx, |view, view_cx| {
+                        if passive {
+                            view.passive_since = Some(Instant::now());
+                        } else {
+                            view.end_passive_view(view_cx);
+                        }
+                        view.handle_root_key_down(&key_down("z", ctrl), window, view_cx);
+                        view.commit_ime_text("x".into(), view_cx);
+                        view.send_pty_bytes("motion", b"m".to_vec());
+                        view.keyboard_owner()
+                    })
+                })
+                .unwrap()
+        };
+
+        assert_eq!(type_into(cx, true), KeyboardOwner::Passive);
+        assert!(drain_key_input(&mut backend).is_empty(), "a passive window typed into the PTY");
+
+        // Once someone here uses it, it types like any other window.
+        assert_eq!(type_into(cx, false), KeyboardOwner::Terminal);
+        assert_eq!(drain_key_input(&mut backend), [b"\x1a".to_vec(), b"x".to_vec(), b"m".to_vec()]);
+    }
+
+    /// A window whose focused session's application asked for Kitty release
+    /// events, which is the only mode a release produces bytes in.
+    fn release_reporting_window(
+        cx: &mut gpui::TestAppContext,
+        backend: &PreparedWindowBackend,
+    ) -> WindowHandle<SuspendRouterProbe> {
+        let session = focused_test_session(backend);
+        let window = suspend_test_window(cx, backend);
+        with_view(window, cx, |view, _| {
+            let pane = view.pane_for(session).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[>3u"));
+        });
+        window
+    }
+
+    /// Send one press through the root router.
+    fn press(
+        window: WindowHandle<SuspendRouterProbe>,
+        cx: &mut gpui::TestAppContext,
+        key: &str,
+        modifiers: gpui::Modifiers,
+    ) {
+        window
+            .update(cx, |probe, window, app| {
+                probe.0.update(app, |view, view_cx| {
+                    view.handle_root_key_down(&key_down(key, modifiers), window, view_cx);
+                });
+            })
+            .unwrap();
+    }
+
+    const UP_PRESS: &[u8] = b"\x1b[A";
+    const UP_RELEASE: &[u8] = b"\x1b[1;1:3A";
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A release follows its press#A release with no forwarded press is dropped]]
+    #[gpui::test]
+    fn a_release_with_no_forwarded_press_is_dropped(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let window = release_reporting_window(cx, &backend);
+        let none = gpui::Modifiers::default();
+
+        // The Beads editor takes its presses through its own input handler, so
+        // they never reach the encoder; the release still bubbles to the root.
+        // Nothing owns the keyboard here, and the application saw no press.
+        with_view(window, cx, |view, _| view.on_key_up(&key_up("x", none)));
+        assert!(drain_key_input(&mut backend).is_empty(), "an unpaired release reached the PTY");
+
+        // Escape closes the find field. Its release arrives with the terminal
+        // owning the keyboard again, and still belongs to no press it saw.
+        with_view(window, cx, TerminalView::open_find_overlay);
+        press(window, cx, "escape", none);
+        cx.run_until_parked();
+        with_view(window, cx, |view, _| {
+            assert_eq!(view.keyboard_owner(), KeyboardOwner::Terminal);
+            view.on_key_up(&key_up("escape", none));
+        });
+        assert!(drain_key_input(&mut backend).is_empty(), "the closing key's release leaked");
+
+        // A press the window lost the keyboard under is owed nothing either.
+        press(window, cx, "up", none);
+        with_view(window, cx, |view, view_cx| {
+            view.update_window_activation(false, view_cx);
+            view.update_window_activation(true, view_cx);
+            view.on_key_up(&key_up("up", none));
+        });
+        assert_eq!(drain_key_input(&mut backend), [UP_PRESS.to_vec()]);
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A release follows its press#A release is owed to no other session]]
+    #[gpui::test]
+    fn a_release_is_owed_to_no_other_session(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let window = release_reporting_window(cx, &backend);
+        let none = gpui::Modifiers::default();
+        let other = SessionId::new();
+        press(window, cx, "up", none);
+        with_view(window, cx, |view, _| {
+            // The view moves the focus to another pane, whose application
+            // reports releases too, while the key is still down.
+            let pane = view.pane_for(other).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[>3u"));
+            shared.focus.set_focused(Some(other));
+            assert_eq!(view.focused_session(), Some(other));
+            view.on_key_up(&key_up("up", none));
+        });
+        // The pane that got the press is no longer typed into, and the newly
+        // focused one never saw the key go down.
+        assert_eq!(drain_key_input(&mut backend), [UP_PRESS.to_vec()]);
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A release follows its press#A shifted symbol released after Shift still pairs]]
+    #[gpui::test]
+    fn a_shifted_symbol_released_after_shift_still_pairs(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let window = release_reporting_window(cx, &backend);
+        let none = gpui::Modifiers::default();
+        // Shift+1 goes down named `!`. Shift is let go first, so the key comes
+        // up named `1`.
+        press(window, cx, "!", none);
+        with_view(window, cx, |view, _| view.on_key_up(&key_up("1", none)));
+        let sent = drain_key_input(&mut backend);
+        let [pressed, released] = sent.as_slice() else {
+            panic!("a press and its release: {sent:?}");
+        };
+        // The release names the key the application saw go down: `!` is 33.
+        assert_eq!(pressed.as_slice(), b"!");
+        assert_eq!(released.as_slice(), b"\x1b[33;1:3u");
+
+        // With another key held as well, the two names may be two keys.
+        press(window, cx, "!", none);
+        press(window, cx, "up", none);
+        with_view(window, cx, |view, _| view.on_key_up(&key_up("1", none)));
+        assert_eq!(drain_key_input(&mut backend).len(), 2, "two presses and no release");
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A release follows its press#A mirror pairs releases the same way]]
+    #[gpui::test]
+    fn a_mirror_pairs_releases_the_same_way(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let window = release_reporting_window(cx, &backend);
+        let none = gpui::Modifiers::default();
+        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+        let shift = gpui::Modifiers { shift: true, ..Default::default() };
+        with_view(window, cx, |view, view_cx| {
+            let session = view.focused_session().unwrap();
+            let mut owed = key_router::ForwardedPresses::default();
+            // A key the session sees go down comes up, once.
+            view.mirror_key_down(session, &key_down("up", none), &mut owed, view_cx);
+            view.mirror_key_up(session, &key_up("up", none), &mut owed);
+            view.mirror_key_up(session, &key_up("up", none), &mut owed);
+            // A bound chord is dropped by the mirror, and so is its release.
+            view.mirror_key_down(session, &key_down("pageup", shift), &mut owed, view_cx);
+            view.mirror_key_up(session, &key_up("pageup", shift), &mut owed);
+            // The suspend guard swallows Ctrl+Z for a session Scribe launched
+            // as AI; the release pairs with that swallowed press.
+            shared.ai_launch_origin.lock().unwrap().insert(session, true);
+            view.mirror_key_down(session, &key_down("z", ctrl), &mut owed, view_cx);
+            view.mirror_key_up(session, &key_up("z", none), &mut owed);
+        });
+        assert_eq!(drain_key_input(&mut backend), [UP_PRESS.to_vec(), UP_RELEASE.to_vec()]);
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A release follows its press#A forwarded press gets its release whoever owns the keyboard]]
+    #[gpui::test]
+    fn a_forwarded_press_gets_its_release_whoever_owns_the_keyboard(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let window = release_reporting_window(cx, &backend);
+        let none = gpui::Modifiers::default();
+
+        // The application sees Up go down. A dialog opens while it is held:
+        // dropping the release would leave the application with a stuck key.
+        press(window, cx, "up", none);
+        with_view(window, cx, |view, view_cx| {
+            let close = AnyDialog::Close(CloseDialog::new(1));
+            assert!(view.open_dialog(close, ModalReply::Plain, view_cx));
+            assert_eq!(view.keyboard_owner(), KeyboardOwner::Dialog);
+            view.on_key_up(&key_up("up", none));
+            // The release is owed once.
+            view.on_key_up(&key_up("up", none));
+        });
+        assert_eq!(drain_key_input(&mut backend), [UP_PRESS.to_vec(), UP_RELEASE.to_vec()]);
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A release follows its press#Vi mode pairs a release with its press, not with the modifiers at release]]
+    #[gpui::test]
+    fn vi_mode_pairs_a_release_with_its_press(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let window = release_reporting_window(cx, &backend);
+        let none = gpui::Modifiers::default();
+        let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+        let shift = gpui::Modifiers { shift: true, ..Default::default() };
+        with_view(window, cx, |view, view_cx| {
+            view.toggle_vi_mode(view_cx);
+            assert_eq!(view.keyboard_owner(), KeyboardOwner::Vi);
+        });
+
+        // Vi mode declines Ctrl+C, so the application sees the press. Ctrl is
+        // let go first: the bare `c` release still pairs with it.
+        press(window, cx, "c", ctrl);
+        with_view(window, cx, |view, _| view.on_key_up(&key_up("c", none)));
+        assert_eq!(
+            drain_key_input(&mut backend),
+            [b"\x1b[99;5u".to_vec(), b"\x1b[99;1:3u".to_vec()]
+        );
+
+        // Vi mode swallows a bare `j`. Ctrl goes down before the key comes up:
+        // the modified release still pairs with a press nothing was sent for.
+        press(window, cx, "j", none);
+        with_view(window, cx, |view, _| view.on_key_up(&key_up("j", ctrl)));
+        assert!(drain_key_input(&mut backend).is_empty(), "a swallowed press leaked its release");
+
+        // A bound chord runs its action and sends no press, so no release.
+        press(window, cx, "pageup", shift);
+        with_view(window, cx, |view, _| view.on_key_up(&key_up("pageup", shift)));
+        assert!(drain_key_input(&mut backend).is_empty(), "a bound chord leaked its release");
+    }
+
+    /// Arm a composition the way the platform's input method does.
+    fn mark_preedit(window: WindowHandle<SuspendRouterProbe>, cx: &mut gpui::TestAppContext) {
+        window
+            .update(cx, |probe, window, app| {
+                let ime = probe.0.read(app).ime.clone();
+                ime.update(app, |ime, ime_cx| {
+                    ime.replace_and_mark_text_in_range(None, "\u{b4}", None, window, ime_cx);
+                });
+            })
+            .unwrap();
+    }
+
+    fn composing(window: WindowHandle<SuspendRouterProbe>, cx: &mut gpui::TestAppContext) -> bool {
+        with_view(window, cx, |view, view_cx| view.ime.read(view_cx).is_composing())
+    }
+
+    /// A composition belongs to the pane it started in. When the reader
+    /// attaches another session mid-composition the keyboard owner is still
+    /// the terminal, but the composed character would go to the new session
+    /// and the mark would be painted in its pane, so the paint retires it.
+    #[gpui::test]
+    fn a_composition_ends_when_the_focused_session_changes(cx: &mut gpui::TestAppContext) {
+        let backend = suspend_test_backend();
+        focused_test_session(&backend);
+        let window = suspend_test_window(cx, &backend);
+        with_view(window, cx, |view, view_cx| {
+            view.sync_ime(&FrameSnapshot::default(), view_cx);
+        });
+        mark_preedit(window, cx);
+        with_view(window, cx, |view, view_cx| {
+            // The same pane keeps its composition across paints.
+            assert!(view.sync_ime(&FrameSnapshot::default(), view_cx).preedit.is_some());
+        });
+
+        backend.shared.focus.post(AttachIntent::Show(SessionId::new()));
+        with_view(window, cx, |view, view_cx| {
+            assert!(
+                view.sync_ime(&FrameSnapshot::default(), view_cx).preedit.is_none(),
+                "the composition followed the keyboard into another session"
+            );
+        });
+        assert!(!composing(window, cx));
+    }
+
+    /// The frame a paint would capture with `session`'s pane focused.
+    fn frame_of(view: &TerminalView, session: SessionId) -> FrameSnapshot {
+        let frames = view.pane_frame(session).map(|frame| (session, frame)).into_iter().collect();
+        FrameSnapshot { focused: Some(session), frames }
+    }
+
+    // @lat: [[client#GPUI Client Spike#GPUI IME Composition#A composition follows its row through evictions]]
+    #[gpui::test]
+    fn the_paint_pass_settles_a_composition_against_evictions(cx: &mut gpui::TestAppContext) {
+        let backend = suspend_test_backend();
+        let session = focused_test_session(&backend);
+        let window = suspend_test_window(cx, &backend);
+        // Fill the pane's ring, so that every further row evicts one.
+        let rows = with_view(window, cx, |view, view_cx| {
+            let pane = view.pane_for(session).unwrap();
+            let rows = pane.with_terminal(|terminal| {
+                let filler = "line\r\n".repeat(12_000);
+                terminal.feed_output(filler.as_bytes());
+                terminal.evictions().rows
+            });
+            view.sync_ime(&frame_of(view, session), view_cx);
+            rows.unwrap()
+        });
+        assert!(rows > 0, "the ring is full");
+        mark_preedit(window, cx);
+        let (before, after) = with_view(window, cx, |view, view_cx| {
+            let started =
+                view.sync_ime(&frame_of(view, session), view_cx).preedit.unwrap().start_row;
+            // Five rows scroll through the full ring while the composition is held.
+            let pane = view.pane_for(session).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"a\r\nb\r\nc\r\nd\r\ne\r\n"));
+            (started, view.sync_ime(&frame_of(view, session), view_cx).preedit.unwrap().start_row)
+        });
+        assert_eq!(after + 5, before, "the composition stayed on a row that moved");
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#A composition ends with the owner it started under]]
+    #[gpui::test]
+    fn a_composition_ends_with_the_owner_it_started_under(cx: &mut gpui::TestAppContext) {
+        let backend = suspend_test_backend();
+        focused_test_session(&backend);
+        let window = suspend_test_window(cx, &backend);
+        let none = gpui::Modifiers::default();
+        with_view(window, cx, |view, view_cx| {
+            view.sync_ime(&FrameSnapshot::default(), view_cx);
+        });
+
+        // A dead key marks a composition; the composed character then arrives
+        // as an ordinary press, which the find field consumes.
+        with_view(window, cx, |view, view_cx| {
+            view.open_find_overlay(view_cx);
+            view.sync_ime(&FrameSnapshot::default(), view_cx);
+        });
+        mark_preedit(window, cx);
+        assert!(composing(window, cx));
+        press(window, cx, "e", none);
+        assert!(!composing(window, cx), "a press the find field consumed left the mark up");
+
+        // A dialog opening mid-composition takes the keyboard: the next paint
+        // retires the composition instead of leaving it at the shell cursor.
+        with_view(window, cx, |view, view_cx| {
+            view.close_find_overlay();
+            view.sync_ime(&FrameSnapshot::default(), view_cx);
+        });
+        mark_preedit(window, cx);
+        with_view(window, cx, |view, view_cx| {
+            // The same owner keeps its composition across paints.
+            assert!(view.sync_ime(&FrameSnapshot::default(), view_cx).preedit.is_some());
+            let close = AnyDialog::Close(CloseDialog::new(1));
+            assert!(view.open_dialog(close, ModalReply::Plain, view_cx));
+            assert!(view.sync_ime(&FrameSnapshot::default(), view_cx).preedit.is_none());
+        });
+        assert!(!composing(window, cx), "a composition outlived its owner");
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#Escape answers a modal before a Beads surface]]
+    #[gpui::test]
+    fn escape_answers_a_modal_before_a_beads_surface(cx: &mut gpui::TestAppContext) {
+        let backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let workspace = WorkspaceId::new();
+        let window = suspend_test_window(cx, &backend);
+        window
+            .update(cx, |probe, window, cx| {
+                probe.0.update(cx, |view, cx| {
+                    shared.beads_boards.lock().unwrap().hover_lane(
+                        workspace,
+                        scribe_common::protocol::BeadsIssueQueue::Done,
+                        scribe_client::beads_board::LaneHoverSource::Focus,
+                        true,
+                    );
+                    assert!(view.open_dialog(
+                        AnyDialog::Close(CloseDialog::new(1)),
+                        ModalReply::Plain,
+                        cx
+                    ));
+                    view.handle_root_key_down(
+                        &key_down("escape", gpui::Modifiers::default()),
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window.update(cx, |probe, _, cx| assert!(probe.0.read(cx).dialog.is_none())).unwrap();
+        assert!(
+            shared.beads_boards.lock().unwrap().close_any_lane_drawer(),
+            "Escape closed the drawer behind the dialog"
+        );
+    }
+
+    /// A window whose focused session is painted across an 800x600 grid band
+    /// at the window origin, the geometry the grid's pointer handlers hit-test.
+    fn pointer_test_window(
+        cx: &mut gpui::TestAppContext,
+        backend: &PreparedWindowBackend,
+    ) -> (WindowHandle<SuspendRouterProbe>, SessionId) {
+        let session = focused_test_session(backend);
+        let window = suspend_test_window(cx, backend);
+        with_view(window, cx, |view, _| {
+            let band = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+            view.geometry.grid_area.set(Some(band));
+            view.geometry.pane_bounds.insert(session, Rc::new(std::cell::Cell::new(Some(band))));
+            // Copy-on-select would reach for the host clipboard.
+            let mut config = scribe_common::config::ScribeConfig::default();
+            config.terminal.clipboard.copy_on_select = false;
+            view.config =
+                ConfigRuntime::detached(scribe_client::config::ClientConfig::from_config(config));
+        });
+        (window, session)
+    }
+
+    /// The window position at the centre of a grid cell of the test band.
+    fn cell_centre(view: &TerminalView, col: u16, row: u16) -> Point<Pixels> {
+        point(
+            px(view.font.cell_width() * (f32::from(col) + 0.5)),
+            px(view.font.line_height * (f32::from(row) + 0.5)),
+        )
+    }
+
+    fn left_press(position: Point<Pixels>) -> MouseDownEvent {
+        MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }
+    }
+
+    fn pointer_move(
+        position: Point<Pixels>,
+        pressed_button: Option<MouseButton>,
+    ) -> MouseMoveEvent {
+        MouseMoveEvent { position, pressed_button, modifiers: gpui::Modifiers::default() }
+    }
+
+    /// A left release below the test band, where the grid's own mouse-up
+    /// listener never fires.
+    fn left_release_off_the_grid() -> MouseUpEvent {
+        MouseUpEvent {
+            button: MouseButton::Left,
+            position: point(px(400.), px(700.)),
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+        }
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A selection released off the grid stops following the pointer]]
+    #[gpui::test]
+    fn a_selection_released_off_the_grid_stops_following_the_pointer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let backend = suspend_test_backend();
+        let (window, session) = pointer_test_window(cx, &backend);
+        let (dragged, after_release, after_output) = with_view(window, cx, |view, view_cx| {
+            let pane = view.pane_for(session).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"selectable text"));
+            view.press_grid(&left_press(cell_centre(view, 1, 0)), view_cx);
+            let held = Some(MouseButton::Left);
+            view.move_over_grid(&pointer_move(cell_centre(view, 5, 0), held), view_cx);
+            let dragged = pane.frame().unwrap().selection_spans.clone();
+
+            view.end_grid_gesture(&left_release_off_the_grid(), view_cx);
+            view.move_over_grid(&pointer_move(cell_centre(view, 9, 0), None), view_cx);
+            let after_release = pane.frame().unwrap().selection_spans.clone();
+
+            // The drag guard went with the gesture, so new output drops the
+            // selection instead of leaving it over cells it no longer names.
+            pane.with_terminal(|terminal| terminal.feed_output(b"\r\nmore"));
+            (dragged, after_release, pane.frame().unwrap().selection_spans.clone())
+        });
+        assert_eq!(dragged, [SelectionSpan { row: 0, start_col: 1, end_col: 5 }]);
+        assert_eq!(after_release, dragged, "a bare pointer move extended the selection");
+        assert!(after_output.is_empty(), "the selection drag guard stayed set");
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A forwarded press released off the grid is paired]]
+    #[gpui::test]
+    fn a_forwarded_press_released_off_the_grid_is_paired(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let (window, session) = pointer_test_window(cx, &backend);
+        with_view(window, cx, |view, view_cx| {
+            let pane = view.pane_for(session).unwrap();
+            // Button-event tracking with SGR coordinates.
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1002h\x1b[?1006h"));
+            view.press_grid(&left_press(cell_centre(view, 3, 2)), view_cx);
+            view.end_grid_gesture(&left_release_off_the_grid(), view_cx);
+            view.move_over_grid(&pointer_move(cell_centre(view, 7, 2), None), view_cx);
+            assert!(view.pointer.reported.held.is_empty());
+        });
+        // One press and its release at the same cell, and no drag report for
+        // the bare move that follows.
+        assert_eq!(
+            drain_key_input(&mut backend),
+            [b"\x1b[<0;4;3M".to_vec(), b"\x1b[<0;4;3m".to_vec()]
+        );
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A release off the grid ends every chrome gesture]]
+    #[gpui::test]
+    fn a_release_off_the_grid_ends_every_chrome_gesture(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let (window, session) = pointer_test_window(cx, &backend);
+        let divider = DividerDrag {
+            first_pane: PaneId::from_raw(1),
+            second_pane: PaneId::from_raw(2),
+            direction: SplitDirection::Horizontal,
+            parent_extent: 800.0,
+            parent_origin: 0.0,
+        };
+        let region_divider = WorkspaceDividerDrag {
+            first_workspace: WorkspaceId::new(),
+            second_workspace: WorkspaceId::new(),
+            direction: SplitDirection::Horizontal,
+            parent_extent: 800.0,
+            parent_origin: 0.0,
+        };
+        with_view(window, cx, |view, view_cx| {
+            for gesture in [
+                GridDrag::PaneDivider(divider),
+                GridDrag::WorkspaceDivider(region_divider),
+                GridDrag::ScrollbarThumb(session),
+                GridDrag::JumpButton(session),
+                GridDrag::Link,
+            ] {
+                view.pointer.drag = gesture;
+                view.end_grid_gesture(&left_release_off_the_grid(), view_cx);
+                assert!(matches!(view.pointer.drag, GridDrag::Idle));
+                let over_grid = cell_centre(view, 9, 9);
+                assert!(!view.drag_divider(over_grid, view_cx), "a divider drag stayed armed");
+                assert!(!view.drag_scrollbar(over_grid, view_cx), "a thumb drag stayed armed");
+            }
+        });
+        assert!(drain_key_input(&mut backend).is_empty(), "a chrome release reached the PTY");
+    }
+
+    /// The grid's release listener beside a child that stops the left press
+    /// and release it is given, the way the find box and the Beads lane
+    /// controls do. The child covers the top-left 300x100 of the window.
+    struct ReleaseSwallowProbe(Entity<TerminalView>);
+
+    impl Render for ReleaseSwallowProbe {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let listener = self.0.update(cx, |_, view_cx| TerminalView::gesture_end_probe(view_cx));
+            let swallow = div()
+                .absolute()
+                .left(px(0.))
+                .top(px(0.))
+                .w(px(300.))
+                .h(px(100.))
+                .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+                .on_mouse_up(MouseButton::Left, |_, _, app| app.stop_propagation());
+            div().size_full().child(listener).child(swallow)
+        }
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A release a child swallows still ends the gesture]]
+    #[gpui::test]
+    fn a_release_a_child_swallows_still_ends_the_gesture(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let session = focused_test_session(&backend);
+        let window = cx.update(|app| {
+            app.open_window(WindowOptions::default(), |window, app| {
+                let view = test_terminal_view(&backend, window, app);
+                app.new(|_| ReleaseSwallowProbe(view))
+            })
+            .unwrap()
+        });
+        let over_the_child = point(px(40.), px(40.));
+        // A selection drag and a left press forwarded to the application.
+        window
+            .update(cx, |probe, _, app| {
+                probe.0.update(app, |view, _| {
+                    let band = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+                    view.geometry
+                        .pane_bounds
+                        .insert(session, Rc::new(std::cell::Cell::new(Some(band))));
+                    let pane = view.pane_for(session).unwrap();
+                    pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1002h\x1b[?1006h"));
+                    assert!(view.forward_mouse_press(&left_press(over_the_child)));
+                    view.pointer.drag = GridDrag::Selecting;
+                });
+            })
+            .unwrap();
+        cx.update_window(window.into(), |_, window, app| window.draw(app).clear()).unwrap();
+        assert_eq!(drain_key_input(&mut backend).len(), 1, "the press was forwarded");
+
+        // The real dispatch: the child stops the release in the bubble phase.
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_mouse_up(over_the_child, MouseButton::Left, gpui::Modifiers::default());
+        window
+            .update(cx, |probe, _, app| {
+                let view = probe.0.read(app);
+                assert!(matches!(view.pointer.drag, GridDrag::Idle), "the drag stayed armed");
+                assert!(view.pointer.reported.held.is_empty(), "the button stayed reported");
+            })
+            .unwrap();
+        let sent = drain_key_input(&mut backend);
+        assert_eq!(sent.len(), 1, "the application got exactly its release: {sent:?}");
+        assert!(sent[0].ends_with(b"m"), "an SGR release ends in `m`: {sent:?}");
+    }
+
+    fn button_press(button: MouseButton, position: Point<Pixels>) -> MouseDownEvent {
+        MouseDownEvent { button, ..left_press(position) }
+    }
+
+    fn button_release(button: MouseButton, position: Point<Pixels>) -> MouseUpEvent {
+        MouseUpEvent { button, position, modifiers: gpui::Modifiers::default(), click_count: 1 }
+    }
+
+    /// A pointer test window whose application tracks button events and drags
+    /// with SGR coordinates.
+    fn mouse_tracking_window(
+        cx: &mut gpui::TestAppContext,
+        backend: &PreparedWindowBackend,
+    ) -> (WindowHandle<SuspendRouterProbe>, SessionId) {
+        let (window, session) = pointer_test_window(cx, backend);
+        with_view(window, cx, |view, _| {
+            let pane = view.pane_for(session).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1002h\x1b[?1006h"));
+        });
+        (window, session)
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#Each forwarded button gets its own release]]
+    #[gpui::test]
+    fn each_forwarded_button_gets_its_own_release(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let (window, _) = mouse_tracking_window(cx, &backend);
+        with_view(window, cx, |view, view_cx| {
+            let cell = cell_centre(view, 3, 2);
+            let off_grid = left_release_off_the_grid().position;
+            // A right press is forwarded and comes up over the status bar. A
+            // left release in between belongs to no forwarded press.
+            assert!(view.forward_mouse_press(&button_press(MouseButton::Right, cell)));
+            view.end_grid_gesture(&left_release_off_the_grid(), view_cx);
+            view.end_grid_gesture(&button_release(MouseButton::Right, off_grid), view_cx);
+        });
+        assert_eq!(
+            drain_key_input(&mut backend),
+            [b"\x1b[<2;4;3M".to_vec(), b"\x1b[<2;4;3m".to_vec()]
+        );
+
+        with_view(window, cx, |view, view_cx| {
+            let cell = cell_centre(view, 3, 2);
+            // A middle click during a left hold leaves the left button held:
+            // the drag that follows is still a left drag, and it still ends.
+            view.press_grid(&left_press(cell), view_cx);
+            assert!(view.forward_mouse_press(&button_press(MouseButton::Middle, cell)));
+            view.end_grid_gesture(&button_release(MouseButton::Middle, cell), view_cx);
+            let held = Some(MouseButton::Left);
+            view.move_over_grid(&pointer_move(cell_centre(view, 5, 2), held), view_cx);
+            view.end_grid_gesture(
+                &button_release(MouseButton::Left, cell_centre(view, 5, 2)),
+                view_cx,
+            );
+        });
+        assert_eq!(
+            drain_key_input(&mut backend),
+            [
+                b"\x1b[<0;4;3M".to_vec(),
+                b"\x1b[<1;4;3M".to_vec(),
+                b"\x1b[<1;4;3m".to_vec(),
+                b"\x1b[<32;6;3M".to_vec(),
+                b"\x1b[<0;6;3m".to_vec(),
+            ]
+        );
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A forwarded release goes to the pane that got the press]]
+    #[gpui::test]
+    fn a_forwarded_release_goes_to_the_pane_that_got_the_press(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let (window, pressed_in) = mouse_tracking_window(cx, &backend);
+        let other = SessionId::new();
+        with_view(window, cx, |view, view_cx| {
+            // A second pane to the right, whose application also tracks the mouse.
+            let beside = Bounds::new(point(px(800.), px(0.)), size(px(800.), px(600.)));
+            view.geometry.pane_bounds.insert(other, Rc::new(std::cell::Cell::new(Some(beside))));
+            let pane = view.pane_for(other).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1002h\x1b[?1006h"));
+
+            view.press_grid(&left_press(cell_centre(view, 3, 2)), view_cx);
+            // A focus chord moves the focus while the button is held.
+            shared.focus.set_focused(Some(other));
+            let in_the_other = point(px(900.), px(300.));
+            view.move_over_grid(&pointer_move(in_the_other, Some(MouseButton::Left)), view_cx);
+            view.end_grid_gesture(&button_release(MouseButton::Left, in_the_other), view_cx);
+        });
+        let sent: Vec<_> = drain_outbound(&mut backend)
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::KeyInput { session_id, data, .. } => Some((session_id, data)),
+                _ => None,
+            })
+            .collect();
+        // The other pane sees neither a drag nor a release for a press it never
+        // got; the first pane gets its release at the cell it last heard of.
+        assert_eq!(
+            sent,
+            [(pressed_in, b"\x1b[<0;4;3M".to_vec()), (pressed_in, b"\x1b[<0;4;3m".to_vec())]
+        );
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A forwarded release goes to the pane that got the press]]
+    #[gpui::test]
+    fn another_panes_motion_does_not_move_a_forwarded_release(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let (window, pressed_in) = mouse_tracking_window(cx, &backend);
+        let other = SessionId::new();
+        with_view(window, cx, |view, view_cx| {
+            // A second pane to the right whose application reports every motion.
+            let beside = Bounds::new(point(px(800.), px(0.)), size(px(800.), px(600.)));
+            view.geometry.pane_bounds.insert(other, Rc::new(std::cell::Cell::new(Some(beside))));
+            let pane = view.pane_for(other).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1003h\x1b[?1006h"));
+
+            view.press_grid(&left_press(cell_centre(view, 3, 2)), view_cx);
+            shared.focus.set_focused(Some(other));
+            // Motion over the other pane is reported to it, at its own cells.
+            let in_the_other = point(px(1200.), px(300.));
+            view.move_over_grid(&pointer_move(in_the_other, Some(MouseButton::Left)), view_cx);
+            view.end_grid_gesture(&button_release(MouseButton::Left, in_the_other), view_cx);
+        });
+        let sent: Vec<_> = drain_outbound(&mut backend)
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::KeyInput { session_id, data, .. } => Some((session_id, data)),
+                _ => None,
+            })
+            .collect();
+        let [(first, press), (second, motion), (third, release)] = sent.as_slice() else {
+            panic!("a press, a motion and a release: {sent:?}");
+        };
+        assert_eq!((*first, press.as_slice()), (pressed_in, b"\x1b[<0;4;3M".as_slice()));
+        // The other pane's motion carries no button: none is held there.
+        assert_eq!(*second, other);
+        assert!(motion.starts_with(b"\x1b[<35;"), "a button-free motion report: {motion:?}");
+        // The release goes back to the first pane at the cell it last heard
+        // of, not at a cell of the other pane's grid.
+        assert_eq!((*third, release.as_slice()), (pressed_in, b"\x1b[<0;4;3m".as_slice()));
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A lost release ends the gesture on the next bare move]]
+    #[gpui::test]
+    fn a_lost_release_ends_the_gesture_on_the_next_bare_move(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let (window, session) = mouse_tracking_window(cx, &backend);
+        with_view(window, cx, |view, view_cx| {
+            // A forwarded press whose button-up never arrives.
+            view.press_grid(&left_press(cell_centre(view, 3, 2)), view_cx);
+            view.move_over_grid(&pointer_move(cell_centre(view, 7, 2), None), view_cx);
+            assert!(view.pointer.reported.held.is_empty());
+            // And one the window loses the pointer under.
+            view.press_grid(&left_press(cell_centre(view, 3, 2)), view_cx);
+            view.update_window_activation(false, view_cx);
+            assert!(view.pointer.reported.held.is_empty());
+        });
+        assert_eq!(
+            drain_key_input(&mut backend),
+            [
+                b"\x1b[<0;4;3M".to_vec(),
+                b"\x1b[<0;4;3m".to_vec(),
+                b"\x1b[<0;4;3M".to_vec(),
+                b"\x1b[<0;4;3m".to_vec(),
+            ]
+        );
+
+        // A selection drag with a lost release stops following the pointer.
+        let (before, after) = with_view(window, cx, |view, view_cx| {
+            let pane = view.pane_for(session).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1002l selectable text"));
+            view.press_grid(&left_press(cell_centre(view, 1, 0)), view_cx);
+            let held = Some(MouseButton::Left);
+            view.move_over_grid(&pointer_move(cell_centre(view, 5, 0), held), view_cx);
+            let before = pane.frame().unwrap().selection_spans.clone();
+            view.move_over_grid(&pointer_move(cell_centre(view, 9, 0), None), view_cx);
+            assert!(matches!(view.pointer.drag, GridDrag::Idle));
+            (before, pane.frame().unwrap().selection_spans.clone())
+        });
+        assert_eq!(before, [SelectionSpan { row: 0, start_col: 1, end_col: 5 }]);
+        assert_eq!(after, before, "a bare pointer move extended the selection");
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A second button clicked during a hold does not end it]]
+    #[gpui::test]
+    fn a_second_button_clicked_during_a_hold_does_not_end_it(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let (window, session) = mouse_tracking_window(cx, &backend);
+        with_view(window, cx, |view, view_cx| {
+            let cell = cell_centre(view, 3, 2);
+            // Left is forwarded and held; Middle is clicked. On Wayland every
+            // later motion reports no pressed button, though Left is down.
+            view.press_grid(&left_press(cell), view_cx);
+            assert!(view.forward_mouse_press(&button_press(MouseButton::Middle, cell)));
+            view.end_grid_gesture(&button_release(MouseButton::Middle, cell), view_cx);
+            view.move_over_grid(&pointer_move(cell_centre(view, 5, 2), None), view_cx);
+            assert_eq!(view.pointer.reported.held, [MouseButton::Left]);
+            view.end_grid_gesture(
+                &button_release(MouseButton::Left, cell_centre(view, 5, 2)),
+                view_cx,
+            );
+        });
+        // The drag goes on as a left drag and ends with the real release.
+        assert_eq!(
+            drain_key_input(&mut backend),
+            [
+                b"\x1b[<0;4;3M".to_vec(),
+                b"\x1b[<1;4;3M".to_vec(),
+                b"\x1b[<1;4;3m".to_vec(),
+                b"\x1b[<32;6;3M".to_vec(),
+                b"\x1b[<0;6;3m".to_vec(),
+            ]
+        );
+
+        // A selection drag likewise survives a right click made during it.
+        let (extended, ended) = with_view(window, cx, |view, view_cx| {
+            let pane = view.pane_for(session).unwrap();
+            pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1002l selectable text"));
+            view.press_grid(&left_press(cell_centre(view, 1, 0)), view_cx);
+            let off_grid = left_release_off_the_grid().position;
+            view.end_grid_gesture(&button_release(MouseButton::Right, off_grid), view_cx);
+            view.move_over_grid(&pointer_move(cell_centre(view, 5, 0), None), view_cx);
+            let extended = pane.frame().unwrap().selection_spans.clone();
+            view.end_grid_gesture(
+                &button_release(MouseButton::Left, cell_centre(view, 5, 0)),
+                view_cx,
+            );
+            // With nothing held, a lost release is detected again.
+            assert!(!view.pointer.release_while_held);
+            (extended, matches!(view.pointer.drag, GridDrag::Idle))
+        });
+        assert_eq!(extended, [SelectionSpan { row: 0, start_col: 1, end_col: 5 }]);
+        assert!(ended);
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A release with no forwarded press is not reported]]
+    #[gpui::test]
+    fn a_release_with_no_forwarded_press_is_not_reported(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let (window, _) = mouse_tracking_window(cx, &backend);
+        with_view(window, cx, |view, view_cx| {
+            let cell = cell_centre(view, 3, 2);
+            // The release of a click that only focused the pane: nothing was
+            // forwarded for it, so nothing is released.
+            view.end_grid_gesture(&button_release(MouseButton::Left, cell), view_cx);
+
+            // Shift takes the pointer back for a selection. Letting Shift go
+            // before the button does not turn its release into a report.
+            let shift = gpui::Modifiers { shift: true, ..Default::default() };
+            view.press_grid(&MouseDownEvent { modifiers: shift, ..left_press(cell) }, view_cx);
+            assert!(matches!(view.pointer.drag, GridDrag::Selecting));
+            view.end_grid_gesture(&button_release(MouseButton::Left, cell), view_cx);
+            assert!(matches!(view.pointer.drag, GridDrag::Idle));
+        });
+        assert!(drain_key_input(&mut backend).is_empty(), "a release with no press was reported");
     }
 
     #[test]
@@ -22428,6 +24472,169 @@ mod tests {
         assert_eq!(remote_opening_zoom(Some("0"), Some("-2")).level(), 0);
         assert_eq!(remote_opening_zoom(Some("bad"), None).level(), 0);
         assert_eq!(remote_opening_zoom(Some("-99"), None).level(), -7);
+    }
+
+    fn drain_outbound(backend: &mut PreparedWindowBackend) -> Vec<ClientMessage> {
+        std::iter::from_fn(|| backend.ipc.out_rx.try_recv()).collect()
+    }
+
+    /// Park an agent consent prompt the way the IPC reader does and let the
+    /// foreground raise it.
+    fn raise_agent_consent(
+        cx: &mut gpui::TestAppContext,
+        backend: &PreparedWindowBackend,
+        handle: WindowHandle<SuspendRouterProbe>,
+        prompt_id: PromptId,
+    ) {
+        backend.shared.agent_prompt.lock().unwrap().parked = Some(AgentConsentDialog::new(
+            prompt_id,
+            "claude-code".to_owned(),
+            AgentCapability::ReadContent,
+            "session-1".to_owned(),
+            scribe_common::protocol::AgentPromptContext::default(),
+        ));
+        handle
+            .update(cx, |probe, _, cx| probe.0.update(cx, TerminalView::poll_agent_prompt))
+            .unwrap();
+    }
+
+    fn shows_agent_consent(view: &TerminalView, prompt_id: PromptId) -> bool {
+        matches!(
+            &view.dialog,
+            Some(OpenModal { reply: ModalReply::AgentConsent(open, _), .. }) if *open == prompt_id
+        )
+    }
+
+    // @lat: [[client#GPUI Dialogs#One modal slot]]
+    #[gpui::test]
+    fn a_new_dialog_cannot_displace_a_server_held_prompt(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let handle = suspend_test_window(cx, &backend);
+        raise_agent_consent(cx, &backend, handle, PromptId(7));
+
+        // A risky paste from a tab mirror asks for its confirmation while the
+        // consent prompt is up, and so does a server-dispatched action.
+        handle
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, cx| {
+                    assert!(shows_agent_consent(view, PromptId(7)));
+                    view.clipboard.gate.update(cx, |gate, _| gate.set_confirmation_enabled(true));
+                    view.request_paste_into("rm -rf /\nyes", Some(SessionId::new()), cx);
+                    let close = AnyDialog::Close(CloseDialog::new(1));
+                    assert!(!view.open_dialog(close, ModalReply::Plain, cx));
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // The prompt is still the one on screen, the paste is not left parked
+        // behind a confirmation nobody can see, and Escape still answers it.
+        handle
+            .update(cx, |probe, window, cx| {
+                probe.0.update(cx, |view, cx| {
+                    assert!(shows_agent_consent(view, PromptId(7)));
+                    assert!(!view.clipboard.gate.read(cx).is_parked());
+                    view.handle_root_key_down(
+                        &key_down("escape", gpui::Modifiers::default()),
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        handle.update(cx, |probe, _, cx| assert!(probe.0.read(cx).dialog.is_none())).unwrap();
+        let sent = drain_outbound(&mut backend);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [ClientMessage::AgentPromptResponse {
+                    prompt_id: PromptId(7),
+                    decision: ClipboardDecision::DenyOnce,
+                }]
+            ),
+            "only the consent answer may reach the wire, got {sent:?}"
+        );
+    }
+
+    // @lat: [[client#GPUI Dialogs#One modal slot]]
+    #[gpui::test]
+    fn a_confirmed_paste_reaches_the_session_it_was_confirmed_for(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let (confirmed_for, other) = (SessionId::new(), SessionId::new());
+        backend.sink.set_session_controls([], HashMap::from([(confirmed_for, 1), (other, 1)]));
+        let handle = suspend_test_window(cx, &backend);
+
+        handle
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, cx| {
+                    view.clipboard.gate.update(cx, |gate, _| gate.set_confirmation_enabled(true));
+                    view.request_paste_into("danger\ncmd", Some(confirmed_for), cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        // A harmless paste for another session goes straight through while the
+        // confirmation is up; then the user confirms (Tab to Paste, Enter).
+        handle
+            .update(cx, |probe, window, cx| {
+                probe.0.update(cx, |view, cx| {
+                    assert!(matches!(
+                        &view.dialog,
+                        Some(OpenModal { reply: ModalReply::Paste, .. })
+                    ));
+                    view.request_paste_into("echo hello", Some(other), cx);
+                    for key in ["tab", "enter"] {
+                        view.handle_root_key_down(
+                            &key_down(key, gpui::Modifiers::default()),
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let pastes: Vec<(SessionId, String)> = drain_outbound(&mut backend)
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::PasteInput { session_id, text, .. } => Some((session_id, text)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pastes,
+            vec![(other, "echo hello".to_owned()), (confirmed_for, "danger\ncmd".to_owned())]
+        );
+    }
+
+    // @lat: [[client#GPUI Dialogs#One modal slot]]
+    #[gpui::test]
+    fn a_withdrawal_closes_only_the_modal_that_shows_its_prompt(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let handle = suspend_test_window(cx, &backend);
+        raise_agent_consent(cx, &backend, handle, PromptId(7));
+
+        handle
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, cx| {
+                    view.close_withdrawn_agent_prompt(PromptId(8), cx);
+                    assert!(shows_agent_consent(view, PromptId(7)), "another id closes nothing");
+                    view.close_withdrawn_agent_prompt(PromptId(7), cx);
+                    assert!(view.dialog.is_none());
+
+                    // With a different modal up, the same withdrawal is inert.
+                    let close = AnyDialog::Close(CloseDialog::new(1));
+                    assert!(view.open_dialog(close, ModalReply::Plain, cx));
+                    view.close_withdrawn_agent_prompt(PromptId(7), cx);
+                    assert!(view.dialog.is_some());
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(drain_outbound(&mut backend).is_empty(), "a withdrawal sends no decision");
     }
 
     // @lat: [[client#Dialogs#Close Dialog]]
@@ -22453,9 +24660,10 @@ mod tests {
                             "demo:test".into(),
                             "demo".into(),
                         )),
+                        ModalReply::Plain,
                         cx,
                     );
-                    let prompt = view.dialog.clone().unwrap();
+                    let prompt = view.dialog.as_ref().unwrap().view.clone();
                     assert!(!view.request_window_close(cx));
                     assert!(view.disconnect_dialog.is_some());
                     view.handle_root_key_down(
@@ -22471,7 +24679,7 @@ mod tests {
             .update(cx, |probe, window, cx| {
                 probe.0.update(cx, |view, cx| {
                     assert!(view.disconnect_dialog.is_none());
-                    assert_eq!(view.dialog.as_ref(), Some(&prompt));
+                    assert_eq!(view.dialog.as_ref().map(|open| &open.view), Some(&prompt));
                     assert!(!view.request_window_close(cx));
                     for key in ["tab", "enter"] {
                         view.handle_root_key_down(
@@ -22505,6 +24713,7 @@ mod tests {
                 workspace_id: workspace,
                 shell_name: "bash".into(),
                 ai_launch_origin: None,
+                create_launch_id: None,
             },
             &ctx,
             &mut registry,
@@ -22513,12 +24722,18 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(ctx.ai_launch_origin.lock().unwrap().get(&session), Some(&true));
+        assert_eq!(ctx.shared.ai_launch_origin.lock().unwrap().get(&session), Some(&true));
         launch.ai_launch = None;
         ctx.sink.create_session(launch).unwrap();
         // An attach acknowledgement cannot steal the next create's plain-shell intent.
-        open_created_tab(&ctx, session, workspace, "bash".into(), None).unwrap();
-        assert_eq!(ctx.ai_launch_origin.lock().unwrap().get(&session), Some(&true));
+        let echo = CreatedSession {
+            session_id: session,
+            workspace_id: workspace,
+            shell_name: "bash".into(),
+            ai_launch_origin: None,
+        };
+        open_created_tab(&ctx, echo, None).unwrap();
+        assert_eq!(ctx.shared.ai_launch_origin.lock().unwrap().get(&session), Some(&true));
         assert!(matches!(
             ctx.sink.claim_pending_create(),
             Some((PendingCreate::Tab(_), Some(false)))
@@ -22529,21 +24744,21 @@ mod tests {
         {
             info.ai_launch_origin = wire;
             on_session_list(&ctx, &mut registry, &[info.clone()], &[], false).unwrap();
-            assert_eq!(ctx.ai_launch_origin.lock().unwrap().get(&session), Some(&retained));
+            assert_eq!(ctx.shared.ai_launch_origin.lock().unwrap().get(&session), Some(&retained));
         }
         on_ai_message(&ctx, ServerMessage::AiStateCleared { session_id: session });
-        assert_eq!(ctx.ai_launch_origin.lock().unwrap().get(&session), Some(&true));
+        assert_eq!(ctx.shared.ai_launch_origin.lock().unwrap().get(&session), Some(&true));
         on_session_exited(&ctx, &mut registry, session, Some(session)).unwrap();
-        assert!(!ctx.ai_launch_origin.lock().unwrap().contains_key(&session));
-        ctx.ai_launch_origin.lock().unwrap().insert(session, true);
+        assert!(!ctx.shared.ai_launch_origin.lock().unwrap().contains_key(&session));
+        ctx.shared.ai_launch_origin.lock().unwrap().insert(session, true);
         on_session_list(&ctx, &mut registry, &[], &[], false).unwrap();
-        assert!(ctx.ai_launch_origin.lock().unwrap().is_empty());
+        assert!(ctx.shared.ai_launch_origin.lock().unwrap().is_empty());
         info.ai_launch_origin = None;
         info.ai_provider_hint = Some(AiProvider::Pi);
         info.make_pi_provider_compatible(false);
         on_session_list(&ctx, &mut registry, &[info], &[], true).unwrap();
         assert!(
-            ctx.ai_launch_origin.lock().unwrap().is_empty(),
+            ctx.shared.ai_launch_origin.lock().unwrap().is_empty(),
             "observed or compatibility Pi is not launch authority"
         );
         while backend.ipc.out_rx.try_recv().is_some() {}
@@ -22576,7 +24791,7 @@ mod tests {
         assert!(matches!(backend.ipc.out_rx.try_recv(), Some(ClientMessage::CreateSession { .. })));
         runtime
             .block_on(dispatch_server_message(
-                ServerMessage::Error { message: "create refused".into() },
+                ServerMessage::Error { message: "create refused".into(), create_launch_id: None },
                 &ctx,
                 &mut registry,
                 None,
@@ -22600,6 +24815,7 @@ mod tests {
                         workspace_id: workspace,
                         shell_name: "bash".into(),
                         ai_launch_origin: None,
+                        create_launch_id: None,
                     },
                     &ctx,
                     &mut registry,
@@ -22615,7 +24831,7 @@ mod tests {
                 assert!(matches!(backend.ipc.out_rx.try_recv(), Some(ClientMessage::KeyInput { session_id, data, .. }) if session_id == session && data == b"\x1a"), "uncertain origin must retain native Ctrl+Z");
             })).unwrap();
             assert_eq!(
-                ctx.ai_launch_origin.lock().unwrap().get(&session),
+                ctx.shared.ai_launch_origin.lock().unwrap().get(&session),
                 None,
                 "neither true nor false can come from an ambiguous claim"
             );
@@ -22634,6 +24850,1744 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         assert_rejected_create_origin(cx, false);
+    }
+
+    /// One reader-side create exchange, with the helpers the correlation tests
+    /// share: `named` is a server that echoes each request's launch id.
+    struct CreateExchange {
+        backend: PreparedWindowBackend,
+        ctx: ReaderCtx,
+        registry: session_lifecycle::SessionRegistry,
+        workspace: WorkspaceId,
+    }
+
+    impl CreateExchange {
+        fn new() -> Self {
+            let backend = suspend_test_backend();
+            let ctx = reader_ctx(&backend.ipc, false);
+            Self {
+                backend,
+                ctx,
+                registry: session_lifecycle::SessionRegistry::new(),
+                workspace: WorkspaceId::new(),
+            }
+        }
+
+        fn launch(&self, launch_id: &str) -> SessionLaunch {
+            SessionLaunch {
+                launch_id: launch_id.into(),
+                ..suspend_test_launch(self.workspace, false)
+            }
+        }
+
+        async fn dispatch(&mut self, message: ServerMessage) {
+            dispatch_server_message(message, &self.ctx, &mut self.registry, None, false)
+                .await
+                .unwrap();
+        }
+
+        async fn refuse(&mut self, create_launch_id: Option<&str>) {
+            self.dispatch(ServerMessage::Error {
+                message: "failed to create session".into(),
+                create_launch_id: create_launch_id.map(str::to_owned),
+            })
+            .await;
+        }
+
+        async fn answer(&mut self, create_launch_id: Option<&str>) -> SessionId {
+            let session_id = SessionId::new();
+            self.dispatch(ServerMessage::SessionCreated {
+                session_id,
+                workspace_id: self.workspace,
+                shell_name: "bash".into(),
+                ai_launch_origin: None,
+                create_launch_id: create_launch_id.map(str::to_owned),
+            })
+            .await;
+            session_id
+        }
+
+        /// Whether the strip shows `session_id` as a tab of its own.
+        fn is_strip_tab(&self, session_id: SessionId) -> bool {
+            let tabs = self.ctx.shared.tabs.lock().unwrap();
+            tabs.entries().any(|tab| tab.session_id == session_id)
+        }
+
+        /// Whether `session_id` is filed as a pane inside a tab.
+        fn is_pane(&self, session_id: SessionId) -> bool {
+            let tabs = self.ctx.shared.tabs.lock().unwrap();
+            tabs.workspace_of(session_id).is_some()
+                && tabs.entries().all(|tab| tab.session_id != session_id)
+        }
+
+        /// Every action completion queued so far, in order.
+        fn completions(&mut self) -> Vec<(u64, AgentActionOutcome, Option<SessionId>)> {
+            drain_outbound(&mut self.backend)
+                .into_iter()
+                .filter_map(|message| match message {
+                    ClientMessage::ActionCompleted {
+                        correlation_id,
+                        outcome,
+                        created_session_id,
+                    } => Some((correlation_id, outcome, created_session_id)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[tokio::test]
+    async fn a_refused_tab_create_does_not_turn_the_next_split_into_a_tab() {
+        let mut exchange = CreateExchange::new();
+        let sink = exchange.ctx.sink.clone();
+        sink.create_session_for_action(exchange.launch("refused-tab"), sink.action_completion(11))
+            .unwrap();
+        exchange.refuse(Some("refused-tab")).await;
+        sink.create_pane_session_for_action(exchange.launch("split"), sink.action_completion(12))
+            .unwrap();
+        let split = exchange.answer(Some("split")).await;
+
+        assert!(exchange.is_pane(split), "the split's answer was filed as a strip tab");
+        assert_eq!(
+            exchange.completions(),
+            vec![
+                (11, AgentActionOutcome::Failed, None),
+                (12, AgentActionOutcome::Completed, Some(split)),
+            ]
+        );
+        assert_eq!(sink.take_refused_creates(), vec!["refused-tab".to_owned()]);
+        assert!(sink.claim_pending_create().is_none(), "nothing is left to shift a later answer");
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[tokio::test]
+    async fn a_refused_split_does_not_turn_the_next_tab_into_a_pane() {
+        let mut exchange = CreateExchange::new();
+        let sink = exchange.ctx.sink.clone();
+        sink.create_pane_session(exchange.launch("refused-split")).unwrap();
+        exchange.refuse(Some("refused-split")).await;
+        sink.create_session(exchange.launch("tab")).unwrap();
+        // A refusal that names its request leaves the origin fallback trusted.
+        let tab = exchange.answer(Some("tab")).await;
+
+        assert!(exchange.is_strip_tab(tab), "the tab's answer was filed as a pane");
+        assert_eq!(exchange.ctx.shared.ai_launch_origin.lock().unwrap().get(&tab), Some(&false));
+        assert!(sink.claim_pending_create().is_none());
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[tokio::test]
+    async fn an_unanswered_create_does_not_shift_a_named_answer() {
+        let mut exchange = CreateExchange::new();
+        let sink = exchange.ctx.sink.clone();
+        // Written, then lost with its connection: no answer and no refusal.
+        sink.create_session_for_action(exchange.launch("lost-tab"), sink.action_completion(31))
+            .unwrap();
+        sink.invalidate_pending_create_origin();
+        sink.create_pane_session_for_action(exchange.launch("split"), sink.action_completion(32))
+            .unwrap();
+        let split = exchange.answer(Some("split")).await;
+
+        assert!(exchange.is_pane(split));
+        assert_eq!(
+            exchange.completions(),
+            vec![(32, AgentActionOutcome::Completed, Some(split))],
+            "the lost create's action must not be completed by someone else's session"
+        );
+        assert_eq!(
+            exchange.ctx.shared.ai_launch_origin.lock().unwrap().get(&split),
+            Some(&false),
+            "a named answer proves its own origin"
+        );
+        // The lost request is an inert leftover, still there for its own answer.
+        assert!(matches!(sink.claim_named_create("lost-tab"), Some((PendingCreate::Tab(_), _))));
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[tokio::test]
+    async fn an_answer_naming_nothing_still_claims_the_oldest_request() {
+        // An older server: neither the refusal nor the answer says which
+        // request it is about, so arrival order is all there is.
+        let mut exchange = CreateExchange::new();
+        let sink = exchange.ctx.sink.clone();
+        sink.create_session_for_action(exchange.launch("first"), sink.action_completion(21))
+            .unwrap();
+        exchange.refuse(None).await;
+        sink.create_pane_session_for_action(exchange.launch("second"), sink.action_completion(22))
+            .unwrap();
+        let session = exchange.answer(None).await;
+
+        assert!(exchange.is_strip_tab(session), "the oldest request was a tab");
+        assert_eq!(
+            exchange.completions(),
+            vec![(21, AgentActionOutcome::Completed, Some(session))]
+        );
+        assert!(!exchange.ctx.shared.ai_launch_origin.lock().unwrap().contains_key(&session));
+        assert!(sink.take_refused_creates().is_empty());
+        assert!(matches!(sink.claim_pending_create(), Some((PendingCreate::Pane(_), None))));
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[tokio::test]
+    async fn a_named_answer_claims_its_request_after_a_list_named_the_session() {
+        let mut exchange = CreateExchange::new();
+        let sink = exchange.ctx.sink.clone();
+        let workspace = exchange.workspace;
+        sink.create_session_for_action(exchange.launch("tab"), sink.action_completion(41)).unwrap();
+        sink.create_pane_session_for_action(exchange.launch("split"), sink.action_completion(42))
+            .unwrap();
+        // A list broadcast for some other reason overtakes both answers.
+        let (tab, split) = (SessionId::new(), SessionId::new());
+        let listed = [topology_session(tab, workspace), topology_session(split, workspace)];
+        on_session_list(&exchange.ctx, &mut exchange.registry, &listed, &[], false).unwrap();
+        for (session_id, launch_id) in [(tab, "tab"), (split, "split")] {
+            exchange
+                .dispatch(ServerMessage::SessionCreated {
+                    session_id,
+                    workspace_id: workspace,
+                    shell_name: "bash".into(),
+                    ai_launch_origin: None,
+                    create_launch_id: Some(launch_id.into()),
+                })
+                .await;
+        }
+
+        assert!(exchange.is_strip_tab(tab));
+        assert!(exchange.is_pane(split), "the list filed the split as a tab and it stayed one");
+        assert_eq!(
+            exchange.completions(),
+            vec![
+                (41, AgentActionOutcome::Completed, Some(tab)),
+                (42, AgentActionOutcome::Completed, Some(split)),
+            ]
+        );
+        assert!(sink.claim_pending_create().is_none());
+    }
+
+    /// Frames a newer server could send: a type this build has no name for,
+    /// and a type it knows whose body it cannot read.
+    #[derive(serde::Serialize)]
+    #[serde(tag = "type")]
+    enum NewerServer {
+        FromTheFuture { detail: String },
+        SessionCreated { session_id: u8 },
+    }
+
+    async fn framed<T: serde::Serialize>(messages: &[T]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for message in messages {
+            write_message(&mut bytes, message).await.unwrap();
+        }
+        bytes
+    }
+
+    /// A `Welcome` that assigns `window_id` and negotiates nothing.
+    fn test_welcome(window_id: WindowId) -> ServerMessage {
+        test_welcome_granting(window_id, false)
+    }
+
+    /// A `Welcome` that answers `granted` for each of the four capabilities
+    /// that gate what this client sends, and negotiates nothing else.
+    fn test_welcome_granting(window_id: WindowId, granted: bool) -> ServerMessage {
+        let mut welcome = ServerMessage::bare_welcome(window_id);
+        if let ServerMessage::Welcome {
+            clipboard_gating,
+            pi_provider,
+            workspace_transfer,
+            workspace_move,
+            tab_transfer,
+            ..
+        } = &mut welcome
+        {
+            *clipboard_gating = true;
+            *pi_provider = granted;
+            *workspace_transfer = granted;
+            *workspace_move = granted;
+            *tab_transfer = granted;
+        }
+        welcome
+    }
+
+    fn from_the_future() -> NewerServer {
+        NewerServer::FromTheFuture { detail: "a notice added after this build".into() }
+    }
+
+    // @lat: [[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]
+    #[tokio::test]
+    async fn the_reader_skips_a_message_type_it_has_no_name_for() {
+        let skipped_before = UNDECODABLE_SERVER_FRAMES.load(Ordering::Relaxed);
+        let mut bytes = framed(&[from_the_future(), from_the_future()]).await;
+        bytes.extend(framed(&[ServerMessage::QuitRequested]).await);
+        let mut stream = bytes.as_slice();
+
+        assert!(matches!(
+            next_server_message(&mut stream, false).await,
+            Ok(ServerMessage::QuitRequested)
+        ));
+        assert!(stream.is_empty(), "the skipped frames were consumed whole");
+        assert!(UNDECODABLE_SERVER_FRAMES.load(Ordering::Relaxed) >= skipped_before + 2);
+    }
+
+    // @lat: [[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]
+    #[tokio::test]
+    async fn the_reader_still_ends_the_connection_on_a_frame_it_must_not_skip() {
+        // A known type with a body this build cannot read could be the answer
+        // to a pending request, so it is never dropped.
+        let bad_body = framed(&[NewerServer::SessionCreated { session_id: 7 }]).await;
+        let known = next_server_message(&mut bad_body.as_slice(), false).await.unwrap_err();
+        assert!(known.starts_with("deserialization error"), "{known}");
+
+        // Neither is a frame that carries no type at all.
+        let untagged = framed(&[7_u8]).await;
+        assert!(next_server_message(&mut untagged.as_slice(), false).await.is_err());
+
+        // A remote link is exact-version: nothing there is skipped.
+        let remote = framed(&[from_the_future()]).await;
+        let on_remote = next_server_message(&mut remote.as_slice(), true).await.unwrap_err();
+        assert!(on_remote.starts_with("deserialization error"), "{on_remote}");
+
+        // A cut frame is a broken stream, not an undecodable message.
+        let cut = framed(&[from_the_future()]).await;
+        assert!(next_server_message(&mut &cut[..cut.len() - 1], false).await.is_err());
+    }
+
+    // @lat: [[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]
+    #[tokio::test]
+    async fn an_idle_window_outlives_any_number_of_unknown_notices() {
+        // An idle window receives nothing this build knows between two
+        // notices from a newer server. A cap on the run length ended the
+        // connection at the 65th and the redial replayed every session, again
+        // and again. However many arrive, the next known frame is delivered.
+        let notices: Vec<NewerServer> = (0..5_000).map(|_| from_the_future()).collect();
+        let mut bytes = framed(&notices).await;
+        bytes.extend(framed(&[ServerMessage::QuitRequested]).await);
+        let mut stream = bytes.as_slice();
+
+        assert!(matches!(
+            next_server_message(&mut stream, false).await,
+            Ok(ServerMessage::QuitRequested)
+        ));
+        assert!(stream.is_empty(), "every skipped notice was consumed whole");
+    }
+
+    // @lat: [[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]
+    #[tokio::test]
+    async fn a_stream_of_garbage_still_ends_the_connection() {
+        // With no cap on skipped frames, garbage has to be stopped by what it
+        // is. A well-framed junk payload is not a tagged message.
+        let junk_payload = [0xc1_u8, 0xff, 0x00, 0x7f, 0x92];
+        let mut well_framed = u32::try_from(junk_payload.len()).unwrap().to_be_bytes().to_vec();
+        well_framed.extend(junk_payload);
+        assert!(next_server_message(&mut well_framed.as_slice(), false).await.is_err());
+
+        // Junk where a length prefix should be is an oversized frame...
+        let oversized = [0xff_u8; 64];
+        assert!(next_server_message(&mut oversized.as_slice(), false).await.is_err());
+        // ...or a frame the stream ends inside.
+        let short = [0x00_u8, 0x00, 0x10, 0x00, 0x01, 0x02];
+        assert!(next_server_message(&mut short.as_slice(), false).await.is_err());
+
+        // And none of that is forgiven for following frames that were skipped.
+        let mut after_notices = framed(&[from_the_future(), from_the_future()]).await;
+        after_notices.extend(&well_framed);
+        assert!(next_server_message(&mut after_notices.as_slice(), false).await.is_err());
+    }
+
+    // @lat: [[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]
+    #[tokio::test]
+    async fn a_connection_outlives_a_message_from_a_newer_server() {
+        let exchange = CreateExchange::new();
+        let session_id = SessionId::new();
+        let mut bytes = framed(&[from_the_future()]).await;
+        bytes.extend(
+            framed(&[ServerMessage::SessionCreated {
+                session_id,
+                workspace_id: exchange.workspace,
+                shell_name: "bash".into(),
+                ai_launch_origin: None,
+                create_launch_id: None,
+            }])
+            .await,
+        );
+        let watch = remote_connection::LinkWatch::default();
+        let ctx = reader_ctx(&exchange.backend.ipc, false);
+
+        // The stream ends after the second frame; what matters is that the
+        // reader got that far instead of stopping at the first.
+        let ended = run_reader(bytes.as_slice(), ctx, &watch, None).await;
+        assert!(ended.is_err(), "the end of the stream still ends the reader");
+        assert!(exchange.is_strip_tab(session_id), "the frame after the unknown one was dropped");
+    }
+
+    /// A cold-restart snapshot of one region holding `tabs`, each a list of
+    /// the launch ids of its panes (the first is the tab's root, the rest are
+    /// splits beside it).
+    fn replay_snapshot(workspace_id: WorkspaceId, tabs: &[&[&str]]) -> WindowRestoreState {
+        use scribe_client::restore_state::{
+            LaunchRecord, PaneSnapshot, TabSnapshot, WorkspaceLayoutSnapshot, WorkspaceSnapshot,
+        };
+        let leaf = |launch_id: &&str| PaneSnapshot::Leaf { launch_id: (*launch_id).to_owned() };
+        let tab = |panes: &&[&str]| TabSnapshot {
+            focused_launch_id: panes.first().copied().unwrap_or_default().to_owned(),
+            pane_tree: panes
+                .iter()
+                .map(leaf)
+                .reduce(|first, second| PaneSnapshot::Split {
+                    direction: scribe_common::protocol::LayoutDirection::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                })
+                .unwrap(),
+        };
+        WindowRestoreState {
+            version: 1,
+            window_id: WindowId::new(),
+            focused_workspace_id: workspace_id,
+            root: WorkspaceLayoutSnapshot::Leaf { workspace_id },
+            workspaces: vec![WorkspaceSnapshot {
+                workspace_id,
+                name: None,
+                accent_color: [0.0; 4],
+                active_tab_index: 0,
+                tabs: tabs.iter().map(tab).collect(),
+            }],
+            launches: tabs
+                .iter()
+                .flat_map(|panes| panes.iter())
+                .map(|launch_id| LaunchRecord {
+                    launch_id: (*launch_id).to_owned(),
+                    cwd: None,
+                    kind: LaunchKind::Shell,
+                    prompts: scribe_common::protocol::SessionPromptState::default(),
+                    resume: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// A window replaying a cold-restart snapshot against a server that
+    /// names its answers and its refusals.
+    struct ReplayRig {
+        runtime: tokio::runtime::Runtime,
+        exchange: CreateExchange,
+        window: WindowHandle<SuspendRouterProbe>,
+    }
+
+    impl ReplayRig {
+        fn replaying(cx: &mut gpui::TestAppContext, tabs: &[&[&str]]) -> Self {
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let mut exchange = CreateExchange::new();
+            let snapshot = replay_snapshot(exchange.workspace, tabs);
+            let window = suspend_test_window(cx, &exchange.backend);
+            exchange.ctx.shared.session_list_seen.store(true, Ordering::Release);
+            with_view(window, cx, |view, cx| start_replay(view, snapshot, cx));
+            let sent = drain_create_launch_ids(&mut exchange.backend);
+            let asked: Vec<&str> = tabs.iter().flat_map(|panes| panes.iter().copied()).collect();
+            assert_eq!(sent, asked, "the replay asks for every pane, in snapshot order");
+            Self { runtime, exchange, window }
+        }
+
+        fn answer(&mut self, launch_id: &str) -> SessionId {
+            self.runtime.block_on(self.exchange.answer(Some(launch_id)))
+        }
+
+        fn refuse(&mut self, launch_id: &str) {
+            self.runtime.block_on(self.exchange.refuse(Some(launch_id)));
+        }
+
+        /// Run reconcile passes until the layout settles, then read `view`.
+        fn settled<T>(
+            &mut self,
+            cx: &mut gpui::TestAppContext,
+            read: impl FnOnce(&mut TerminalView, &mut Context<TerminalView>) -> T,
+        ) -> T {
+            with_view(self.window, cx, |view, cx| {
+                reconcile_until_settled(view, cx);
+                read(view, cx)
+            })
+        }
+    }
+
+    /// Run `run` against the real view behind a test window.
+    fn with_view<T>(
+        window: WindowHandle<SuspendRouterProbe>,
+        cx: &mut gpui::TestAppContext,
+        run: impl FnOnce(&mut TerminalView, &mut Context<TerminalView>) -> T,
+    ) -> T {
+        window.update(cx, |probe, _, cx| probe.0.update(cx, run)).unwrap()
+    }
+
+    /// Start the cold-restart replay of `snapshot`, as the first `SessionList`
+    /// of an empty server lets a painted window do.
+    fn start_replay(
+        view: &mut TerminalView,
+        snapshot: WindowRestoreState,
+        cx: &mut Context<TerminalView>,
+    ) {
+        view.restore.claimed_window = Some(snapshot.window_id);
+        view.restore.window_id = Some(snapshot.window_id);
+        view.restore.pending = Some(snapshot);
+        view.geometry
+            .grid_area
+            .set(Some(Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)))));
+        view.replay_cold_restart(cx);
+        assert!(view.restore.replaying);
+    }
+
+    /// A reconcile pass adopts, the next re-keys and fills; three is one more
+    /// than any of these layouts needs.
+    fn reconcile_until_settled(view: &mut TerminalView, cx: &mut Context<TerminalView>) {
+        for _ in 0..3 {
+            view.reconcile_panes(cx);
+        }
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
+    #[gpui::test]
+    fn a_replay_against_a_server_that_names_nothing_still_pairs_in_arrival_order(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut rig = ReplayRig::replaying(cx, &[&["a-root", "a-split"], &["b-root"]]);
+        let answers: Vec<SessionId> =
+            (0..3).map(|_| rig.runtime.block_on(rig.exchange.answer(None))).collect();
+        let [a_root, a_split, b_root] = answers.as_slice() else { panic!("three answers") };
+
+        let (tab_a, tab_b, replaying) = rig.settled(cx, |view, cx| {
+            (
+                view.shell.close_tab_sessions(*a_root, cx),
+                view.shell.close_tab_sessions(*b_root, cx),
+                view.restore.replaying,
+            )
+        });
+        assert_eq!(tab_a, vec![*a_root, *a_split]);
+        assert_eq!(tab_b, vec![*b_root]);
+        assert!(!replaying);
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
+    #[gpui::test]
+    fn a_refused_replay_split_leaves_every_other_pane_in_its_own_tab(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // Tab A: a root and a split whose command is gone. Tab B: one root.
+        let mut rig = ReplayRig::replaying(cx, &[&["a-root", "a-split"], &["b-root"]]);
+        let a_root = rig.answer("a-root");
+        rig.refuse("a-split");
+        let b_root = rig.answer("b-root");
+
+        assert!(rig.exchange.is_strip_tab(a_root) && rig.exchange.is_strip_tab(b_root));
+        let (tab_a, tab_b, waiting, replaying) = rig.settled(cx, |view, cx| {
+            (
+                view.shell.close_tab_sessions(a_root, cx),
+                view.shell.close_tab_sessions(b_root, cx),
+                view.shell.has_pending(),
+                view.restore.replaying,
+            )
+        });
+        assert_eq!(tab_a, vec![a_root], "tab B's session was put in tab A's refused split");
+        assert_eq!(tab_b, vec![b_root], "tab B's own tree was left empty");
+        assert!(!waiting, "the refused split's pane is still waiting");
+        assert!(!replaying, "the replay never finished");
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
+    #[gpui::test]
+    fn a_refused_replay_root_hands_its_tab_to_the_surviving_split(cx: &mut gpui::TestAppContext) {
+        let mut rig = ReplayRig::replaying(cx, &[&["root", "split"], &["other"]]);
+        rig.refuse("root");
+        let split = rig.answer("split");
+        let other = rig.answer("other");
+
+        let (tab, other_tab, waiting, replaying) = rig.settled(cx, |view, cx| {
+            (
+                view.shell.close_tab_sessions(split, cx),
+                view.shell.close_tab_sessions(other, cx),
+                view.shell.has_pending(),
+                view.restore.replaying,
+            )
+        });
+        assert_eq!(tab, vec![split], "the surviving split owns the tab its root left");
+        assert!(rig.exchange.is_strip_tab(split), "the session is in a tree no strip tab reaches");
+        assert_eq!(other_tab, vec![other]);
+        assert!(!waiting && !replaying);
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
+    #[gpui::test]
+    fn a_restored_tab_refused_pane_by_pane_is_dropped_whole(cx: &mut gpui::TestAppContext) {
+        let mut rig = ReplayRig::replaying(cx, &[&["root", "split"], &["kept"]]);
+        rig.refuse("root");
+        rig.refuse("split");
+        let kept = rig.answer("kept");
+
+        let (tab, panes, waiting, replaying) = rig.settled(cx, |view, cx| {
+            (
+                view.shell.close_tab_sessions(kept, cx),
+                view.shell.pane_count(cx),
+                view.shell.has_pending(),
+                view.restore.replaying,
+            )
+        });
+        assert_eq!(tab, vec![kept]);
+        assert_eq!(panes, 1, "the refused tab left a pane behind");
+        assert!(!waiting && !replaying);
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
+    #[gpui::test]
+    fn a_refused_replay_tab_with_no_other_pane_is_dropped(cx: &mut gpui::TestAppContext) {
+        let mut rig = ReplayRig::replaying(cx, &[&["gone"], &["kept"]]);
+        rig.refuse("gone");
+        let kept = rig.answer("kept");
+
+        let (tab, panes, waiting, replaying) = rig.settled(cx, |view, cx| {
+            (
+                view.shell.close_tab_sessions(kept, cx),
+                view.shell.pane_count(cx),
+                view.shell.has_pending(),
+                view.restore.replaying,
+            )
+        });
+        assert_eq!(tab, vec![kept], "the answer took the refused tab's tree");
+        assert_eq!(panes, 1);
+        assert!(!waiting && !replaying);
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
+    #[gpui::test]
+    fn a_refused_workspace_seed_takes_its_region_and_spares_the_next_split(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut exchange = CreateExchange::new();
+        let session = SessionId::new();
+        exchange.ctx.shared.tabs.lock().unwrap().insert_active(TabEntry::new(
+            session,
+            exchange.workspace,
+            "bash".into(),
+        ));
+        exchange.ctx.shared.focus.post(AttachIntent::Show(session));
+        let window = suspend_test_window(cx, &exchange.backend);
+        with_view(window, cx, |view, cx| {
+            view.sync_tabs(cx);
+            view.reconcile_panes(cx);
+            view.split_workspace(SplitDirection::Horizontal, cx);
+            assert_eq!(view.shell.region_count(cx), 2);
+        });
+        let ids = drain_create_launch_ids(&mut exchange.backend);
+        let [seed] = ids.as_slice() else { panic!("expected the seed's create, got {ids:?}") };
+
+        // The server answers the workspace first, then refuses the seed.
+        let minted = WorkspaceId::new();
+        runtime.block_on(exchange.dispatch(ServerMessage::WorkspaceInfo {
+            workspace_id: minted,
+            name: None,
+            accent_color: "#a78bfa".into(),
+            split_direction: None,
+            project_root: None,
+        }));
+        runtime.block_on(exchange.refuse(Some(seed)));
+        // The user then splits the pane they are in.
+        with_view(window, cx, |view, cx| {
+            view.reconcile_panes(cx);
+            assert_eq!(view.shell.region_count(cx), 1, "the unseeded region stayed");
+            assert!(view.split_pane(SplitDirection::Horizontal, None, cx));
+        });
+        let sent = drain_outbound(&mut exchange.backend);
+        let closed: Vec<WorkspaceId> = sent
+            .iter()
+            .filter_map(|message| match message {
+                ClientMessage::CloseWorkspace { workspace_id } => Some(*workspace_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed, vec![minted], "the server keeps a workspace nothing will ever use");
+        let split_launch = sent
+            .into_iter()
+            .find_map(|message| match message {
+                ClientMessage::CreateSession { env_envelope_id, .. } => env_envelope_id,
+                _ => None,
+            })
+            .expect("the split asked for its session");
+        let split = runtime.block_on(exchange.answer(Some(&split_launch)));
+        let (tab, waiting) = with_view(window, cx, |view, cx| {
+            view.reconcile_panes(cx);
+            (view.shell.close_tab_sessions(session, cx), view.shell.has_pending())
+        });
+        assert_eq!(tab, vec![session, split], "the split's session went to the dead region");
+        assert!(!waiting);
+    }
+
+    /// A window with two regions: the first holds the tabs `hidden` and
+    /// `shown`, the second holds `focused` and has the window's focus.
+    struct TwoRegionFocus {
+        exchange: CreateExchange,
+        window: WindowHandle<SuspendRouterProbe>,
+        runtime: tokio::runtime::Runtime,
+        hidden: SessionId,
+        shown: SessionId,
+        focused: SessionId,
+    }
+
+    impl TwoRegionFocus {
+        fn new(cx: &mut gpui::TestAppContext) -> Self {
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let mut exchange = CreateExchange::new();
+            let [hidden, shown] = std::array::from_fn(|_| SessionId::new());
+            for session in [hidden, shown] {
+                exchange.ctx.shared.tabs.lock().unwrap().insert_active(TabEntry::new(
+                    session,
+                    exchange.workspace,
+                    "bash".into(),
+                ));
+            }
+            exchange.ctx.shared.focus.post(AttachIntent::Show(shown));
+            let window = suspend_test_window(cx, &exchange.backend);
+            with_view(window, cx, |view, cx| {
+                view.sync_tabs(cx);
+                view.reconcile_panes(cx);
+                view.split_workspace(SplitDirection::Horizontal, cx);
+            });
+            let ids = drain_create_launch_ids(&mut exchange.backend);
+            let [seed] = ids.as_slice() else { panic!("expected the seed's create, got {ids:?}") };
+            runtime.block_on(exchange.dispatch(ServerMessage::WorkspaceInfo {
+                workspace_id: WorkspaceId::new(),
+                name: None,
+                accent_color: "#a78bfa".into(),
+                split_direction: None,
+                project_root: None,
+            }));
+            let focused = runtime.block_on(exchange.answer(Some(seed)));
+            let rig = Self { exchange, window, runtime, hidden, shown, focused };
+            assert_eq!(rig.settle(cx), (Some(focused), Some(focused)), "the new region has focus");
+            rig
+        }
+
+        /// Hand the reader one message the way [`run_reader`] does: with the
+        /// focused session it reads off the shared state for that message.
+        fn receive(&mut self, message: ServerMessage) {
+            let attached = self.exchange.ctx.shared.focus.current();
+            self.runtime
+                .block_on(dispatch_server_message(
+                    message,
+                    &self.exchange.ctx,
+                    &mut self.exchange.registry,
+                    attached,
+                    false,
+                ))
+                .unwrap();
+        }
+
+        fn exit(&mut self, session_id: SessionId) {
+            self.receive(ServerMessage::SessionExited {
+                session_id,
+                exit_code: Some(0),
+                signal: None,
+            });
+        }
+
+        /// A session this window never asked for appears in `workspace_id`.
+        fn arrive(&mut self, workspace_id: WorkspaceId) -> SessionId {
+            let session_id = SessionId::new();
+            self.receive(ServerMessage::SessionCreated {
+                session_id,
+                workspace_id,
+                shell_name: "bash".into(),
+                ai_launch_origin: None,
+                create_launch_id: None,
+            });
+            session_id
+        }
+
+        /// What the reader and a key press see before the next frame.
+        fn typed_into(&self) -> Option<SessionId> {
+            self.exchange.ctx.shared.focus.current()
+        }
+
+        /// Run one reconcile pass; report the session keys reach and the
+        /// session in the pane the shell focuses.
+        fn settle(&self, cx: &mut gpui::TestAppContext) -> (Option<SessionId>, Option<SessionId>) {
+            with_view(self.window, cx, |view, cx| {
+                view.reconcile_panes(cx);
+                (view.focused_session(), view.shell.focused_session(cx))
+            })
+        }
+
+        fn shown_sessions(&self, cx: &mut gpui::TestAppContext) -> HashSet<SessionId> {
+            with_view(self.window, cx, |view, cx| view.shell.shown_sessions(cx))
+        }
+
+        /// Move pane focus to the pane showing `session_id`, as a click does.
+        fn click(&self, session_id: SessionId, cx: &mut gpui::TestAppContext) {
+            with_view(self.window, cx, |view, view_cx| {
+                let (region, pane) = view.shell.pane_for_session(session_id, view_cx).unwrap();
+                view.shell.focus_pane(region, pane, view_cx);
+                view.focus_pane_session(view_cx);
+            });
+        }
+
+        /// Split the focused pane and return the launch id its create carries.
+        fn split(&mut self, cx: &mut gpui::TestAppContext) -> String {
+            with_view(self.window, cx, |view, view_cx| {
+                assert!(view.split_pane(SplitDirection::Horizontal, None, view_cx));
+            });
+            let mut ids = drain_create_launch_ids(&mut self.exchange.backend);
+            assert_eq!(ids.len(), 1, "expected one create, got {ids:?}");
+            ids.remove(0)
+        }
+
+        fn answer(&mut self, launch_id: &str) -> SessionId {
+            self.runtime.block_on(self.exchange.answer(Some(launch_id)))
+        }
+
+        fn focused_region(&self, cx: &mut gpui::TestAppContext) -> WorkspaceId {
+            with_view(self.window, cx, |view, view_cx| view.shell.focused_workspace_id(view_cx))
+        }
+    }
+
+    #[gpui::test]
+    fn a_background_region_exit_leaves_the_focused_session_alone(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoRegionFocus::new(cx);
+        let (hidden, shown, focused) = (rig.hidden, rig.shown, rig.focused);
+
+        // The unfocused region's shown tab exits and its sibling takes over.
+        rig.exit(shown);
+        assert_eq!(rig.typed_into(), Some(focused), "the reader moved focus for a background exit");
+        assert_eq!(rig.settle(cx), (Some(focused), Some(focused)));
+        assert_eq!(rig.shown_sessions(cx), [hidden, focused].into_iter().collect());
+
+        // Its last tab exits too: the region collapses and focus still holds.
+        rig.exit(hidden);
+        assert_eq!(rig.typed_into(), Some(focused));
+        assert_eq!(rig.settle(cx), (Some(focused), Some(focused)));
+        assert_eq!(rig.shown_sessions(cx), [focused].into_iter().collect());
+        let regions = with_view(rig.window, cx, |view, cx| view.shell.region_count(cx));
+        assert_eq!(regions, 1, "a tabless region collapses");
+    }
+
+    #[gpui::test]
+    fn the_focused_regions_exit_refocuses_and_then_falls_back(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoRegionFocus::new(cx);
+        let (hidden, shown, focused) = (rig.hidden, rig.shown, rig.focused);
+
+        // The focused region's only tab exits: the reader posts a clear, so a
+        // key pressed before the next frame reaches nothing, and the view then
+        // takes up the pane that survives the region's collapse.
+        rig.exit(focused);
+        assert_eq!(rig.typed_into(), None);
+        assert_eq!(rig.settle(cx), (Some(shown), Some(shown)));
+
+        // Now the focused region's shown tab exits with a sibling behind it:
+        // the reader's attach answers at once and the view settles onto it.
+        rig.exit(shown);
+        assert_eq!(rig.typed_into(), Some(hidden), "the reader sees its own refocus");
+        assert_eq!(rig.settle(cx), (Some(hidden), Some(hidden)));
+        assert_eq!(rig.settle(cx), (Some(hidden), Some(hidden)), "nothing is re-applied");
+    }
+
+    /// A frame paints against the focus its snapshot captured from the
+    /// layout, while keystrokes follow [`SessionFocus`]. The two differ for the
+    /// frame in which the reader's attach has not been settled yet, and each
+    /// reader names the one it means.
+    #[gpui::test]
+    fn a_frame_paints_the_layouts_focus_while_keys_follow_the_focused_session(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let rig = TwoRegionFocus::new(cx);
+        let (shown, focused) = (rig.shown, rig.focused);
+        rig.exchange.ctx.shared.focus.post(AttachIntent::Show(shown));
+        with_view(rig.window, cx, |view, cx| {
+            view.pane_for(focused).unwrap().with_terminal(|terminal| terminal.feed_output(b"abc"));
+            let frame = view.capture_pane_frames(cx);
+            assert_eq!(frame.focused, Some(focused), "the frame follows the focus ring");
+            assert_eq!(view.focused_session(), Some(shown), "keys follow the reader's attach");
+            let ime = view.sync_ime(&frame, cx);
+            assert_eq!(ime.placement.map(|cursor| cursor.col), Some(3));
+            assert_eq!(view.pane_frame(shown).map(|live| live.cursor.col), Some(0));
+        });
+    }
+
+    /// A replay's answers arrive in snapshot order and each one opens its tab
+    /// on top, so the last tab ended up shown whatever the snapshot said. The
+    /// region comes back on the tab it had active, with the keyboard there.
+    #[gpui::test]
+    fn a_replayed_region_shows_the_tab_its_snapshot_had_active(cx: &mut gpui::TestAppContext) {
+        let mut rig = ReplayRig::replaying(cx, &[&["first"], &["second"], &["third"]]);
+        let first = rig.answer("first");
+        let _second = rig.answer("second");
+        let third = rig.answer("third");
+        assert_eq!(rig.exchange.ctx.shared.focus.current(), Some(third), "the newest answer");
+        let region = rig.exchange.workspace;
+        let (shown, typed_into, focused_pane) = rig.settled(cx, |view, view_cx| {
+            (
+                view.shell.region_shown_session(region),
+                view.focused_session(),
+                view.shell.focused_session(view_cx),
+            )
+        });
+        assert_eq!(shown, Some(first), "the region shows the last tab answered");
+        assert_eq!((typed_into, focused_pane), (Some(first), Some(first)));
+        let strip = rig.exchange.ctx.shared.tabs.lock().unwrap().active_session_in(region);
+        assert_eq!(strip, Some(first), "the strip highlights another tab");
+    }
+
+    /// One region holding the tabs `first` and `second`, both placed, with
+    /// `second` shown and typed into.
+    struct TwoTabs {
+        exchange: CreateExchange,
+        window: WindowHandle<SuspendRouterProbe>,
+        runtime: tokio::runtime::Runtime,
+        second: SessionId,
+    }
+
+    impl TwoTabs {
+        /// `place_second` is whether the second tab has ever been shown, and
+        /// so whether its pane holds its session yet.
+        fn new(cx: &mut gpui::TestAppContext, place_second: bool) -> Self {
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let exchange = CreateExchange::new();
+            let [first, second] = std::array::from_fn(|_| SessionId::new());
+            let tab = |session| TabEntry::new(session, exchange.workspace, "bash".into());
+            {
+                let mut tabs = exchange.ctx.shared.tabs.lock().unwrap();
+                tabs.insert_active(tab(first));
+                tabs.insert_active(tab(second));
+                tabs.show(first);
+            }
+            exchange.ctx.shared.focus.post(AttachIntent::Show(first));
+            let window = suspend_test_window(cx, &exchange.backend);
+            let rig = Self { exchange, window, runtime, second };
+            with_view(window, cx, |view, view_cx| {
+                view.sync_tabs(view_cx);
+                view.reconcile_panes(view_cx);
+            });
+            if place_second {
+                rig.switch_to(1, cx);
+                rig.switch_to(0, cx);
+            }
+            assert_eq!(rig.focus(cx), (Some(first), Some(first)));
+            rig
+        }
+
+        /// Select the region's tab at `index` the way a tab chord does, then
+        /// run the frame's reconcile pass.
+        fn switch_to(&self, index: usize, cx: &mut gpui::TestAppContext) {
+            let region = self.exchange.workspace;
+            with_view(self.window, cx, |view, view_cx| {
+                view.switch_tab(move |tabs| tabs.select(region, index), view_cx);
+                view.reconcile_panes(view_cx);
+            });
+        }
+
+        /// The session keys reach and the session in the pane the shell focuses.
+        fn focus(&self, cx: &mut gpui::TestAppContext) -> (Option<SessionId>, Option<SessionId>) {
+            with_view(self.window, cx, |view, view_cx| {
+                view.reconcile_panes(view_cx);
+                (view.focused_session(), view.shell.focused_session(view_cx))
+            })
+        }
+    }
+
+    /// A split is asked for in one tab and the user moves to another tab
+    /// before the server answers. The answer fills the pane that asked, in a
+    /// tab that is no longer on screen, and must not take the keyboard there.
+    #[gpui::test]
+    fn a_split_answered_after_its_tab_was_left_does_not_take_the_keyboard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut rig = TwoTabs::new(cx, true);
+        with_view(rig.window, cx, |view, view_cx| {
+            assert!(view.split_pane(SplitDirection::Horizontal, None, view_cx));
+        });
+        let ids = drain_create_launch_ids(&mut rig.exchange.backend);
+        let [launch] = ids.as_slice() else { panic!("expected one create, got {ids:?}") };
+        rig.switch_to(1, cx);
+        assert_eq!(rig.focus(cx), (Some(rig.second), Some(rig.second)));
+
+        let child = rig.runtime.block_on(rig.exchange.answer(Some(launch)));
+        assert_eq!(rig.focus(cx), (Some(rig.second), Some(rig.second)), "keys went off screen");
+        let (assigned, shown) = with_view(rig.window, cx, |view, view_cx| {
+            (view.shell.assigned_sessions(), view.shell.shown_sessions(view_cx))
+        });
+        assert!(assigned.contains(&child) && !shown.contains(&child), "the split kept its pane");
+    }
+
+    /// A tab that has never been shown has a pane and no session in it yet
+    /// (tabs a `SessionList` names that no adopted tree places). Switching to
+    /// it fills the pane on the next pass, and the keyboard goes with it.
+    #[gpui::test]
+    fn switching_to_a_tab_not_yet_placed_moves_the_keyboard_to_it(cx: &mut gpui::TestAppContext) {
+        let rig = TwoTabs::new(cx, false);
+        rig.switch_to(1, cx);
+        assert_eq!(rig.focus(cx), (Some(rig.second), Some(rig.second)));
+    }
+
+    /// A tab this window opens in a region the user is not in (a project
+    /// folder picked for that region) is a focus move: the window's pane focus
+    /// goes with the keyboard instead of staying behind on the old region.
+    #[gpui::test]
+    fn a_tab_opened_in_another_region_takes_the_pane_focus_with_the_keyboard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut rig = TwoRegionFocus::new(cx);
+        let region = rig.exchange.workspace;
+        with_view(rig.window, cx, |view, _| {
+            assert!(view.create_tab(Some(region), SessionLaunchValues::default(), None, None));
+        });
+        let ids = drain_create_launch_ids(&mut rig.exchange.backend);
+        let [launch] = ids.as_slice() else { panic!("expected one create, got {ids:?}") };
+        let created = rig.runtime.block_on(rig.exchange.answer(Some(launch)));
+
+        assert_eq!(rig.settle(cx), (Some(created), Some(created)));
+        let focused_region =
+            with_view(rig.window, cx, |view, cx| view.shell.focused_workspace_id(cx));
+        assert_eq!(focused_region, region, "the focus ring stayed on the other region");
+        assert_eq!(rig.settle(cx), (Some(created), Some(created)), "and it stays there");
+    }
+
+    /// A split's answer belongs to the pane that asked for it. If the user
+    /// has since moved on (to the pane beside it and then to another region,
+    /// or straight to another region) the answer fills that pane and nothing
+    /// else: the focus ring is not pulled back, and the keyboard does not land
+    /// on the split or on the pane beside it.
+    #[gpui::test]
+    fn a_split_answered_after_the_user_moved_on_only_fills_its_pane(cx: &mut gpui::TestAppContext) {
+        for via_sibling in [true, false] {
+            let mut rig = TwoRegionFocus::new(cx);
+            let (shown, focused) = (rig.shown, rig.focused);
+            let stayed = rig.exchange.workspace;
+            let launch = rig.split(cx);
+            if via_sibling {
+                rig.click(focused, cx);
+            }
+            rig.click(shown, cx);
+            let child = rig.answer(&launch);
+
+            assert_eq!(rig.settle(cx), (Some(shown), Some(shown)), "via sibling: {via_sibling}");
+            assert_eq!(rig.focused_region(cx), stayed, "the ring was pulled to the split");
+            assert!(rig.shown_sessions(cx).contains(&child), "the split still got its pane");
+        }
+    }
+
+    /// The reader can attach a tab that is already placed (the tab a session
+    /// list falls back to). Its region takes the window's focus only when the
+    /// attached session is in that region's focused pane; when the tab last
+    /// focused one of its splits, taking the region would hand the keyboard
+    /// to a pane the reader never named.
+    #[gpui::test]
+    fn an_attached_tab_does_not_hand_the_keyboard_to_its_focused_split(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut rig = TwoRegionFocus::new(cx);
+        let (shown, focused) = (rig.shown, rig.focused);
+        rig.click(shown, cx);
+        let launch = rig.split(cx);
+        let child = rig.answer(&launch);
+        assert_eq!(rig.settle(cx), (Some(child), Some(child)), "the split has its tab's focus");
+        rig.click(focused, cx);
+        let stayed = rig.focused_region(cx);
+
+        rig.exchange.ctx.shared.focus.post(AttachIntent::Show(shown));
+        assert_eq!(rig.settle(cx), (Some(focused), Some(focused)));
+        assert_eq!(rig.focused_region(cx), stayed);
+    }
+
+    /// A workspace split focuses the region it opens while that region still
+    /// waits for its seed session. The session typed into until then sits in
+    /// the old region, and that must not pull the pane focus back.
+    #[gpui::test]
+    fn a_workspace_split_keeps_the_focus_on_the_region_it_opened(cx: &mut gpui::TestAppContext) {
+        let (_exchange, window) = two_region_window(SplitDirection::Horizontal, cx);
+        let (typed_into, opened, focused_region) = with_view(window, cx, |view, cx| {
+            let opened = view.shell.focused_workspace_id(cx);
+            view.reconcile_panes(cx);
+            view.reconcile_panes(cx);
+            (view.focused_session(), opened, view.shell.focused_workspace_id(cx))
+        });
+        assert!(typed_into.is_some(), "the old region's session keeps the keyboard meanwhile");
+        assert_eq!(focused_region, opened);
+    }
+
+    /// When the shown tab of the focused region exits, the reader attaches the
+    /// tab that takes its place. That tab remembers which of its panes had
+    /// focus, and the keyboard goes to that pane, not to the tab's first one.
+    #[gpui::test]
+    fn an_exit_refocus_types_into_the_pane_the_tab_last_focused(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut exchange = CreateExchange::new();
+        let (root, region) = (SessionId::new(), exchange.workspace);
+        let tab = TabEntry::new(root, region, "bash".into());
+        exchange.ctx.shared.tabs.lock().unwrap().insert_active(tab);
+        exchange.ctx.shared.focus.post(AttachIntent::Show(root));
+        let window = suspend_test_window(cx, &exchange.backend);
+        with_view(window, cx, |view, cx| {
+            view.sync_tabs(cx);
+            view.reconcile_panes(cx);
+            assert!(view.split_pane(SplitDirection::Horizontal, None, cx));
+        });
+        let answer = |asked: &mut CreateExchange| {
+            let ids = drain_create_launch_ids(&mut asked.backend);
+            let [launch] = ids.as_slice() else { panic!("expected one create, got {ids:?}") };
+            runtime.block_on(asked.answer(Some(launch)))
+        };
+        let child = answer(&mut exchange);
+        with_view(window, cx, |view, cx| {
+            view.reconcile_panes(cx);
+            assert_eq!(view.shell.focused_session(cx), Some(child), "the split has focus");
+            assert!(view.create_tab(Some(region), SessionLaunchValues::default(), None, None));
+        });
+        let second = answer(&mut exchange);
+        with_view(window, cx, |view, cx| {
+            view.reconcile_panes(cx);
+            assert_eq!(view.focused_session(), Some(second));
+        });
+
+        let attached = exchange.ctx.shared.focus.current();
+        let exit =
+            ServerMessage::SessionExited { session_id: second, exit_code: Some(0), signal: None };
+        runtime
+            .block_on(dispatch_server_message(
+                exit,
+                &exchange.ctx,
+                &mut exchange.registry,
+                attached,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(exchange.ctx.shared.focus.current(), Some(root), "the reader attaches the tab");
+        let settled = with_view(window, cx, |view, cx| {
+            view.reconcile_panes(cx);
+            (view.focused_session(), view.shell.focused_session(cx))
+        });
+        assert_eq!(settled, (Some(child), Some(child)));
+    }
+
+    /// A replay's answers arrive in launch order and each is attached as it
+    /// comes, so the newest one is not the pane the snapshot had focused. Once
+    /// the panes are filled the keyboard is where the restored layout puts it.
+    #[gpui::test]
+    fn a_replayed_split_types_into_the_pane_the_snapshot_focused(cx: &mut gpui::TestAppContext) {
+        let mut rig = ReplayRig::replaying(cx, &[&["root", "split"]]);
+        let root = rig.answer("root");
+        let split = rig.answer("split");
+        assert_eq!(rig.exchange.ctx.shared.focus.current(), Some(split), "the newest answer");
+        let (typed_into, focused_pane, replaying) = rig.settled(cx, |view, cx| {
+            (view.focused_session(), view.shell.focused_session(cx), view.restore.replaying)
+        });
+        assert!(!replaying);
+        assert_eq!((typed_into, focused_pane), (Some(root), Some(root)));
+    }
+
+    /// No server flow sends a `SessionCreated` this window cannot pair with
+    /// a request or an attach. Should one arrive, it is attached and typed
+    /// into at once, like any tab the reader opens.
+    #[gpui::test]
+    fn an_unclaimed_session_is_attached_and_takes_the_keyboard(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoRegionFocus::new(cx);
+        let here = with_view(rig.window, cx, |view, cx| view.shell.focused_workspace_id(cx));
+        let unclaimed = rig.arrive(here);
+        assert_eq!(rig.typed_into(), Some(unclaimed), "the reader's attach answers at once");
+        assert_eq!(rig.settle(cx), (Some(unclaimed), Some(unclaimed)));
+    }
+
+    /// A window showing one tab whose region has been split once in
+    /// `direction`, so it has two regions.
+    fn two_region_window(
+        direction: SplitDirection,
+        cx: &mut gpui::TestAppContext,
+    ) -> (CreateExchange, WindowHandle<SuspendRouterProbe>) {
+        let exchange = CreateExchange::new();
+        let session = SessionId::new();
+        exchange.ctx.shared.tabs.lock().unwrap().insert_active(TabEntry::new(
+            session,
+            exchange.workspace,
+            "bash".into(),
+        ));
+        exchange.ctx.shared.focus.post(AttachIntent::Show(session));
+        let window = suspend_test_window(cx, &exchange.backend);
+        with_view(window, cx, |view, cx| {
+            view.sync_tabs(cx);
+            view.reconcile_panes(cx);
+            view.split_workspace(direction, cx);
+            assert_eq!(view.shell.region_count(cx), 2);
+        });
+        (exchange, window)
+    }
+
+    /// The per-frame re-test obeys the rule a pointer move does: while a
+    /// sibling window stacked over this one owns the pointer, no zone of this
+    /// window resolves under the sibling's preview. Only the move used to
+    /// withhold the regions, so the next frame painted a local zone again.
+    #[gpui::test]
+    fn a_frame_refresh_resolves_no_local_zone_under_a_siblings_preview(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_exchange, window) = two_region_window(SplitDirection::Horizontal, cx);
+        window
+            .update(cx, |probe, window, cx| {
+                probe.0.update(cx, |view, cx| {
+                    let rects = view.shell.workspace_rects(view.pane_viewport(), cx);
+                    let [(source, _), (_, other)] = rects.as_slice() else {
+                        panic!("expected two regions, got {rects:?}");
+                    };
+                    let origin = view.workspace_drag_grid_origin();
+                    let pointer = DragPoint {
+                        x: origin.x + other.x + other.width / 2.0,
+                        y: origin.y + other.y + other.height / 2.0,
+                    };
+                    // The root origin is measured once per bounds change and
+                    // cached; seeded, so the headless window is never asked
+                    // for the platform handle it does not have.
+                    view.x11_origin = Some((window.bounds(), window.bounds().origin));
+                    view.workspace_drag.arm(*source);
+                    view.apply_workspace_drag_update(pointer, window, cx);
+                    let local = view.workspace_drag.preview().expect("a zone of the other region");
+
+                    view.workspace_drag_external = Some(ExternalDropTarget {
+                        handle: WindowHandle::new(window.window_handle().window_id()),
+                        window_id: WindowId::new(),
+                        target: local,
+                        name: None,
+                    });
+                    view.refresh_workspace_drag(window, cx);
+                    assert!(view.workspace_drag.is_engaged(), "the drag itself goes on");
+                    assert_eq!(view.workspace_drag.preview(), None);
+
+                    // The sibling lets go of the pointer: the local zone is back.
+                    view.workspace_drag_external = None;
+                    view.refresh_workspace_drag(window, cx);
+                    assert_eq!(view.workspace_drag.preview(), Some(local));
+                });
+            })
+            .unwrap();
+    }
+
+    /// Every drag question about tab bars reads one list of bands, so for a
+    /// stacked window the answers agree: the top region's band is the
+    /// titlebar, the lower region's is its own bar, and a point in a band
+    /// names that band's region whichever helper is asked.
+    #[gpui::test]
+    fn tab_bar_hit_tests_agree_on_every_band_of_a_stacked_window(cx: &mut gpui::TestAppContext) {
+        let (_exchange, window) = two_region_window(SplitDirection::Vertical, cx);
+        // The drop slot is read from what a frame painted, and no frame has
+        // been drawn here, so one landing box per bar is painted by hand:
+        // the bar's first tab where it has one, its empty-bar gap where not.
+        let (painted, band_tabs) = with_view(window, cx, |view, cx| {
+            let band_tabs: Vec<_> = view
+                .window_tab_bands(cx)
+                .iter()
+                .map(|band| (band.workspace_id, view.bar_sessions(band.workspace_id)))
+                .collect();
+            (view.painted_tabs.clone(), band_tabs)
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let mut seeded = Vec::new();
+        for (order, (workspace_id, tabs)) in (0_u8..).zip(&band_tabs) {
+            let left = 40.0 + 200.0 * f32::from(order);
+            let probe = tabs.first().map_or_else(
+                || painted.gap_probe(GapSlot::Empty(*workspace_id)),
+                |tab| painted.tab_probe(*tab),
+            );
+            visual.draw(
+                point(px(left), px(0.0)),
+                size(gpui::AvailableSpace::MinContent, gpui::AvailableSpace::MinContent),
+                |_, _| div().relative().w(px(120.0)).h(px(24.0)).child(probe),
+            );
+            seeded.push((*workspace_id, tabs.clone(), left));
+        }
+        with_view(window, cx, |view, cx| {
+            let bands = view.window_tab_bands(cx);
+            let [top, lower] = bands.as_slice() else { panic!("expected two bands: {bands:?}") };
+            assert!(!top.lower && lower.lower);
+            assert!(top.rect.y.abs() < f32::EPSILON, "a top-row region's band is the titlebar");
+            assert!((top.rect.height - view.tab_bar_height).abs() < f32::EPSILON);
+            let bars = view.shell.region_bar_rects(view.pane_viewport(), view.tab_bar_height, cx);
+            assert_eq!(bars.iter().map(|bar| bar.0).collect::<Vec<_>>(), vec![lower.workspace_id]);
+            assert!(lower.rect.y > top.rect.height, "the lower bar sits below the titlebar");
+
+            for band in [top, lower] {
+                let rect = band.rect;
+                let inside = [
+                    DragPoint { x: rect.x + rect.width / 2.0, y: rect.y + rect.height / 2.0 },
+                    // The leading edges belong to the band in every helper.
+                    DragPoint { x: rect.x, y: rect.y },
+                ];
+                for pointer in inside {
+                    assert_eq!(view.tab_bar_target(pointer, cx), Some(band.workspace_id));
+                    assert!(view.point_over_tab_bar(pointer, cx));
+                    assert!(view.point_in_workspace_tab_bar(
+                        point(px(pointer.x), px(pointer.y)),
+                        band.workspace_id,
+                        cx
+                    ));
+                }
+                assert_eq!(view.workspace_tab_bar_rect(band.workspace_id, cx), Some(rect));
+                // A tab dropped at the head of this bar lands in this band:
+                // the slot takes its height and vertical position from the
+                // band, and its left edge from where the bar painted.
+                let (_, tabs, left) = seeded
+                    .iter()
+                    .find(|(workspace_id, ..)| *workspace_id == band.workspace_id)
+                    .expect("a landing box was painted for every band");
+                let target = TabSubtreeDropTarget {
+                    workspace_id: band.workspace_id,
+                    index: 0,
+                    gap: GapSlot::at(band.workspace_id, tabs, 0),
+                };
+                let slot = view.tab_drop_slot_rect(target, cx).expect("a slot in a painted bar");
+                assert!((slot.y - rect.y).abs() < f32::EPSILON, "{slot:?} in {rect:?}");
+                assert!((slot.height - rect.height).abs() < f32::EPSILON, "{slot:?} in {rect:?}");
+                assert!((slot.x - left).abs() < f32::EPSILON, "{slot:?} painted at {left}");
+                assert!(slot.width > 0.0);
+            }
+
+            // Between the titlebar and the lower bar there is no tab bar.
+            let between = DragPoint {
+                x: lower.rect.x + lower.rect.width / 2.0,
+                y: f32::midpoint(top.rect.height, lower.rect.y),
+            };
+            assert_eq!(view.tab_bar_target(between, cx), None);
+            assert!(!view.point_over_tab_bar(between, cx));
+            // A pointer clamped to a bar's last pixel is still over a tab bar.
+            let far_corner = DragPoint {
+                x: lower.rect.x + lower.rect.width,
+                y: lower.rect.y + lower.rect.height,
+            };
+            assert!(view.point_over_tab_bar(far_corner, cx));
+        });
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[tokio::test]
+    async fn an_unnamed_frame_from_a_naming_server_claims_no_request() {
+        let mut exchange = CreateExchange::new();
+        let sink = exchange.ctx.sink.clone();
+        sink.create_session(exchange.launch("first")).unwrap();
+        exchange.answer(Some("first")).await;
+        assert!(exchange.ctx.shared.names_answers());
+
+        // A split is in flight when a `SessionCreated` that names nothing
+        // arrives for a session the strip does not hold: the acknowledgement
+        // of an attach to a session since removed, or a peer's session.
+        sink.create_pane_session_for_action(exchange.launch("split"), sink.action_completion(51))
+            .unwrap();
+        let stranger = exchange.answer(None).await;
+        let split = exchange.answer(Some("split")).await;
+
+        assert!(exchange.is_strip_tab(stranger), "the stranger took the split's request");
+        assert!(exchange.is_pane(split), "the split became a tab");
+        assert_eq!(exchange.completions(), vec![(51, AgentActionOutcome::Completed, Some(split))]);
+    }
+
+    /// The error a server sends when it discards input names no create. On a
+    /// connection that names its create answers it is therefore not about a
+    /// create: it is shown, and the origin fallback stays trusted. On one that
+    /// names nothing it may be a refusal, so it is shown and the fallback goes.
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[tokio::test]
+    async fn an_unnamed_error_is_parked_for_a_toast_and_only_an_unnaming_server_loses_its_origin() {
+        let discarded = "Session input backlog full; input was discarded";
+        let unnamed = |message: &str| ServerMessage::Error {
+            message: message.to_owned(),
+            create_launch_id: None,
+        };
+        let parked = |exchange: &CreateExchange| {
+            std::mem::take(&mut *exchange.ctx.shared.server_errors.lock().unwrap())
+        };
+
+        let mut naming = CreateExchange::new();
+        let sink = naming.ctx.sink.clone();
+        sink.create_session(naming.launch("first")).unwrap();
+        naming.answer(Some("first")).await;
+        sink.create_session(naming.launch("in-flight")).unwrap();
+        naming.dispatch(unnamed(discarded)).await;
+        naming.dispatch(unnamed(discarded)).await;
+        assert_eq!(parked(&naming), vec![discarded.to_owned()], "one toast per message");
+        assert!(
+            matches!(sink.claim_pending_create(), Some((PendingCreate::Tab(_), Some(false)))),
+            "an error that cannot be a create refusal cost the request its origin"
+        );
+
+        let mut older = CreateExchange::new();
+        let older_sink = older.ctx.sink.clone();
+        older_sink.create_session(older.launch("in-flight")).unwrap();
+        older.dispatch(unnamed("failed to create session\n\u{1b}[31mdetail")).await;
+        assert_eq!(parked(&older), vec!["failed to create session".to_owned()]);
+        assert!(matches!(older_sink.claim_pending_create(), Some((PendingCreate::Tab(_), None))));
+    }
+
+    #[test]
+    fn a_toast_timer_removes_only_its_own_toast_and_the_stack_stays_capped() {
+        let mut toasts = Toasts::default();
+        let first = toasts.push("one".to_owned());
+        let second = toasts.push("two".to_owned());
+        toasts.expire(first);
+        assert!(!toasts.is_showing("one") && toasts.is_showing("two"));
+
+        for n in 0..MAX_TOASTS {
+            toasts.push(format!("more {n}"));
+        }
+        assert_eq!(toasts.iter().count(), MAX_TOASTS);
+        assert!(!toasts.is_showing("two"), "the oldest toast drops off the top");
+        // The timer of a toast that already dropped off takes nothing down.
+        toasts.expire(second);
+        assert_eq!(toasts.iter().count(), MAX_TOASTS);
+        assert_ne!(toasts.push("again".to_owned()), second, "ids never repeat");
+    }
+
+    #[test]
+    fn terminal_settings_are_one_derivation_of_the_config() {
+        let derive = |edit: fn(&mut scribe_common::config::ScribeConfig)| {
+            let mut config = scribe_common::config::ScribeConfig::default();
+            edit(&mut config);
+            TerminalSettings::from_config(&ConfigRuntime::detached(
+                scribe_client::config::ClientConfig::from_config(config),
+            ))
+        };
+        let defaults = derive(|_| {});
+        let edited = derive(|config| {
+            let terminal = &mut config.terminal;
+            terminal.status_bar_stats.network = !terminal.status_bar_stats.network;
+            terminal.prompt_bar.position = match terminal.prompt_bar.position {
+                PromptBarPosition::Top => PromptBarPosition::Bottom,
+                PromptBarPosition::Bottom => PromptBarPosition::Top,
+            };
+        });
+        assert_ne!(edited.stats.network, defaults.stats.network);
+        assert_ne!(edited.prompt_bar.position, defaults.prompt_bar.position);
+        assert_eq!(edited.context_thresholds, defaults.context_thresholds);
+        assert_eq!(edited.smart_selection.errors, defaults.smart_selection.errors);
+    }
+
+    #[gpui::test]
+    fn a_parked_server_error_is_raised_as_one_toast(cx: &mut gpui::TestAppContext) {
+        let backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let window = suspend_test_window(cx, &backend);
+        let discarded = "Session input backlog full; input was discarded";
+        let park = || shared.server_errors.lock().unwrap().push(discarded.to_owned());
+        let shown = |view: &TerminalView| {
+            view.toasts.iter().map(|(_, message)| message.clone()).collect::<Vec<_>>()
+        };
+
+        park();
+        with_view(window, cx, |view, cx| {
+            view.poll_server_errors(cx);
+            assert_eq!(shown(view), vec![discarded.to_owned()]);
+        });
+        assert!(shared.server_errors.lock().unwrap().is_empty());
+
+        // The same message again while its toast is still up adds nothing.
+        park();
+        with_view(window, cx, |view, cx| {
+            view.poll_server_errors(cx);
+            assert_eq!(shown(view), vec![discarded.to_owned()]);
+        });
+    }
+
+    /// A board or panel only queues; the window sends. The lifecycle tick
+    /// drains that queue as well as the frame, so a request does not wait for
+    /// a frame, and neither path sends for a region the view does not show.
+    #[gpui::test]
+    fn the_lifecycle_tick_sends_a_queued_beads_request_without_a_frame(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut backend = suspend_test_backend();
+        let window = suspend_test_window(cx, &backend);
+        let card = |id: &str| scribe_common::protocol::BeadsBoardItem {
+            id: id.to_owned(),
+            title: "an issue".to_owned(),
+            priority: 2,
+            blocker_ids: Vec::new(),
+            parent_epic_name: None,
+            parent_epic_id: None,
+            updated_at: String::new(),
+        };
+        let region = with_view(window, cx, |view, cx| view.shell.focused_workspace_id(cx));
+        {
+            let queue = scribe_common::protocol::BeadsIssueQueue::Ready;
+            let mut panels = backend.shared.beads_panels.lock().unwrap();
+            panels.set_enabled(true);
+            panels.open(WorkspaceId::new(), card("scribe-gone"), queue);
+            panels.open(region, card("scribe-1"), queue);
+        }
+        let detail_requests = |sent: &mut PreparedWindowBackend| {
+            drain_outbound(sent)
+                .into_iter()
+                .filter_map(|message| match message {
+                    ClientMessage::RequestBeadsIssueDetail { workspace_id, issue_id } => {
+                        Some((workspace_id, issue_id))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        with_view(window, cx, TerminalView::poll_beads_writes);
+        assert_eq!(detail_requests(&mut backend), vec![(region, "scribe-1".to_owned())]);
+
+        // The frame's own drain finds nothing left to send twice.
+        with_view(window, cx, |view, cx| view.flush_beads_outbox(cx));
+        assert!(detail_requests(&mut backend).is_empty());
+    }
+
+    /// The tick runs between frames, so the regions it sees are the last
+    /// frame's. A board the server answered for a workspace the view has not
+    /// adopted yet (a restored window, before the frame that folds in the
+    /// server's tree) must survive it, and so must a panel and its queued
+    /// request: only a frame, which reconciles first, may retire them.
+    #[gpui::test]
+    fn the_lifecycle_tick_retires_no_beads_state_for_a_region_it_has_not_seen(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use scribe_common::protocol::{BeadsBoardState, BeadsIssueQueue};
+        let mut backend = suspend_test_backend();
+        let window = suspend_test_window(cx, &backend);
+        let unseen = WorkspaceId::new();
+        let card = scribe_common::protocol::BeadsBoardItem {
+            id: "scribe-1".to_owned(),
+            title: "an issue".to_owned(),
+            priority: 2,
+            blocker_ids: Vec::new(),
+            parent_epic_name: None,
+            parent_epic_id: None,
+            updated_at: String::new(),
+        };
+        let _ = backend
+            .shared
+            .beads_boards
+            .lock()
+            .unwrap()
+            .update(unseen, BeadsBoardState::Loading { cached: None });
+        {
+            let mut panels = backend.shared.beads_panels.lock().unwrap();
+            panels.set_enabled(true);
+            panels.open(unseen, card, BeadsIssueQueue::Ready);
+        }
+
+        with_view(window, cx, TerminalView::poll_beads_writes);
+        assert!(
+            backend.shared.beads_boards.lock().unwrap().state(unseen).is_some(),
+            "the tick dropped a board the next frame would have shown"
+        );
+        let sent = drain_outbound(&mut backend);
+        assert!(
+            !sent
+                .iter()
+                .any(|message| matches!(message, ClientMessage::RequestBeadsIssueDetail { .. })),
+            "nothing is sent for a region the view does not show: {sent:?}"
+        );
+        let mut panels = backend.shared.beads_panels.lock().unwrap();
+        assert_eq!(panels.workspaces(), vec![unseen], "the tick closed the panel");
+        assert_eq!(panels.take_request(), Some((unseen, "scribe-1".to_owned())));
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[tokio::test]
+    async fn arrival_order_returns_with_a_connection_that_has_named_nothing() {
+        let mut exchange = CreateExchange::new();
+        let sink = exchange.ctx.sink.clone();
+        sink.create_session(exchange.launch("first")).unwrap();
+        exchange.answer(Some("first")).await;
+        assert!(exchange.ctx.shared.names_answers());
+
+        // The redial may land on an older server, which names nothing.
+        begin_connection(&exchange.backend.ipc);
+        assert!(!exchange.ctx.shared.names_answers());
+        sink.create_pane_session(exchange.launch("split")).unwrap();
+        let split = exchange.answer(None).await;
+        assert!(exchange.is_pane(split));
+        assert!(sink.claim_pending_create().is_none());
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[gpui::test]
+    fn a_peer_session_does_not_take_the_binding_of_a_create_in_flight(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut exchange = CreateExchange::new();
+        let workspace = exchange.workspace;
+        let window = suspend_test_window(cx, &exchange.backend);
+        let ask = |view: &mut TerminalView, launch: SessionLaunchValues| {
+            assert!(view.create_tab(Some(workspace), launch, None, None));
+        };
+
+        // One answered create is how this window learns the server names them.
+        with_view(window, cx, |view, _| ask(view, SessionLaunchValues::default()));
+        let first_launch = drain_create_launch_ids(&mut exchange.backend).remove(0);
+        let first = runtime.block_on(exchange.answer(Some(&first_launch)));
+        // The owner asks for a Pi tab. Before its answer, a session a peer
+        // made in this shared window is listed, with no launch id.
+        with_view(window, cx, |view, _| {
+            view.sync_launch_bindings();
+            let pi = SessionLaunchValues {
+                shell_tool: Some(ShellTool::Pi),
+                ..SessionLaunchValues::default()
+            };
+            ask(view, pi);
+        });
+        let own_launch = drain_create_launch_ids(&mut exchange.backend).remove(0);
+        let peer = SessionId::new();
+        let listed = [topology_session(first, workspace), topology_session(peer, workspace)];
+        on_session_list(&exchange.ctx, &mut exchange.registry, &listed, &[], false).unwrap();
+        with_view(window, cx, |view, _| view.sync_launch_bindings());
+        let own = runtime.block_on(exchange.answer(Some(&own_launch)));
+
+        let (peer_binding, own_binding) = with_view(window, cx, |view, _| {
+            view.sync_launch_bindings();
+            (view.restore.bindings[&peer].clone(), view.restore.bindings[&own].clone())
+        });
+        assert_ne!(peer_binding.launch_id, own_launch, "two sessions share one launch id");
+        assert!(
+            matches!(peer_binding.kind, LaunchKind::Shell),
+            "a cold restart would relaunch the owner's Pi tab in the peer's pane"
+        );
+        assert_eq!(own_binding.launch_id, own_launch);
+        assert!(matches!(own_binding.kind, LaunchKind::ShellTool { tool: ShellTool::Pi }));
+    }
+
+    /// The launch ids of the `CreateSession` frames queued so far, in order.
+    fn drain_create_launch_ids(backend: &mut PreparedWindowBackend) -> Vec<String> {
+        drain_outbound(backend)
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::CreateSession { env_envelope_id, .. } => env_envelope_id,
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A Pi tool tab is refused, then a plain tab is created. Returns the
+    /// plain tab's own launch id and the binding its session ended up with.
+    fn binding_after_a_refused_create(
+        cx: &mut gpui::TestAppContext,
+        named: bool,
+    ) -> (String, LaunchBinding) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut exchange = CreateExchange::new();
+        let workspace = exchange.workspace;
+        let window = suspend_test_window(cx, &exchange.backend);
+        window
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, _| {
+                    let tool = SessionLaunchValues {
+                        shell_tool: Some(ShellTool::Pi),
+                        ..SessionLaunchValues::default()
+                    };
+                    assert!(view.create_tab(Some(workspace), tool, None, None));
+                    assert!(view.create_tab(
+                        Some(workspace),
+                        SessionLaunchValues::default(),
+                        None,
+                        None
+                    ));
+                });
+            })
+            .unwrap();
+        let ids = drain_create_launch_ids(&mut exchange.backend);
+        let [refused, kept] = ids.as_slice() else { panic!("expected two creates, got {ids:?}") };
+        runtime.block_on(exchange.refuse(named.then_some(refused.as_str())));
+        let session = runtime.block_on(exchange.answer(named.then_some(kept.as_str())));
+        let binding = window
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, _| {
+                    view.retire_refused_bindings();
+                    view.sync_launch_bindings();
+                    assert_eq!(view.restore.requested.len(), usize::from(!named));
+                    view.restore.bindings.get(&session).cloned().unwrap()
+                })
+            })
+            .unwrap();
+        (kept.clone(), binding)
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[gpui::test]
+    fn a_refused_create_does_not_hand_its_launch_binding_to_the_next_session(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (own_launch_id, binding) = binding_after_a_refused_create(cx, true);
+        assert_eq!(binding.launch_id, own_launch_id);
+        assert!(
+            matches!(binding.kind, LaunchKind::Shell),
+            "a cold restart would relaunch the refused Pi tab here: {binding:?}"
+        );
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[gpui::test]
+    fn a_session_with_no_reported_launch_id_takes_the_oldest_binding(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // An older server names neither the refusal nor the answer, so the
+        // session still takes the binding at the head of the queue.
+        let (own_launch_id, binding) = binding_after_a_refused_create(cx, false);
+        assert_ne!(binding.launch_id, own_launch_id);
+        assert!(matches!(binding.kind, LaunchKind::ShellTool { tool: ShellTool::Pi }));
+    }
+
+    /// Split the one pane of a seeded window and refuse the split's create.
+    /// Reports how many panes are left, whether one is still waiting, whether
+    /// the original session has focus, and how many bindings stay queued.
+    fn panes_after_a_refused_split(
+        cx: &mut gpui::TestAppContext,
+        named: bool,
+    ) -> (usize, bool, bool, usize) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut exchange = CreateExchange::new();
+        let session = SessionId::new();
+        exchange.ctx.shared.tabs.lock().unwrap().insert_active(TabEntry::new(
+            session,
+            exchange.workspace,
+            "bash".into(),
+        ));
+        exchange.ctx.shared.focus.post(AttachIntent::Show(session));
+        let window = suspend_test_window(cx, &exchange.backend);
+        window
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, cx| {
+                    view.sync_tabs(cx);
+                    view.reconcile_panes(cx);
+                    assert!(view.split_pane(SplitDirection::Horizontal, None, cx));
+                    assert_eq!(view.shell.pane_count(cx), 2);
+                    assert!(view.shell.has_pending());
+                });
+            })
+            .unwrap();
+        let ids = drain_create_launch_ids(&mut exchange.backend);
+        let [split] = ids.as_slice() else { panic!("expected one create, got {ids:?}") };
+        runtime.block_on(exchange.refuse(named.then_some(split.as_str())));
+        window
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, cx| {
+                    view.reconcile_panes(cx);
+                    (
+                        view.shell.pane_count(cx),
+                        view.shell.has_pending(),
+                        view.focused_session() == Some(session),
+                        view.restore.requested.len(),
+                    )
+                })
+            })
+            .unwrap()
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[gpui::test]
+    fn a_refused_split_closes_the_pane_that_was_waiting_for_it(cx: &mut gpui::TestAppContext) {
+        assert_eq!(panes_after_a_refused_split(cx, true), (1, false, true, 0));
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[gpui::test]
+    fn a_refusal_naming_nothing_leaves_the_waiting_pane_alone(cx: &mut gpui::TestAppContext) {
+        assert_eq!(panes_after_a_refused_split(cx, false), (2, true, true, 1));
     }
 
     async fn serve_connection_origin_test_create(
@@ -22670,27 +26624,17 @@ mod tests {
                     let Some((session_id, sessions)) = acknowledgement else { return };
                     // A real server answers Hello before any list; without
                     // Welcome the sink keeps input pending for this connection.
-                    write_message(&mut server, &ServerMessage::Welcome {
-                        session_controls: false,
-                        window_id: WindowId::new(),
-                        other_windows: vec![],
-                        clipboard_gating: true,
-                        participant_id: None,
-                        terminal_images: scribe_common::terminal_images::TerminalImageCapabilities::default(),
-                        beads_detail: false,
-                        beads_write: false,
-                        beads_flow: false,
-                        pi_provider: false,
-                        agent_api: false,
-                        workspace_transfer: false,
-                        workspace_move: false,
-                        tab_transfer: false,
-                    }).await.unwrap();
+                    let mut welcome = ServerMessage::bare_welcome(WindowId::new());
+                    if let ServerMessage::Welcome { clipboard_gating, .. } = &mut welcome {
+                        *clipboard_gating = true;
+                    }
+                    write_message(&mut server, &welcome).await.unwrap();
                     write_message(&mut server, &ServerMessage::SessionList {
                         sessions, workspaces: vec![], workspace_tree: None,
                     }).await.unwrap();
                     write_message(&mut server, &ServerMessage::SessionCreated {
                         session_id, workspace_id, shell_name: "bash".into(), ai_launch_origin: None,
+                        create_launch_id: None,
                     }).await.unwrap();
                     loop {
                         if let ClientMessage::Subscribe { session_ids } =
@@ -22751,6 +26695,394 @@ mod tests {
         assert!(!backend.ipc.shared.reclaim.load(Ordering::Acquire));
     }
 
+    /// A dial that failed on this machine is not shown as an unreachable peer.
+    #[test]
+    fn the_picker_tells_a_local_dial_failure_from_an_unreachable_peer() {
+        use scribe_client::lan_dial::LanDialError;
+        let probe = |kind| {
+            let error = LanDialError::new(kind, "why".to_owned());
+            picker_dial_failure(&error, "192.0.2.1", 46062)
+        };
+        assert!(matches!(probe(LanDialErrorKind::Local), RemotePickerProbe::LocalFailure));
+        for peer_side in [LanDialErrorKind::Unreachable, LanDialErrorKind::PeerChanged] {
+            assert!(matches!(
+                probe(peer_side),
+                RemotePickerProbe::Failure(LanConnectOutcome::ConnectionFailure)
+            ));
+        }
+    }
+
+    /// Read `frames` as a window of another machine called `workstation` would
+    /// after its `Welcome`, and return that window.
+    fn remote_window_told(frames: &[ServerMessage]) -> PreparedWindowBackend {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut backend = suspend_test_backend();
+        let target = Arc::new(RemoteTarget {
+            recovery: remote_connection::Recovery::default(),
+            peer: OnceLock::new(),
+            opening_zoom: ZoomState::default(),
+            route: PeerTransport::Lan,
+            host: "192.0.2.1".into(),
+            port: 46062,
+            label: "workstation".into(),
+            disconnect: Notify::new(),
+        });
+        backend.shared.remote_target = Some(Arc::clone(&target));
+        backend.ipc.shared.remote_target = Some(target);
+        let mut told = vec![test_welcome(backend.ipc.window_claim().unwrap())];
+        told.extend_from_slice(frames);
+        let ended = runtime.block_on(async {
+            let bytes = framed(&told).await;
+            let watch = remote_connection::LinkWatch::default();
+            run_reader(bytes.as_slice(), reader_ctx(&backend.ipc, false), &watch, None).await
+        });
+        assert!(ended.is_err(), "the stream ended");
+        backend
+    }
+
+    /// A copy made in a session of another machine is put on this machine's
+    /// clipboard: a remote window queues it for the same foreground write a
+    /// local one does, and answers a paste from the same clipboard.
+    // @lat: [[client#GPUI Client Spike#Clipboard Wiring]]
+    #[test]
+    fn a_remote_window_serves_the_hosts_clipboard_frames_itself() {
+        use scribe_common::protocol::{ClipboardSelection, PromptId};
+        let session_id = SessionId::new();
+        let selection = ClipboardSelection::Clipboard;
+        let backend = remote_window_told(&[
+            ServerMessage::ClipboardBridgeWrite { session_id, selection, payload: "copied".into() },
+            ServerMessage::ClipboardBridgeReadRequest {
+                session_id,
+                request_id: PromptId(7),
+                selection,
+            },
+        ]);
+        assert_eq!(
+            backend.shared.clipboard.lock().unwrap().drain_jobs(),
+            [
+                BridgeJob::Write { selection, payload: "copied".into() },
+                BridgeJob::Read { request_id: PromptId(7), selection },
+            ]
+        );
+    }
+
+    /// Taking a window back ends the stream there and then. The writer only
+    /// looked for that before and during a write, so with nothing to send the
+    /// reclaim sat until the connection's next probe, up to half a minute.
+    // @lat: [[client#Remote Control#Displaced and Lost Control]]
+    #[tokio::test(start_paused = true)]
+    async fn a_reclaim_ends_an_idle_stream_at_once() {
+        let mut backend = suspend_test_backend();
+        let sink = backend.sink.clone();
+        while backend.ipc.out_rx.try_recv().is_some() {}
+        let (_host, stream) = tokio::io::duplex(64);
+        let ended = {
+            let writer = run_writer(stream, &mut backend.ipc.out_rx);
+            tokio::pin!(writer);
+            let idle = tokio::time::timeout(Duration::from_millis(50), &mut writer).await;
+            assert!(idle.is_err(), "the writer had something to send");
+            sink.redial();
+            tokio::time::timeout(Duration::from_millis(50), writer).await
+        };
+        assert_eq!(ended.unwrap().unwrap_err(), OUTBOUND_TEAR_REASON);
+    }
+
+    /// The three ways the owning machine puts a remote window out, and what
+    /// that window says about each. A share that ends is the last word on the
+    /// window whether or not `WindowTakenOver` follows it, and that frame's own
+    /// "this machine" is the host, which this side knows by another name.
+    // @lat: [[client#Remote Control#Displaced and Lost Control#A share that ended]]
+    #[test]
+    fn a_remote_window_says_how_it_lost_the_window() {
+        use scribe_common::protocol::ShareEndReason;
+        let ended = |reason| ServerMessage::ShareEnded { window_id: WindowId::new(), reason };
+        let taken = ServerMessage::WindowTakenOver {
+            device_name: "this machine".into(),
+            login_name: scribe_common::protocol::LegacyLogin,
+        };
+        let banner = |frames: &[ServerMessage]| {
+            let shared = remote_window_told(frames).shared;
+            assert!(!shared.share.lock().unwrap().shared_grid(), "the roster outlived the share");
+            let remote = shared.remote.lock().unwrap();
+            let state = remote.displaced().expect("the window froze with no banner").clone();
+            (state.headline(), state.share_ended())
+        };
+
+        for reason in [ShareEndReason::OwnerClosed, ShareEndReason::WindowClosed] {
+            let said = banner(&[ended(reason), taken.clone()]);
+            assert_eq!(said, banner(&[ended(reason)]), "an older host's lone notice");
+            assert_eq!(said.1, Some(reason));
+            assert!(!said.0.starts_with("Controlled by"), "{}", said.0);
+        }
+        let mode = ShareEndReason::ModeChangedToSingleController;
+        assert_eq!(banner(&[ended(mode), taken.clone()]).0, "Controlled by workstation");
+        assert_eq!(banner(&[taken]), ("Controlled by workstation".to_owned(), None));
+    }
+
+    /// The banner's one action does what it says: a window its host left can
+    /// be claimed again, and one that is gone from the host closes instead of
+    /// claiming an id the host has forgotten.
+    // @lat: [[client#Remote Control#Displaced and Lost Control#A share that ended]]
+    #[gpui::test]
+    fn enter_reopens_a_window_its_host_left_and_closes_one_that_is_gone(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use scribe_common::protocol::ShareEndReason;
+        for (reason, exit) in [
+            (ShareEndReason::OwnerClosed, None),
+            (ShareEndReason::WindowClosed, Some(ExitReason::QuitRequested)),
+        ] {
+            let frames = [ServerMessage::ShareEnded { window_id: WindowId::new(), reason }];
+            let backend = remote_window_told(&frames);
+            let window = suspend_test_window(cx, &backend);
+            window
+                .update(cx, |probe, window, ctx| {
+                    probe.0.update(ctx, |view, view_cx| {
+                        let enter = key_down("enter", gpui::Modifiers::default());
+                        view.handle_root_key_down(&enter, window, view_cx);
+                    });
+                })
+                .unwrap();
+            assert_eq!(backend.shared.reclaim.load(Ordering::Acquire), exit.is_none());
+            assert_eq!(backend.shared.lifecycle.lock().unwrap().take_exit(), exit);
+        }
+    }
+
+    /// Everything one connection was told, then a redial. The handshake that
+    /// redial opens with must find none of it: not the capabilities its
+    /// `Welcome` has yet to answer, not an agent-activity edge whose clear
+    /// was sent while this window was away, not the lost-control banner of a
+    /// stream that is gone. What belongs to the window survives.
+    // @lat: [[test#GPUI Client Headless Suites#A redial starts from a clean connection]]
+    #[test]
+    fn a_redial_starts_from_nothing_the_last_connection_was_told() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let window = backend.ipc.window_claim().unwrap();
+        let session = SessionId::new();
+        let every_cap =
+            [Cap::PiProvider, Cap::WorkspaceTransfer, Cap::WorkspaceMove, Cap::TabTransfer];
+
+        // The first connection: `Welcome` grants all four, an agent starts
+        // working, the sink may type, and another machine takes the window.
+        let told = runtime.block_on(async {
+            let bytes = framed(&[
+                test_welcome_granting(window, true),
+                ServerMessage::AgentActivity { session_id: session, active: true },
+                ServerMessage::WindowTakenOver {
+                    device_name: "desk-mini".into(),
+                    login_name: scribe_common::protocol::LegacyLogin,
+                },
+                ServerMessage::RunActionCorrelated {
+                    correlation_id: 7,
+                    action: AutomationAction::NewTab,
+                },
+            ])
+            .await;
+            let watch = remote_connection::LinkWatch::default();
+            run_reader(bytes.as_slice(), reader_ctx(&backend.ipc, false), &watch, None).await
+        });
+        assert!(told.is_err(), "the stream ended");
+        assert!(every_cap.into_iter().all(|cap| shared.caps().has(cap)));
+        assert!(shared.connection.lock().unwrap().agent_activity.contains(&session));
+        assert!(shared.remote.lock().unwrap().displaced().is_some());
+        backend.sink.key_input(session, b"a".to_vec(), false).unwrap();
+
+        // The redial, up to its `Hello` and no further.
+        runtime.block_on(handshake_of(&mut backend.ipc));
+        assert_eq!(shared.caps(), ConnectionCaps::default());
+        assert!(!every_cap.into_iter().any(|cap| shared.caps().has(cap)));
+        assert!(shared.connection.lock().unwrap().agent_activity.is_empty());
+        assert!(matches!(
+            backend.sink.key_input(session, b"b".to_vec(), false),
+            Err(SinkError::InputNotReady)
+        ));
+        assert!(
+            shared.remote.lock().unwrap().displaced().is_none(),
+            "a banner from a dead stream froze the window"
+        );
+        // What a remote supervisor does after every attempt: the host failed
+        // the queued action to its caller when the link went, so it is dropped
+        // rather than run on whatever tab is focused after the redial.
+        remote_connection::Recovery::default().retire(&shared);
+        assert!(
+            shared.remote.lock().unwrap().take_action().is_none(),
+            "an action the host already reported as failed outlived its link"
+        );
+    }
+
+    /// A `Welcome` that negotiates nothing and says the server is on its
+    /// config fallback because of `reason`.
+    fn test_welcome_on_fallback(window_id: WindowId, reason: &str) -> ServerMessage {
+        let mut welcome = test_welcome(window_id);
+        if let ServerMessage::Welcome { config_fallback, .. } = &mut welcome {
+            *config_fallback = Some(reason.to_owned());
+        }
+        welcome
+    }
+
+    /// The config-fallback line is whatever the connection's own `Welcome`
+    /// said: a redial forgets it before its `Hello`, and a `Welcome` without
+    /// it is how a window that stays up learns the fallback ended.
+    #[test]
+    fn the_config_fallback_line_lasts_until_a_welcome_arrives_without_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let window = backend.ipc.window_claim().unwrap();
+        let reason = "TOML parse error at line 3, column 1";
+        let read = |ipc: &IpcThread, welcome: ServerMessage| {
+            runtime.block_on(async {
+                let bytes = framed(&[welcome]).await;
+                let watch = remote_connection::LinkWatch::default();
+                run_reader(bytes.as_slice(), reader_ctx(ipc, false), &watch, None).await
+            })
+        };
+
+        assert!(shared.config_fallback().is_none());
+        assert!(read(&backend.ipc, test_welcome_on_fallback(window, reason)).is_err());
+        assert_eq!(shared.config_fallback().as_deref(), Some(reason));
+
+        // The redial, up to its `Hello`: the old server's word is gone.
+        runtime.block_on(handshake_of(&mut backend.ipc));
+        assert!(shared.config_fallback().is_none());
+
+        // Still on the fallback when it answers, then off it on the next.
+        assert!(read(&backend.ipc, test_welcome_on_fallback(window, reason)).is_err());
+        assert_eq!(shared.config_fallback().as_deref(), Some(reason));
+        assert!(read(&backend.ipc, test_welcome(window)).is_err());
+        assert!(shared.config_fallback().is_none());
+    }
+
+    /// A window that reads `config.toml` successfully drops the line, because
+    /// the same reload tells the server to read it again. A reload that could
+    /// not read the file proves nothing and keeps it.
+    #[gpui::test]
+    fn a_config_reload_that_read_the_file_clears_the_fallback_line(cx: &mut gpui::TestAppContext) {
+        let backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let window = suspend_test_window(cx, &backend);
+        let park = || {
+            shared.connection.lock().unwrap().config_fallback = Some("unreadable".into());
+        };
+
+        park();
+        with_view(window, cx, |view, cx| {
+            view.apply_config_reload(ConfigReloadPlan::default().rejected(), cx);
+            assert!(view.build_status_model(None, 0).accessibility_label.contains("config.toml"));
+        });
+        assert_eq!(shared.config_fallback().as_deref(), Some("unreadable"));
+
+        with_view(window, cx, |view, cx| {
+            view.apply_config_reload(ConfigReloadPlan::default(), cx);
+            assert!(!view.build_status_model(None, 0).accessibility_label.contains("config.toml"));
+        });
+        assert!(shared.config_fallback().is_none());
+    }
+
+    /// Which strip tabs wear the agent-activity glyph, by session.
+    fn agent_lit_tabs(
+        window: WindowHandle<SuspendRouterProbe>,
+        cx: &mut gpui::TestAppContext,
+    ) -> HashMap<SessionId, bool> {
+        with_view(window, cx, |view, cx| {
+            view.sync_tabs(cx);
+            let tabs = view.titlebar.read(cx).tabs();
+            tabs.iter().filter_map(|tab| Some((tab.session_id?, tab.agent_active))).collect()
+        })
+    }
+
+    /// The redial empties the activity set, so the indicator a new connection
+    /// shows is exactly what that connection's server says. A server that
+    /// replays its live leases after `SessionList` relights the tab whose
+    /// agent is still working, and the tab whose clear was sent while this
+    /// window was away stays dark instead of being lit until its session exits.
+    // @lat: [[test#GPUI Client Headless Suites#A redial starts from a clean connection]]
+    #[gpui::test]
+    fn a_replayed_activity_edge_relights_only_the_tab_still_working(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut backend = suspend_test_backend();
+        let claim = backend.ipc.window_claim().unwrap();
+        let workspace = WorkspaceId::new();
+        let (working, finished) = (SessionId::new(), SessionId::new());
+        let list = || ServerMessage::SessionList {
+            sessions: vec![
+                topology_session(working, workspace),
+                topology_session(finished, workspace),
+            ],
+            workspaces: vec![],
+            workspace_tree: None,
+        };
+        let active = |session_id| ServerMessage::AgentActivity { session_id, active: true };
+        let read = |ipc: &IpcThread, frames: &[ServerMessage]| {
+            runtime.block_on(async {
+                let bytes = framed(frames).await;
+                let watch = remote_connection::LinkWatch::default();
+                run_reader(bytes.as_slice(), reader_ctx(ipc, false), &watch, None).await
+            })
+        };
+        let expected = |working_lit, finished_lit| {
+            HashMap::from([(working, working_lit), (finished, finished_lit)])
+        };
+
+        // Both agents are working when the first connection is lost.
+        let first = [test_welcome(claim), list(), active(working), active(finished)];
+        assert!(read(&backend.ipc, &first).is_err());
+        let window = suspend_test_window(cx, &backend);
+        assert_eq!(agent_lit_tabs(window, cx), expected(true, true));
+
+        // The redial, up to its `Hello`: nothing is lit on the old server's word.
+        runtime.block_on(handshake_of(&mut backend.ipc));
+        assert_eq!(agent_lit_tabs(window, cx), expected(false, false));
+
+        // One lease ended while the window was away; the other is replayed.
+        assert!(read(&backend.ipc, &[test_welcome(claim), list(), active(working)]).is_err());
+        assert_eq!(agent_lit_tabs(window, cx), expected(true, false));
+    }
+
+    #[test]
+    fn the_local_supervisor_decides_from_how_the_connection_ended() {
+        let lost = || Err::<LinkEnd, String>("stream lost".into());
+        let disabled = scribe_common::protocol::LanRefusal::Disabled;
+        // `reclaim` is `None` where the request must not even be consulted.
+        let rows = [
+            (Ok(LinkEnd::WindowClosed), None, LocalStep::Stop),
+            (lost(), Some(false), LocalStep::Backoff),
+            (lost(), Some(true), LocalStep::RedialNow),
+            // The remote-only ends cannot come off the local socket. One that
+            // did is redialled like any other closed stream, never obeyed.
+            (Ok(LinkEnd::SessionsGone), Some(false), LocalStep::Backoff),
+            (Ok(LinkEnd::RejoinAvailable), Some(false), LocalStep::Backoff),
+            (Ok(LinkEnd::Severed(disabled)), Some(false), LocalStep::Backoff),
+            (Ok(LinkEnd::SessionsGone), Some(true), LocalStep::RedialNow),
+        ];
+        for (result, reclaim, want) in rows {
+            let asked = || reclaim.expect("a closed window must not consult the reclaim request");
+            assert_eq!(local_step(&result, asked), want, "{result:?}, reclaim {reclaim:?}");
+        }
+    }
+
+    /// The supervisors stop on the reader's typed answer alone, so the reader
+    /// has to give it: an acknowledged close of this window ends the stream as
+    /// `WindowClosed`, and a close that names another window ends nothing.
+    #[tokio::test]
+    async fn the_reader_reports_an_acknowledged_close_as_the_end_of_the_window() {
+        let ended = |closed: fn(WindowId) -> WindowId| async move {
+            let backend = suspend_test_backend();
+            let window = backend.ipc.window_claim().unwrap();
+            let bytes = framed(&[
+                test_welcome(window),
+                ServerMessage::WindowClosed { window_id: closed(window) },
+            ])
+            .await;
+            let watch = remote_connection::LinkWatch::default();
+            run_reader(bytes.as_slice(), reader_ctx(&backend.ipc, false), &watch, None).await
+        };
+        assert_eq!(ended(|window| window).await, Ok(LinkEnd::WindowClosed));
+        assert!(ended(|_| WindowId::new()).await.is_err(), "only the end of the stream ends it");
+    }
+
     #[gpui::test]
     fn serve_connection_lost_create_ack_reconnect_keeps_only_proven_origin(
         cx: &mut gpui::TestAppContext,
@@ -22771,6 +27103,7 @@ mod tests {
                     workspace_id: workspace,
                     shell_name: "bash".into(),
                     ai_launch_origin: Some(true),
+                    create_launch_id: None,
                 },
                 &ctx,
                 &mut registry,
@@ -22785,7 +27118,7 @@ mod tests {
             None,
         ));
         assert!(backend.ipc.out_rx.try_recv().is_none(), "written create is not replayed");
-        assert_eq!(ctx.ai_launch_origin.lock().unwrap().get(&known), Some(&true));
+        assert_eq!(ctx.shared.ai_launch_origin.lock().unwrap().get(&known), Some(&true));
         let mut ai_info = topology_session(server_ai, workspace);
         ai_info.ai_launch_origin = Some(true);
         let mut plain_info = topology_session(server_plain, workspace);
@@ -22799,14 +27132,14 @@ mod tests {
         while backend.ipc.out_rx.try_recv().is_some() {}
         window.update(cx, |probe, window, cx| probe.0.update(cx, |view, cx| {
             for (session, protected) in [(created, false), (known, true), (server_ai, true), (server_plain, false)] {
-                *ctx.active_session.lock().unwrap() = Some(session);
+                ctx.shared.focus.post(AttachIntent::Show(session));
                 view.handle_root_key_down(&key_down("z", gpui::Modifiers { control: true, ..Default::default() }), window, cx);
                 let message = backend.ipc.out_rx.try_recv();
                 if protected { assert!(message.is_none()); }
                 else { assert!(matches!(message, Some(ClientMessage::KeyInput { session_id, data, .. }) if session_id == session && data == b"\x1a")); }
             }
         })).unwrap();
-        let origins = ctx.ai_launch_origin.lock().unwrap();
+        let origins = ctx.shared.ai_launch_origin.lock().unwrap();
         assert_eq!(origins.get(&created), None);
         assert_eq!(origins.get(&known), Some(&true));
         assert_eq!(origins.get(&server_ai), Some(&true));
@@ -23095,8 +27428,14 @@ mod tests {
         let config = ConfigRuntime::detached(scribe_client::config::ClientConfig::from_config(
             scribe_common::config::ScribeConfig::default(),
         ));
-        let (local, _, panes, _) = TerminalView::theme_palettes(&config, false);
-        let (remote, status, remote_panes, _) = TerminalView::theme_palettes(&config, true);
+        let ThemePalettes { chrome: local, terminal_colors: panes, .. } =
+            TerminalView::theme_palettes(&config, false);
+        let ThemePalettes {
+            chrome: remote,
+            status_colors: status,
+            terminal_colors: remote_panes,
+            ..
+        } = TerminalView::theme_palettes(&config, true);
         let local = TabBarColors::from(&local);
         let remote = TabBarColors::from(&remote);
         assert_eq!(local.bg, srgba(ground_tone(panes.background)));
@@ -23358,9 +27697,9 @@ mod tests {
 
     #[test]
     fn client_parser_stops_non_startup_arguments_before_client_setup() {
-        assert_eq!(parse_client_args(["--help"]), ClientAction::Help);
-        assert_eq!(parse_client_args(["--version"]), ClientAction::Version);
-        assert_eq!(parse_client_args(["--setings"]), ClientAction::Unknown("--setings".to_owned()));
+        assert_eq!(parse_client_args(["--help"]), ClientMode::Help);
+        assert_eq!(parse_client_args(["--version"]), ClientMode::Version);
+        assert_eq!(parse_client_args(["--setings"]), ClientMode::Unknown("--setings".to_owned()));
         for arguments in [
             &["--settings"][..],
             &[restore_replay::RESTORE_CHILD_ARG][..],
@@ -23369,7 +27708,8 @@ mod tests {
             &["--unregister-launchd-inactive-for=primary"][..],
             &["--relaunch-clients-after-server=unchanged:7@70"][..],
         ] {
-            assert_eq!(parse_client_args(arguments.iter().copied()), ClientAction::Run);
+            let mode = parse_client_args(arguments.iter().copied());
+            assert!(client_argument_exit(&mode).is_none(), "{mode:?}");
         }
     }
 
@@ -23946,25 +28286,24 @@ mod tests {
             WorkspaceId::new(),
             "bash".into(),
         ));
-        *backend.shared.active_session.lock().unwrap() = Some(session);
+        backend.shared.focus.post(AttachIntent::Show(session));
         let window = suspend_test_window(cx, &backend);
         window
             .update(cx, |probe, _, cx| {
                 probe.0.update(cx, |view, cx| {
                     view.sync_tabs(cx);
                     view.reconcile_panes(cx);
-                    view.stats_config.usage.compute.cpu = false;
-                    view.stats_config.usage.compute.gpu = false;
-                    view.stats_config.usage.memory = false;
-                    view.stats_config.network = false;
+                    view.settings.stats.usage.compute.cpu = false;
+                    view.settings.stats.usage.compute.gpu = false;
+                    view.settings.stats.usage.memory = false;
+                    view.settings.stats.network = false;
                     let pane = view.pane_for(session).unwrap();
                     pane.with_terminal(|terminal| terminal.feed_output(b"before\x1b[?25l"));
                     let signal = Arc::clone(&view.shared.generation);
                     signal.visible.lock().unwrap().clear();
                     while signal.wake.notified().now_or_never().is_some() {}
                     let before = signal.generation.load(Ordering::Acquire);
-                    view.capture_pane_frames(cx);
-                    let frozen = view.pane_frame(session).unwrap();
+                    let frozen = view.capture_pane_frames(cx).frame(session).cloned().unwrap();
                     // Pause root assembly after capture but before surfaces are prepared.
                     // The producer publishes its final bytes in exactly that gap.
                     let producer = Arc::clone(&signal);
@@ -23987,13 +28326,11 @@ mod tests {
                         signal.wake.notified().now_or_never().is_some(),
                         "late commit must wake a parked renderer"
                     );
-                    view.render_frames = None;
-                    view.capture_pane_frames(cx);
+                    let next = view.capture_pane_frames(cx);
                     assert_eq!(
-                        view.pane_frame(session).unwrap().content.row_text(0).trim_end(),
+                        next.frame(session).unwrap().content.row_text(0).trim_end(),
                         "before final"
                     );
-                    view.render_frames = None;
                 });
             })
             .unwrap();
@@ -24334,6 +28671,66 @@ mod tests {
         assert!(panes[1].resize_now);
     }
 
+    #[test]
+    fn the_reader_announces_a_grid_only_for_a_session_that_has_one_and_is_not_deferred() {
+        let session = SessionId::new();
+        let streamed = GridSize { cols: 90, rows: 20 };
+        let sized = TerminalSize { cols: 90, rows: 20, cell_width: 8, cell_height: 16 };
+        let none = TerminalSize::default();
+        for (grid, defer, size, resize_now) in [
+            (Some(streamed), false, sized, true),
+            // A fresh window's first attach: nothing streamed into a grid yet.
+            (None, false, none, false),
+            // A shared display grid, or a reattaching Codex pane.
+            (Some(streamed), true, none, false),
+            (None, true, none, false),
+        ] {
+            let pane = reader_attach(session, grid, (8.0, 16.0), defer);
+            assert_eq!(
+                (pane.session_id, pane.size, pane.resize_now),
+                (session, size, resize_now),
+                "grid {grid:?}, defer {defer}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reader_attach_resizes_what_it_sized_and_parks_what_it_did_not() {
+        let mut exchange = CreateExchange::new();
+        let [sized, deferred] = std::array::from_fn(|_| SessionId::new());
+        let grid = GridSize { cols: 90, rows: 20 };
+        let panes = [
+            reader_attach(sized, Some(grid), (8.0, 16.0), false),
+            reader_attach(deferred, Some(grid), (8.0, 16.0), true),
+        ];
+        send_reader_attach(&exchange.ctx, &panes).unwrap();
+
+        let size = TerminalSize { cols: 90, rows: 20, cell_width: 8, cell_height: 16 };
+        let both = vec![sized, deferred];
+        let sent = drain_outbound(&mut exchange.backend);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [
+                    ClientMessage::AttachSessions { session_ids, dimensions },
+                    ClientMessage::Resize { session_id, size: resized },
+                    ClientMessage::Subscribe { session_ids: subscribed },
+                ] if *session_ids == both
+                    && *dimensions == [size, TerminalSize::default()]
+                    && *session_id == sized
+                    && *resized == size
+                    && *subscribed == both
+            ),
+            "unexpected attach frames: {sent:?}"
+        );
+        // The view's cache learns which pane the server has no grid for.
+        let mut geometry =
+            PaneGeometry::new(TerminalSize::default(), exchange.ctx.shared.geometry.clone());
+        geometry.announce(deferred, size);
+        assert_eq!(geometry.take_deferred(), vec![deferred]);
+        assert_eq!(geometry.announced(deferred), None);
+    }
+
     // @lat: [[lat.md/client#Client#GPUI Client Spike#Server Lifecycle Wiring]]
     #[test]
     fn fresh_window_bootstrap_is_claimed_exactly_once() {
@@ -24393,14 +28790,14 @@ mod tests {
         // Reading it arms the same restore the seeded path uses, so the record
         // becomes the baseline instead of being written over.
         runtime.adopt_geometry_record(record.clone());
-        assert_eq!(runtime.pending_position, Some(((64, 48), WindowState::Windowed)));
+        assert_eq!(runtime.position, PositionRestore::Pending((64, 48), WindowState::Windowed));
         assert_eq!(runtime.monitor.as_deref(), Some("DP-1"));
         assert_eq!(runtime.pending_desktop, Some(3));
         assert_eq!(runtime.geometry.as_ref(), Some(&record));
 
         // A windowed record has no `_NET_WM_STATE` atoms to assert, so nothing
         // is queued for the window state.
-        assert_eq!(runtime.pending_state, None);
+        assert_eq!(runtime.state, StateRestore::Done);
 
         // A window opened at its record named that window in `Hello`; there is
         // nothing left to adopt, and it starts out placing itself.
@@ -24430,17 +28827,17 @@ mod tests {
         // second is the one that has nothing else to fall back on — it was
         // never opened with `WindowBounds::Maximized` at all.
         let seeded = RestoreRuntime::from_seed(seed(Some(maximized.clone())));
-        assert_eq!(seeded.pending_state, Some(WindowState::Maximized));
+        assert_eq!(seeded.state, StateRestore::Pending(WindowState::Maximized));
         let mut adopted = RestoreRuntime::from_seed(seed(None));
         adopted.adopt_geometry_record(maximized);
-        assert_eq!(adopted.pending_state, Some(WindowState::Maximized));
+        assert_eq!(adopted.state, StateRestore::Pending(WindowState::Maximized));
 
         // Fullscreen owns an atom of its own and is queued the same way.
         let mut fullscreen = WindowGeometry::default();
         fullscreen.state = WindowState::Fullscreen;
         assert_eq!(
-            RestoreRuntime::from_seed(seed(Some(fullscreen))).pending_state,
-            Some(WindowState::Fullscreen)
+            RestoreRuntime::from_seed(seed(Some(fullscreen))).state,
+            StateRestore::Pending(WindowState::Fullscreen)
         );
 
         // A minimized record is asserted into the state it unminimizes *into*,
@@ -24451,7 +28848,7 @@ mod tests {
         minimized.restore_state = WindowState::Maximized;
         let runtime = RestoreRuntime::from_seed(seed(Some(minimized)));
         assert_eq!(runtime.pending_minimize, Some(WindowState::Maximized));
-        assert_eq!(runtime.pending_state, Some(WindowState::Maximized));
+        assert_eq!(runtime.state, StateRestore::Pending(WindowState::Maximized));
     }
 
     // @lat: [[client#Client#GPUI Client Spike#Cold Restart Restore#The state assert is verified and re-sent until it lands]]
@@ -24471,30 +28868,29 @@ mod tests {
         maximized.width = 2160;
         maximized.height = 3765;
         let mut runtime = RestoreRuntime::from_seed(seed(Some(maximized)));
-        assert_eq!(runtime.pending_position, None);
+        assert_eq!(runtime.position, PositionRestore::Done);
         assert_eq!(runtime.placement, RestorePlacement::Restoring);
 
         // While the assert holds work — queued or in flight — captures are
         // adopted as baseline, never persisted.
         let in_flight =
             StateAssert { state: WindowState::Maximized, asked_at: Instant::now(), attempts: 1 };
-        for target in [None, Some(in_flight)] {
-            runtime.state_target = target;
-            let pending = runtime.pending_state.is_some() || runtime.state_target.is_some();
-            assert!(!runtime.placement.settled(pending));
+        assert_eq!(runtime.state, StateRestore::Pending(WindowState::Maximized));
+        for state in [runtime.state, StateRestore::Asserted(in_flight)] {
+            runtime.state = state;
+            assert!(!runtime.placement_settled());
             assert_eq!(runtime.placement, RestorePlacement::Restoring);
-            runtime.pending_state = None;
         }
 
         // The assert clearing is what lets the placement converge, through the
         // same verify grace a position landing gets.
-        runtime.state_target = None;
-        assert!(!runtime.placement.settled(false));
+        runtime.state = StateRestore::Done;
+        assert!(!runtime.placement_settled());
         assert!(matches!(runtime.placement, RestorePlacement::Verifying(_)));
         if let RestorePlacement::Verifying(at) = &mut runtime.placement {
             *at = Instant::now().checked_sub(RESTORE_DEBOUNCE).unwrap();
         }
-        assert!(runtime.placement.settled(false));
+        assert!(runtime.placement_settled());
         assert_eq!(runtime.placement, RestorePlacement::Settled);
     }
 
@@ -24510,19 +28906,20 @@ mod tests {
             WorkspaceId::new(),
             "bash".into(),
         ));
-        *backend.shared.active_session.lock().unwrap() = Some(session);
+        backend.shared.focus.post(AttachIntent::Show(session));
         let window = suspend_test_window(cx, &backend);
         let _observer = window
             .update(cx, |probe, _, cx| {
                 probe.0.update(cx, |view, cx| {
                     view.sync_tabs(cx);
                     view.reconcile_panes(cx);
-                    view.grid_area
+                    view.geometry
+                        .grid_area
                         .set(Some(Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)))));
-                    view.stats_config.usage.compute.cpu = false;
-                    view.stats_config.usage.compute.gpu = false;
-                    view.stats_config.usage.memory = false;
-                    view.stats_config.network = false;
+                    view.settings.stats.usage.compute.cpu = false;
+                    view.settings.stats.usage.compute.gpu = false;
+                    view.settings.stats.usage.memory = false;
+                    view.settings.stats.network = false;
                     // TestWindow cannot supply a native handle for the full root render.
                     // Observe its real notify and run the render's deferred-size consumer.
                     cx.observe_self(TerminalView::publish_pane_sizes)
@@ -24539,8 +28936,8 @@ mod tests {
                             terminal.feed_output(b"\x1b[?25l");
                             terminal.resize(1, 1);
                         });
-                        view.pane_sizes.clear();
-                        view.restore.state_target = Some(StateAssert {
+                        view.geometry.retain_announced(|_| false);
+                        view.restore.state = StateRestore::Asserted(StateAssert {
                             state: WindowState::Maximized,
                             attempts,
                             asked_at: Instant::now().checked_sub(RESTORE_DEBOUNCE).unwrap(),
@@ -24556,7 +28953,7 @@ mod tests {
                             "restore gate must defer sizing"
                         );
                         assert!(view.complete_restored_state(observed, cx));
-                        assert!(view.restore.state_target.is_none());
+                        assert!(!view.restore.state.in_flight());
                     });
                 })
                 .unwrap();
@@ -24573,7 +28970,7 @@ mod tests {
             window
                 .update(cx, |probe, _, cx| {
                     probe.0.update(cx, |view, _| {
-                        assert!(view.pane_sizes.contains_key(&session));
+                        assert!(view.geometry.announced(session).is_some());
                     });
                 })
                 .unwrap();
@@ -24591,7 +28988,7 @@ mod tests {
             WorkspaceId::new(),
             "bash".into(),
         ));
-        *backend.shared.active_session.lock().unwrap() = Some(session);
+        backend.shared.focus.post(AttachIntent::Show(session));
         backend.shared.share.lock().unwrap().apply_roster(ShareState {
             window_id: WindowId::new(),
             participants: Vec::new(),
@@ -24603,7 +29000,8 @@ mod tests {
                 probe.0.update(cx, |view, cx| {
                     view.sync_tabs(cx);
                     view.reconcile_panes(cx);
-                    view.grid_area
+                    view.geometry
+                        .grid_area
                         .set(Some(Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)))));
                     view.publish_pane_sizes(cx);
                     let pane = view.pane_for(session).unwrap();
@@ -25166,6 +29564,53 @@ mod tests {
     }
 
     #[test]
+    fn a_backend_whose_window_failed_to_open_is_never_launched() {
+        PROCESS_SHUTDOWN.get_or_init(ProcessShutdown::for_test);
+        let prepared = prepare_window_backend(
+            TerminalSize::default(),
+            WindowBackend::claimed(WindowId::new()),
+        );
+        let sink = prepared.sink.clone();
+
+        assert!(!prepared.launch_if_opened(|_| false));
+
+        // A launched IPC thread owns the outbound queue's reader for as long
+        // as it runs. Dropped unlaunched, the queue has no reader left, so
+        // the backend can never have said `Hello`.
+        assert_eq!(
+            sink.action_completed(1, AgentActionOutcome::Failed, None),
+            Err(SinkError::Closed)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unopened_bootstrap_fails_the_action_waiting_on_its_window() {
+        PROCESS_SHUTDOWN.get_or_init(ProcessShutdown::for_test);
+        let (origin_tx, mut origin_rx) = outbound_channel();
+        let origin = IpcSink::new(origin_tx);
+        let prepared = prepare_window_backend(
+            TerminalSize::default(),
+            WindowBackend {
+                initial_session: true,
+                initial_action_completion: Some(origin.action_completion(41)),
+                ..WindowBackend::claimed(WindowId::new())
+            },
+        );
+
+        fail_unopened_bootstrap(&prepared.shared);
+
+        assert!(matches!(
+            origin_rx.recv().await,
+            Some(ClientMessage::ActionCompleted {
+                correlation_id: 41,
+                outcome: AgentActionOutcome::Failed,
+                created_session_id: None,
+            })
+        ));
+        assert!(prepared.shared.initial_session.take_action_completion().is_none());
+    }
+
+    #[test]
     fn claimed_target_bootstrap_creates_no_initial_session_and_reports_open_status() {
         let backend = WindowBackend::claimed(WindowId::new());
         assert!(!backend.initial_session);
@@ -25246,6 +29691,58 @@ mod tests {
 
     // @lat: [[client#Client#GPUI Client Spike#Project groups in one region]]
     #[gpui::test]
+    fn a_new_tab_keeps_the_region_board_until_its_directory_names_another_project(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let window = suspend_test_window(cx, &backend);
+        let region = WorkspaceId::new();
+        let [first, opened] = std::array::from_fn(|_| SessionId::new());
+        let set_cwd =
+            |id, cwd: &str| shared.chrome_metadata.lock().unwrap().set_cwd(id, cwd.into());
+        for id in [first, opened] {
+            shared.tabs.lock().unwrap().insert_active(TabEntry::new(id, region, "bash".into()));
+        }
+        set_cwd(first, "/work/api/src");
+        window
+            .update(cx, |probe, _, cx| {
+                probe.0.update(cx, |view, cx| {
+                    let mut config = scribe_common::config::ScribeConfig::default();
+                    config.workspaces.roots = vec!["/work".into()];
+                    view.config = ConfigRuntime::detached(
+                        scribe_client::config::ClientConfig::from_config(config),
+                    );
+                    let tree = topology_leaf(region, vec![first, opened]);
+                    view.shell.adopt_server_tree(&tree, &[first, opened].into_iter().collect(), cx);
+                    view.shell.apply_workspace_info(
+                        &WorkspaceInfo {
+                            workspace_id: region,
+                            name: Some("api".into()),
+                            accent: None,
+                            project_root: Some("/work/api".into()),
+                        },
+                        cx,
+                    );
+                    view.shell.show_tab(region, opened, cx);
+                    let live = |terminal: &mut TerminalView, ctx: &mut Context<TerminalView>| {
+                        terminal.sync_tabs(ctx);
+                        terminal.beads_live_regions(ctx).contains(&region)
+                    };
+                    assert!(live(view, cx), "the opened tab has not said where it is");
+                    set_cwd(opened, "/work/api");
+                    assert!(live(view, cx));
+                    set_cwd(opened, "/work/other");
+                    assert!(!live(view, cx), "the region is still filed under the other project");
+                    set_cwd(opened, "/tmp");
+                    assert!(!live(view, cx), "a tab outside every root shows no project");
+                });
+            })
+            .unwrap();
+    }
+
+    // @lat: [[client#Client#GPUI Client Spike#Project groups in one region]]
+    #[gpui::test]
     fn project_groups_follow_cwd_without_switching_or_splitting(cx: &mut gpui::TestAppContext) {
         let backend = suspend_test_backend();
         let shared = backend.shared.clone();
@@ -25260,7 +29757,7 @@ mod tests {
             set_cwd(id, cwd);
         }
         shared.tabs.lock().unwrap().show(c);
-        *shared.active_session.lock().unwrap() = Some(c);
+        shared.focus.post(AttachIntent::Show(c));
         window
             .update(cx, |probe, _, cx| {
                 probe.0.update(cx, |view, cx| {
@@ -25295,7 +29792,7 @@ mod tests {
                     view.sync_tabs(cx);
                     assert_eq!(order(view), [a, b, c, home]);
                     // Replay can acknowledge another pane after restoring focus.
-                    *shared.active_session.lock().unwrap() = Some(a);
+                    shared.focus.post(AttachIntent::Show(a));
                     assert_eq!(view.ai_tab_cwd(cx), Some("/fork/api".into()));
                     assert_eq!(shared.tabs.lock().unwrap().active_session_in(region), Some(c));
                     assert_eq!(view.shell.region_count(cx), 1);
@@ -25633,7 +30130,7 @@ mod tests {
             started.try_send(batch.into_iter().next().unwrap().1).unwrap();
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
         };
-        let drain = tokio::spawn(run_drain(in_rx, sink.clone(), apply));
+        let drain = tokio::spawn(run_drain(in_rx, sink.clone(), apply, |_| {}));
         in_tx
             .send(InboundEvent::PaneRebuild {
                 session_id,
@@ -25662,6 +30159,151 @@ mod tests {
         assert!(writer_task.await.unwrap().is_err());
     }
 
+    /// A pane whose parse panicked on another thread while holding the
+    /// attached set, the way a prompt-mark op holds it in [`apply_batch`].
+    fn poison_pane_and_attached(pane: &Arc<PaneGrid>, attached: &Arc<Mutex<HashSet<SessionId>>>) {
+        let (grid, held) = (Arc::clone(pane), Arc::clone(attached));
+        let died = std::thread::spawn(move || {
+            grid.with_stream(|_| {
+                let _live = held.lock().unwrap();
+                panic!("a parser bug inside one pane");
+            });
+        })
+        .join();
+        assert!(died.is_err());
+        assert!(pane.is_poisoned() && attached.is_poisoned());
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[test]
+    fn a_batch_panic_leaves_no_lock_or_pane_unusable() {
+        let session_id = SessionId::new();
+        let panes = Arc::new(Mutex::new(PaneGrids::new(20, 3)));
+        let marks = Arc::new(Mutex::new(PromptMarks::new()));
+        let attached = Arc::new(Mutex::new(HashSet::from([session_id])));
+        let generation = RedrawSignal::default();
+        let pane = panes.lock().unwrap().pane(session_id);
+        let batch = || {
+            ipc_bridge::coalesce([InboundEvent::PaneOutput { session_id, bytes: b"x".to_vec() }])
+        };
+
+        poison_pane_and_attached(&pane, &attached);
+        // Left alone, every later batch for every pane resolves to nothing.
+        assert!(apply_batch(&batch(), &panes, &attached, &marks).changed_sessions.is_empty());
+
+        recover_from_batch_panic(&panes, &attached, &marks, &generation);
+        assert!(!attached.is_poisoned(), "the reader thread takes this lock too");
+        assert!(panes.lock().unwrap().existing(session_id).is_none(), "the dead grid is gone");
+        assert_eq!(
+            apply_batch(&batch(), &panes, &attached, &marks).changed_sessions,
+            HashSet::from([session_id]),
+            "output reaches a fresh grid"
+        );
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[test]
+    fn a_panic_in_one_pane_does_not_cost_the_others_their_batch() {
+        let (bad, good) = (SessionId::new(), SessionId::new());
+        let panes = Arc::new(Mutex::new(PaneGrids::new(20, 3)));
+        let marks = Arc::new(Mutex::new(PromptMarks::new()));
+        let attached = Arc::new(Mutex::new(HashSet::from([bad, good])));
+        let healthy_grid = panes.lock().unwrap().pane(good);
+        // The healthy pane has work on both sides of the bad pane's.
+        let batch = ipc_bridge::coalesce([
+            InboundEvent::PaneOutput { session_id: good, bytes: b"before".to_vec() },
+            InboundEvent::PaneOutput { session_id: bad, bytes: b"boom".to_vec() },
+            InboundEvent::PromptMark {
+                session_id: good,
+                kind: PromptMarkKind::PromptStart,
+                exit_code: None,
+            },
+            InboundEvent::PaneOutput { session_id: bad, bytes: b"never applied".to_vec() },
+        ]);
+
+        let outcome = apply_batch_with(&batch, &panes, &attached, |op, session, stream| {
+            assert!(session != bad, "a parser bug in one pane");
+            apply_pane_op(op, session, stream, &marks)
+        });
+        assert_eq!(outcome.report.panicked, vec![bad]);
+        assert!(outcome.changed_sessions.contains(&good));
+        assert_eq!(marks.lock().unwrap().marks(good).len(), 1, "work after the panic was lost");
+
+        recover_from_batch_panic(&panes, &attached, &marks, &RedrawSignal::default());
+        let registry = panes.lock().unwrap();
+        assert!(registry.existing(bad).is_none(), "the pane that panicked is replaced");
+        assert!(
+            registry.existing(good).is_some_and(|grid| Arc::ptr_eq(&grid, &healthy_grid)),
+            "the healthy pane kept its grid"
+        );
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[tokio::test]
+    async fn a_presenting_pass_that_panics_replaces_the_pane_and_keeps_running() {
+        let (bad, good) = (SessionId::new(), SessionId::new());
+        let (out_tx, mut out_rx) = outbound_channel();
+        let worker = PaneWorker {
+            panes: Arc::new(Mutex::new(PaneGrids::new(20, 3))),
+            generation: Arc::new(RedrawSignal::default()),
+            sink: IpcSink::new(out_tx),
+        };
+        let healthy_grid = worker.panes.lock().unwrap().pane(good);
+        let bad_grid = Arc::new(Mutex::new(worker.panes.lock().unwrap().pane(bad)));
+        let target = Arc::clone(&bad_grid);
+        let burst_the_parser_cannot_take = move |pane: &PaneGrid| {
+            let doomed = std::ptr::eq(pane, Arc::as_ptr(&target.lock().unwrap()));
+            pane.with_stream(|_| assert!(!doomed, "a paced burst the parser cannot take"));
+            1
+        };
+        let is_repaint = |message: &ClientMessage| matches!(message, ClientMessage::AttachSessions { session_ids, .. } if *session_ids == [bad]);
+        let mut escaped = 0;
+        let mut repaints = 0;
+        for _ in 0..ipc_bridge::MAX_PANE_REPAIRS + 3 {
+            *bad_grid.lock().unwrap() = worker.panes.lock().unwrap().pane(bad);
+            // The task keeps going however often one pane panics, and the
+            // healthy pane's clean pass each time buys the bad one nothing.
+            assert!(worker.run_pass(&mut escaped, burst_the_parser_cannot_take.clone()).await);
+            // A poisoned pane would keep reporting the work that woke the task.
+            assert!(worker.panes.lock().unwrap().existing(bad).is_none());
+            repaints += std::iter::from_fn(|| out_rx.try_recv()).filter(is_repaint).count();
+        }
+        assert_eq!(repaints, ipc_bridge::MAX_PANE_REPAIRS as usize, "bounded per pane");
+        assert_eq!(escaped, 0, "a contained panic is not the task's");
+        assert!(
+            worker
+                .panes
+                .lock()
+                .unwrap()
+                .existing(good)
+                .is_some_and(|grid| Arc::ptr_eq(&grid, &healthy_grid))
+        );
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[test]
+    fn a_panic_on_the_ipc_thread_marks_the_window_disconnected() {
+        let connected = Arc::new(AtomicBool::new(true));
+        let generation = Arc::new(RedrawSignal::default());
+        let guard = || IpcThreadGuard {
+            connected: Arc::clone(&connected),
+            generation: Arc::clone(&generation),
+        };
+
+        // A thread that returns normally leaves the flag to the supervisor.
+        drop(guard());
+        assert!(connected.load(Ordering::Acquire));
+
+        let held = guard();
+        let died = std::thread::spawn(move || {
+            let _guard = held;
+            panic!("the reader hit a bug");
+        })
+        .join();
+        assert!(died.is_err());
+        assert!(!connected.load(Ordering::Acquire));
+    }
+
     #[test]
     fn mark_only_batch_repaints_prompt_and_command_status() {
         let session_id = SessionId::new();
@@ -25683,6 +30325,58 @@ mod tests {
             marks.lock().unwrap().marks(session_id).last().unwrap().status,
             session_lifecycle::CommandStatus::Failure
         );
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#The display ring follows the configured scrollback]]
+    #[gpui::test]
+    fn configured_scrollback_reaches_new_and_live_panes(_cx: &mut gpui::TestAppContext) {
+        let numbered = |count: usize| {
+            (1..=count).map(|row| format!("l{row:02}")).collect::<Vec<_>>().join("\r\n")
+        };
+        let panes = Mutex::new(PaneGrids::new(20, 3));
+        let prompt_marks = Arc::new(Mutex::new(PromptMarks::default()));
+        let configured = |scrollback_lines: u32| scribe_common::config::TerminalConfig {
+            scrollback_lines,
+            ..Default::default()
+        };
+
+        // A pane minted after the window read its config keeps that many rows.
+        apply_scrollback_capacity(&panes, &prompt_marks, &configured(6));
+        let session = SessionId::new();
+        let pane = panes.lock().unwrap().pane(session);
+        pane.with_terminal(|terminal| terminal.feed_output(numbered(12).as_bytes()));
+        assert_eq!(pane.frame().unwrap().metrics.history_size, 6);
+
+        // A reload that shrinks the ring drops the live pane's oldest rows and
+        // shifts its absolute-row marks, as a server-driven trim would.
+        prompt_marks.lock().unwrap().record(
+            session,
+            PromptMarkKind::PromptStart,
+            None,
+            session_lifecycle::PromptAnchor {
+                history: 5,
+                screen_lines: 3,
+                ..session_lifecycle::PromptAnchor::default()
+            },
+        );
+        apply_scrollback_capacity(&panes, &prompt_marks, &configured(2));
+        assert_eq!(pane.frame().unwrap().metrics.history_size, 2);
+        assert_eq!(
+            prompt_marks
+                .lock()
+                .unwrap()
+                .marks(session)
+                .iter()
+                .map(|m| m.abs_pos)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+
+        // A reload that grows it lets later output fill the larger ring, and a
+        // value above the shared maximum is clamped to it rather than refused.
+        apply_scrollback_capacity(&panes, &prompt_marks, &configured(u32::MAX));
+        pane.with_terminal(|terminal| terminal.feed_output(numbered(40).as_bytes()));
+        assert!(pane.frame().unwrap().metrics.history_size > 6);
     }
 
     #[gpui::test]
@@ -25853,6 +30547,36 @@ mod tests {
             pane.with_terminal(|terminal| (terminal.viewport_top_abs(), terminal.display_offset())),
             Some((12, 0))
         );
+    }
+
+    // @lat: [[client#GPUI Client Spike#Prompt Marks And Jumps#A rebuild that drops rows moves the marks]]
+    #[gpui::test]
+    fn a_rebuild_that_drops_rows_moves_the_marks(_cx: &mut gpui::TestAppContext) {
+        let session = SessionId::new();
+        let mut grids = PaneGrids::new(20, 3);
+        let pane = grids.pane(session);
+        let prompt_marks = Arc::new(Mutex::new(PromptMarks::default()));
+        let apply = |op: &PaneOp| {
+            pane.with_stream(|stream| apply_pane_op(op, session, stream, &prompt_marks))
+                .expect("pane accepts the operation");
+        };
+        let first_mark = || prompt_marks.lock().unwrap().marks(session)[0].abs_pos;
+
+        apply(&rebuild_op(&numbered_snapshot_with_history(12)));
+        apply(&PaneOp::PromptMark { kind: PromptMarkKind::PromptStart, exit_code: None });
+        let recorded = first_mark();
+        assert!(recorded >= 12, "the prompt was marked below twelve rows of history");
+
+        // The replacement holds eight fewer rows of history. The next mark the
+        // drain applies settles the stored one against the grid first.
+        apply(&rebuild_op(&numbered_snapshot_with_history(4)));
+        apply(&PaneOp::PromptMark { kind: PromptMarkKind::CommandEnd, exit_code: Some(0) });
+        assert_eq!(first_mark(), recorded - 8);
+
+        // A rebuild that drops nothing moves nothing.
+        apply(&rebuild_op(&numbered_snapshot_with_history(4)));
+        apply(&PaneOp::PromptMark { kind: PromptMarkKind::CommandStart, exit_code: None });
+        assert_eq!(first_mark(), recorded - 8);
     }
 
     #[gpui::test]

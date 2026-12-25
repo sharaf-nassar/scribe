@@ -15,7 +15,6 @@ use scribe_common::ids::SessionId;
 use scribe_common::protocol::ServerMessage;
 use scribe_common::terminal_images::TerminalImageCapabilities;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 /// One synthetic viewer connection: a real bounded output queue, its drain
 /// task, and the pipe the gate reads delivered frames back out of.
@@ -77,7 +76,7 @@ pub async fn begin_attach_viewer(
     let (reader, write_half) = tokio::io::duplex(1 << 20);
     let (sink, _drain) = spawn_output_queue(write_half, new_live_session_registry());
     sink.set_image_capabilities(capabilities);
-    let writer: SharedWriter = Arc::new(Mutex::new(ClientSink::new(sink.clone())));
+    let writer: SharedWriter = Arc::new(ClientSink::new(sink.clone()));
     begin_sink_attach(client_writer, &writer, additive).await;
     ProbeViewer { writer, sink, reader }
 }

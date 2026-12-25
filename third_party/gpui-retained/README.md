@@ -10,6 +10,13 @@ https://github.com/zed-industries/zed at revision
 `f96212f2c50f54d93712fa130d6226b1ce7d76b5`.
 Each crate retains upstream `LICENSE-APACHE`. Root `NOTICE` records attribution.
 
+`UPSTREAM` records that revision and the directories left out in a form
+`tools/check-gpui-fork.sh` reads. `scribe-retained.patch` is the complete
+difference between upstream and the two crates here (11 files, +979/−129
+lines), and the check fails when the tree is anything other than upstream plus
+that patch. `REBASING.md` is the procedure for changing the fork or moving the
+pin.
+
 Everything the build needs is here; upstream's `examples/`, `docs/`, `tests/`
 and `benches/` are not, because nothing in Scribe compiles them and they were
 most of the copied bytes, a single example GIF being 4.3 MB of them. The
@@ -19,8 +26,10 @@ removed with them, so no target dangles. `gpui/resources/` stays because
 
 Upstream's own `gpui` unit tests cannot run here in any case: they
 `include_bytes!` fonts from Zed's repository-root `assets/` directory, which is
-not part of either crate. Lint these packages with `--lib`, as the project's
-gates do, rather than `--all-targets`.
+not part of either crate. Lint these packages with `--lib` rather than
+`--all-targets`. No project gate builds or lints this workspace on its own: it
+is compiled as a dependency of `scribe-client`, and `tools/check-gpui-fork.sh`
+checks its contents, not its lints.
 
 This directory has its own workspace. Its manifest copies inherited dependency,
 edition, publication and lint settings from that upstream revision. Upstream

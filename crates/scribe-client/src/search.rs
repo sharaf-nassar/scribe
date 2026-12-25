@@ -31,12 +31,13 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::beads_panel::{next_grapheme_boundary, previous_grapheme_boundary};
 use crate::selection::SelectionPoint;
 use crate::tab_bar::srgba;
+use crate::viewport::ViewportMap;
 
-/// A single regex match on the grid, in absolute grid coordinates.
+/// A single regex match on the grid, in grid-line coordinates.
 ///
 /// `start`/`end` are inclusive cell endpoints in reading order, matching the
-/// [`crate::selection::SelectionRange`] coordinate convention (row 0 = viewport
-/// top, negative rows = scrollback).
+/// [`crate::selection::SelectionRange`] coordinate convention (row 0 = top of
+/// the live screen, negative rows = scrollback).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchMatch {
     pub start: SelectionPoint,
@@ -300,46 +301,46 @@ pub fn visible_highlights(
             if row >= rows {
                 return None;
             }
-            let start_col = usize::from(hit.col_start).min(last_col);
-            let end_col = usize::from(hit.col_end).min(last_col);
-            if end_col < start_col {
-                return None;
-            }
-            Some(MatchHighlight { row, start_col, end_col, current: index == current })
+            highlight_on(hit, row, last_col, index == current)
         })
         .collect()
 }
 
+/// One match's span on viewport row `row`, with its columns clamped to the
+/// last painted column.
+fn highlight_on(
+    hit: &ServerMatch,
+    row: usize,
+    last_col: usize,
+    current: bool,
+) -> Option<MatchHighlight> {
+    let start_col = usize::from(hit.col_start).min(last_col);
+    let end_col = usize::from(hit.col_end).min(last_col);
+    (end_col >= start_col).then_some(MatchHighlight { row, start_col, end_col, current })
+}
+
 /// Return the scroll needed to reveal `match_row` in the active viewport.
 ///
-/// Server match rows share Alacritty's grid coordinate space: the live screen
-/// begins at zero and scrollback rows are negative. The viewport is therefore
-/// `-display_offset..rows-display_offset`; a match outside it lands at the
-/// viewport's middle row, matching the retired winit client's find navigation.
+/// Server match rows are grid lines: the live screen begins at zero and
+/// scrollback rows are negative. A match is in view when some painted row
+/// shows its line, which `viewport` answers with the split-scroll pin taken
+/// into account: a line behind the pinned rows is not on screen, though the
+/// plain offset range says it is. A match out of view lands on the middle of
+/// the scrolled rows, matching the retired winit client's find navigation.
 #[must_use]
 pub fn scroll_delta_to_current_match(
     match_row: i32,
-    rows: usize,
+    viewport: &ViewportMap,
     history_size: usize,
-    display_offset: usize,
 ) -> Option<Scroll> {
-    if rows == 0 {
+    if viewport.rows() == 0 || viewport.rows_showing(match_row).next().is_some() {
         return None;
     }
 
-    let offset = i32::try_from(display_offset).unwrap_or(i32::MAX);
-    let visible_top = offset.saturating_neg();
-    let visible_bottom =
-        i32::try_from(rows.saturating_sub(1)).unwrap_or(i32::MAX).saturating_sub(offset);
-    if (visible_top..=visible_bottom).contains(&match_row) {
-        return None;
-    }
-
-    let target_row = i32::try_from(rows.saturating_sub(1)).unwrap_or(i32::MAX) / 2;
-    let target_offset = target_row
-        .saturating_sub(match_row)
-        .clamp(0, i32::try_from(history_size).unwrap_or(i32::MAX));
-    let delta = target_offset.saturating_sub(offset);
+    let to_i32 = |rows: usize| i32::try_from(rows).unwrap_or(i32::MAX);
+    let target_row = to_i32(viewport.top_rows().saturating_sub(1)) / 2;
+    let target_offset = target_row.saturating_sub(match_row).clamp(0, to_i32(history_size));
+    let delta = target_offset.saturating_sub(to_i32(viewport.display_offset()));
     (delta != 0).then_some(Scroll::Delta(delta))
 }
 
@@ -854,25 +855,27 @@ impl FindOverlayView {
         self.matches.get(self.current).map(|hit| hit.row)
     }
 
-    /// The visible spans the paint path highlights for a `rows` x `cols` grid.
+    /// The visible spans the paint path highlights for a `cols`-wide grid.
     ///
-    /// Search rows are relative to the live screen, while the snapshot's rows
-    /// are relative to the active viewport. Rebase before passing them to
-    /// [`visible_highlights`], whose viewport-only contract stays unchanged.
+    /// Search rows are grid lines, relative to the live screen, while the
+    /// snapshot's rows are relative to the painted viewport. `viewport` maps
+    /// one onto the other, the split-scroll pin included, so a match is
+    /// painted on every row that shows its line and on no other.
     #[must_use]
-    pub fn highlights(
-        &self,
-        rows: usize,
-        cols: usize,
-        display_offset: usize,
-    ) -> Vec<MatchHighlight> {
-        let offset = i32::try_from(display_offset).unwrap_or(i32::MAX);
-        let matches = self
-            .matches
+    pub fn highlights(&self, viewport: &ViewportMap, cols: usize) -> Vec<MatchHighlight> {
+        let Some(last_col) = cols.checked_sub(1) else {
+            return Vec::new();
+        };
+        self.matches
             .iter()
-            .map(|hit| ServerMatch { row: hit.row.saturating_add(offset), ..hit.clone() })
-            .collect::<Vec<_>>();
-        visible_highlights(&matches, self.current, rows, cols)
+            .enumerate()
+            .flat_map(|(index, hit)| {
+                let current = index == self.current;
+                viewport
+                    .rows_showing(hit.row)
+                    .filter_map(move |row| highlight_on(hit, row, last_col, current))
+            })
+            .collect()
     }
 
     /// Adopt a newer `SearchResults` reply, if there is one.
@@ -1752,6 +1755,52 @@ mod overlay_tests {
         assert_eq!(view.read_with(cx, |o, _| o.current_index()), 1);
     }
 
+    // @lat: [[test#GPUI Client Headless Suites#Find overlay#A match behind the split-scroll pin is scrolled into view]]
+    #[test]
+    fn a_match_behind_the_pin_is_scrolled_into_view() {
+        use crate::viewport::ViewportMap;
+        // Eight rows scrolled four up, the last five pinned to lines 3..=7:
+        // rows 0..=2 show lines -4..=-2, and lines -1..=2 sit behind the pin.
+        let pinned = ViewportMap::pinned(8, 4, 5, 3);
+        for line in [-4, -2, 3, 7] {
+            assert!(scroll_delta_to_current_match(line, &pinned, 40).is_none(), "line {line}");
+        }
+        // The plain offset range -4..=3 calls line -1 visible. It is not on
+        // screen, so it is brought to the middle of the three scrolled rows.
+        assert!(pinned.rows_showing(-1).next().is_none());
+        let Some(Scroll::Delta(delta)) = scroll_delta_to_current_match(-1, &pinned, 40) else {
+            panic!("a hidden match must scroll");
+        };
+        let offset = usize::try_from(4 + delta).expect("a forward offset");
+        assert_eq!(ViewportMap::pinned(8, offset, 5, 3).rows_showing(-1).collect::<Vec<_>>(), [1]);
+
+        // Without a pin nothing changes: in range is in view.
+        let plain = ViewportMap::scrolled(8, 4);
+        assert!(scroll_delta_to_current_match(-1, &plain, 40).is_none());
+        assert!(matches!(scroll_delta_to_current_match(-9, &plain, 40), Some(Scroll::Delta(8))));
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Find overlay#Matches inside the split-scroll pin are painted on their own rows]]
+    #[gpui::test]
+    fn matches_inside_the_pin_are_painted_on_their_own_rows(cx: &mut TestAppContext) {
+        let (view, _log) = overlay(cx);
+        view.update(cx, |overlay, ctx| overlay.push_str("x", ctx));
+        let mut results = FindResults::default();
+        // Lines -4 and 3 are on screen; line -1 sits behind the pin.
+        results.accept("x".to_owned(), vec![hit(-4, 0, 1), hit(-1, 0, 1), hit(3, 0, 1)]);
+        view.update(cx, |overlay, ctx| overlay.adopt_results(&results, ctx));
+
+        // Eight rows scrolled four up, the last five pinned to lines 3..=7.
+        let viewport = crate::viewport::ViewportMap::pinned(8, 4, 5, 3);
+        let rows = view
+            .read_with(cx, |overlay, _| overlay.highlights(&viewport, 80))
+            .into_iter()
+            .map(|highlight| highlight.row)
+            .collect::<Vec<_>>();
+        // The plain offset painted line -1 on row 3 and line 3 on row 7.
+        assert_eq!(rows, [0, 3]);
+    }
+
     // @lat: [[test#GPUI Client Headless Suites#Find overlay#Cycling wraps and drives the counter]]
     #[gpui::test]
     fn cycling_wraps_in_both_directions(cx: &mut TestAppContext) {
@@ -1791,16 +1840,17 @@ mod overlay_tests {
                 scroll_delta_to_current_match(
                     view.read_with(cx, |overlay, _| overlay.current_match_row())
                         .expect("current match"),
-                    4,
+                    &crate::viewport::ViewportMap::scrolled(4, 0),
                     8,
-                    0,
                 ),
                 Some(Scroll::Delta(5))
             ),
             "cycling a negative scrollback row must move it onto the viewport"
         );
         assert_eq!(
-            view.read_with(cx, |overlay, _| overlay.highlights(4, 80, 5)),
+            view.read_with(cx, |overlay, _| {
+                overlay.highlights(&crate::viewport::ViewportMap::scrolled(4, 5), 80)
+            }),
             vec![super::MatchHighlight { row: 1, start_col: 0, end_col: 5, current: true }],
             "the moved viewport must paint the current match"
         );

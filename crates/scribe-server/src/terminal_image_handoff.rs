@@ -2,6 +2,9 @@
 //!
 //! A hot reload pauses PTY reads wherever the last one ended and hands the
 //! successor everything it needs to resume without the application noticing.
+//! The pause is the bounded reader park in
+//! [`crate::ipc_server::pause_pty_readers_for_handoff`]; the crash-recovery
+//! dump reuses this export with the readers live.
 //! For images that is three distinct things, and dropping any one of them is a
 //! visible regression:
 //!
@@ -20,7 +23,7 @@
 //! scene rather than a truncated one. The successor then shows that session
 //! with no images instead of half a scene, and its text is untouched.
 
-use scribe_common::kitty_decode::KittyTransferState;
+use crate::kitty_decode::KittyTransferState;
 use scribe_common::terminal_images::{
     TerminalImageGeneration, TerminalImageReplayMessage, TerminalOutputSequence, TerminalScreenKind,
 };

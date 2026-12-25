@@ -109,6 +109,22 @@ rebuild. macOS renders through Metal and ignores it.
 
  provides per-side padding (top/right/bottom/left) with a `clamped()` helper that enforces the `0.0..=50.0` range.  is a three-variant enum (`Block`, `Beam`, `Underline`).
 
+### Where a default is stated
+
+A config struct with a hand-written `Default` carries `#[serde(default)]` on the struct, so a key missing from its table is filled from that `Default` and each default is stated once.
+
+Adding a key is a field plus a line in the `Default` impl, with no serde attribute. `AiStateEntry` keeps per-field attributes because its colour is required and it has no `Default`; the structs that derive `Default` keep per-field `#[serde(default)]`; `ClipboardPolicyConfig` and `AgentApiConfig` deserialize by hand in order to clamp. [[test#Config bounds#An empty table equals the default]] holds all of them to the same rule: an absent table, an empty one, and one missing any single key give the same values.
+
+### Numeric bounds
+
+Each numeric range a setting has is stated once, as a [[crates/scribe-common/src/config.rs#Bound]] constant beside the config types. The settings stepper is built from it and the settings write path clamps with it.
+
+A `*_BOUND` limits the setting itself. [[crates/scribe-common/src/config.rs#ScribeConfig#clamped]] applies every one of them whenever a config reaches the program from a file: in `load_config`, in a profile import, and when a stored profile is switched to. Nothing ever runs on a value outside it. These are the presentation and memory limits: font size (6–72, the floor being the size the renderer never draws below), font weights (100–900), line padding (0–20), opacity (0–1), `scrollbar_width` (0–20), focus border width (1–10), tab bar padding (0–20), status bar height (8–48), tab height (16–60), an explicit prompt-bar font size (8–32), indicator height (1–10), scrollback lines (0–100,000) and the OSC 52 write cap.
+
+A `*_SETTINGS_RANGE` is only what the settings window offers and writes. The runtime acts on these values as given, so a file may hold a value outside the range and loading leaves it alone: the update-check interval in hours (1–168), an AI state's pulse (0–5000 ms) and timeout (0–120 s), the notification timeout (0–120 s), the two remote ports (1024–65535) and the participant limit (0–64).
+
+Loading also applies the two floors the runtime enforces itself: an update-check interval below 300 s is raised to 300, and a negative state timeout to zero.
+
 ### Inline Custom Theme
 
 [[crates/scribe-common/src/config.rs#ThemeConfig]] supplies foreground,
@@ -141,7 +157,7 @@ terminal images.
 
 `scroll_pin` (bool, default `false`) enables split-scroll in AI panes, but only while the pane is in the normal screen buffer; alternate-screen TUIs fall back to the regular live view. `preserve_ai_scrollback` (bool, default `true`) strips AI-session `CSI 3 J` scrollback clears, resets its trim epoch on prompt/attention boundaries, captures the epoch baseline after the first filtered redraw, and trims later redraw clears back to that baseline so committed transcript history survives without duplicate inline frames piling up.
 
-Prompt bar fields: `prompt_bar` (bool), `prompt_bar_font_size` (`Option<f32>`, 8–32, unset by default), `prompt_bar_position` (: Top or Bottom), and optional row-surface overrides for the first row, second row, text, first icon, and latest icon. Unset, the strip follows `appearance.font_size` so its text matches the terminal text beside it; a value pins an explicit size and is clamped to 8–32 when written through the settings stepper.
+Prompt bar fields: `prompt_bar` (bool), `prompt_bar_font_size` (`Option<f32>`, 8–32, unset by default), `prompt_bar_position` (: Top or Bottom), and optional row-surface overrides for the first row, second row, text, first icon, and latest icon. Unset, the strip follows `appearance.font_size` so its text matches the terminal text beside it; a value pins an explicit size and is held to 8–32, both when the settings stepper writes it and when a file is loaded ([[common#Configuration#Numeric bounds]]).
 
  independently toggles CPU, memory, GPU, and network display.  wraps a single `enabled` flag for shell prompt marks.  maps an  to the matching integration toggle.
 

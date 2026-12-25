@@ -10,7 +10,7 @@ use serde::Deserialize;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
-use scribe_common::config::{UpdateChannel, UpdateConfig};
+use scribe_common::config::{UPDATE_CHECK_INTERVAL_MIN_SECS, UpdateChannel, UpdateConfig};
 use scribe_common::error::ScribeError;
 use scribe_common::protocol::{ServerMessage, UpdateCheckResultState, UpdateProgressState};
 
@@ -107,9 +107,27 @@ pub struct UpdaterHandle {
     install: tokio::sync::mpsc::Sender<()>,
     dismiss: tokio::sync::mpsc::Sender<()>,
     check: tokio::sync::mpsc::Sender<CheckReplyTx>,
+    /// The `[update]` settings the task runs on, replaced on config reload.
+    settings: tokio::sync::watch::Sender<UpdateConfig>,
 }
 
 impl UpdaterHandle {
+    /// Hand the running task the `[update]` settings of a config reload.
+    ///
+    /// Settings equal to the ones in force are not a change, so the reload of
+    /// an unrelated setting never touches the periodic schedule.
+    pub fn reconfigure(&self, config: &UpdateConfig) {
+        self.settings.send_if_modified(|current| {
+            let changed = current.enabled != config.enabled
+                || current.check_interval_secs != config.check_interval_secs
+                || current.channel != config.channel;
+            if changed {
+                *current = config.clone();
+            }
+            changed
+        });
+    }
+
     /// Signal the updater to begin downloading and installing the latest version.
     pub fn trigger(&self) {
         if self.install.try_send(()).is_err() {
@@ -176,6 +194,7 @@ struct UpdaterReceivers {
     install: tokio::sync::mpsc::Receiver<()>,
     dismiss: tokio::sync::mpsc::Receiver<()>,
     check: tokio::sync::mpsc::Receiver<CheckReplyTx>,
+    settings: tokio::sync::watch::Receiver<UpdateConfig>,
 }
 
 /// Spawn the background updater task and return a handle for IPC control.
@@ -183,27 +202,34 @@ pub fn spawn_updater(window_shares: WindowShares, config: UpdateConfig) -> Updat
     let (install_tx, install_rx) = tokio::sync::mpsc::channel(1);
     let (dismiss_tx, dismiss_rx) = tokio::sync::mpsc::channel(1);
     let (check_tx, check_rx) = tokio::sync::mpsc::channel(1);
+    let (settings_tx, settings_rx) = tokio::sync::watch::channel(config);
 
-    let receivers = UpdaterReceivers { install: install_rx, dismiss: dismiss_rx, check: check_rx };
-    tokio::spawn(run_updater_loop(window_shares, receivers, config));
+    let receivers = UpdaterReceivers {
+        install: install_rx,
+        dismiss: dismiss_rx,
+        check: check_rx,
+        settings: settings_rx,
+    };
+    tokio::spawn(run_updater_loop(window_shares, receivers));
 
-    UpdaterHandle { install: install_tx, dismiss: dismiss_tx, check: check_tx }
+    UpdaterHandle {
+        install: install_tx,
+        dismiss: dismiss_tx,
+        check: check_tx,
+        settings: settings_tx,
+    }
 }
 
 // ── Background loop ───────────────────────────────────────────────
 
-async fn run_updater_loop(
-    window_shares: WindowShares,
-    receivers: UpdaterReceivers,
-    config: UpdateConfig,
-) {
-    if !config.enabled {
+async fn run_updater_loop(window_shares: WindowShares, receivers: UpdaterReceivers) {
+    if !receivers.settings.borrow().enabled {
         info!("auto-update polling disabled by config — manual checks still allowed");
     }
 
     let http = http_client().clone();
 
-    run_updater_select_loop(window_shares, receivers, http, config).await;
+    run_updater_select_loop(window_shares, receivers, http).await;
 }
 
 /// Returns the process-wide configured `reqwest::Client` used for all
@@ -234,21 +260,36 @@ pub fn http_client() -> &'static reqwest::Client {
     })
 }
 
+/// The periodic check schedule for `config`: a first tick `INITIAL_DELAY` from
+/// now, so the loop starts immediately and manual checks are responsive even
+/// within the startup grace period, then one per configured interval.
+fn periodic_schedule(config: &UpdateConfig) -> tokio::time::Interval {
+    let check_interval =
+        Duration::from_secs(config.check_interval_secs.max(UPDATE_CHECK_INTERVAL_MIN_SECS));
+    let first_tick = tokio::time::Instant::now() + INITIAL_DELAY;
+    tokio::time::interval_at(first_tick, check_interval)
+}
+
+/// Whether moving from `old` to `new` settings starts the periodic schedule
+/// over, as a fresh server would.
+///
+/// Turning polling on does, because the ticks that elapsed while it was off
+/// were never consumed and would otherwise all fire at once. A new interval
+/// does. A new channel alone does not: the next check simply uses it.
+fn restarts_schedule(old: &UpdateConfig, new: &UpdateConfig) -> bool {
+    (new.enabled && !old.enabled) || new.check_interval_secs != old.check_interval_secs
+}
+
 async fn run_updater_select_loop(
     window_shares: WindowShares,
     mut receivers: UpdaterReceivers,
     http: reqwest::Client,
-    config: UpdateConfig,
 ) {
     // Track which version we last notified about so dismiss works correctly.
     let dismissed: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
 
-    // Periodic interval. Using `interval_at` schedules the first tick at
-    // `now + INITIAL_DELAY`, so the loop starts immediately and manual
-    // checks are responsive even within the startup grace period.
-    let check_interval = Duration::from_secs(config.check_interval_secs.max(300));
-    let first_tick = tokio::time::Instant::now() + INITIAL_DELAY;
-    let mut interval = tokio::time::interval_at(first_tick, check_interval);
+    let mut config = receivers.settings.borrow_and_update().clone();
+    let mut interval = periodic_schedule(&config);
 
     loop {
         tokio::select! {
@@ -265,6 +306,23 @@ async fn run_updater_select_loop(
             Some(()) = receivers.dismiss.recv() => {
                 info!("update notification dismissed by user");
             }
+            Ok(()) = receivers.settings.changed() => {
+                let reloaded = receivers.settings.borrow_and_update().clone();
+                if restarts_schedule(&config, &reloaded) {
+                    interval = periodic_schedule(&reloaded);
+                }
+                info!(
+                    enabled = reloaded.enabled,
+                    channel = ?reloaded.channel,
+                    check_interval_secs = reloaded.check_interval_secs,
+                    "update settings reloaded"
+                );
+                config = reloaded;
+            }
+            // Every branch above is off once the handle is gone and polling
+            // is disabled: nothing can ever arrive again, so the task ends
+            // here instead of panicking in a `select!` with nothing to poll.
+            else => break,
         }
     }
 }
@@ -391,7 +449,7 @@ async fn try_install(
     )
     .await;
 
-    let (asset_path, sig_path, _stage) = download_both(client, &asset_url, &sig_url).await?;
+    let (asset_path, sig_path, stage) = download_both(client, &asset_url, &sig_url).await?;
 
     broadcast(
         &ServerMessage::UpdateProgress { state: UpdateProgressState::Verifying },
@@ -399,7 +457,8 @@ async fn try_install(
     )
     .await;
 
-    let verified_asset = verify_signature(&asset_path, &sig_path)?;
+    let verified_asset =
+        run_blocking_install_step(move || verify_signature(&asset_path, &sig_path)).await?;
 
     broadcast(
         &ServerMessage::UpdateProgress { state: UpdateProgressState::Installing },
@@ -407,9 +466,33 @@ async fn try_install(
     )
     .await;
 
-    let hot_reload_succeeded = install_update(&verified_asset)?;
+    // The staging directory moves into the step with the asset: it must
+    // outlive the install even if this task is dropped while the install is
+    // still running, and it is removed when the install returns, as before.
+    let hot_reload_succeeded = run_blocking_install_step(move || {
+        let _stage = stage;
+        install_update(&verified_asset)
+    })
+    .await?;
 
     Ok((version, hot_reload_succeeded))
+}
+
+/// Run one synchronous install stage on the blocking pool.
+///
+/// Verification reads the whole package into memory. The install then waits on
+/// the polkit prompt and all of `dpkg` (Linux), or on the bundle swap and the
+/// handoff poll (macOS). That is minutes, and it spans the hot handoff this
+/// same process has to serve, so it must not park a Tokio worker. The updater
+/// task still awaits the stage, which keeps installs one at a time.
+async fn run_blocking_install_step<T, F>(step: F) -> Result<T, ScribeError>
+where
+    F: FnOnce() -> Result<T, ScribeError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(step).await.map_err(|e| ScribeError::UpdateInstallFailed {
+        reason: format!("install step did not run to completion: {e}"),
+    })?
 }
 
 // ── Core update logic ─────────────────────────────────────────────
@@ -1057,5 +1140,103 @@ async fn broadcast(msg: &ServerMessage, window_shares: &WindowShares) {
     // cold-restart, the machine it sits at instead.
     for writer in crate::ipc_server::connected_local_window_writers(window_shares).await {
         crate::ipc_server::send_message(&writer, msg).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An install stage blocks for minutes and spans the hot handoff this
+    /// process serves, so the runtime must keep running tasks meanwhile. On
+    /// this single-threaded test runtime a stage run inline would never see
+    /// the signal that only another task can send.
+    #[tokio::test]
+    async fn an_install_stage_leaves_the_runtime_free_to_run_other_tasks() {
+        let (served, waiting) = std::sync::mpsc::channel::<()>();
+        tokio::spawn(async move { served.send(()).is_ok() });
+
+        let stage = run_blocking_install_step(move || {
+            waiting
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|e| ScribeError::UpdateInstallFailed { reason: e.to_string() })
+        });
+
+        assert!(stage.await.is_ok(), "the runtime stalled behind the install stage");
+    }
+
+    fn update_settings(enabled: bool, check_interval_secs: u64) -> UpdateConfig {
+        UpdateConfig { enabled, check_interval_secs, channel: UpdateChannel::Stable }
+    }
+
+    /// A reload hands the running task new `[update]` settings, and settings
+    /// equal to the ones in force are not a change, so reloading some other
+    /// setting never disturbs the schedule.
+    #[tokio::test]
+    async fn a_reload_reaches_the_updater_only_when_its_settings_changed() {
+        let (install, _install_rx) = tokio::sync::mpsc::channel(1);
+        let (dismiss, _dismiss_rx) = tokio::sync::mpsc::channel(1);
+        let (check, _check_rx) = tokio::sync::mpsc::channel(1);
+        let (settings, mut seen) = tokio::sync::watch::channel(update_settings(false, 86_400));
+        let handle = UpdaterHandle { install, dismiss, check, settings };
+
+        handle.reconfigure(&update_settings(false, 86_400));
+        assert!(!seen.has_changed().expect("sender alive"), "same settings are not a change");
+
+        handle.reconfigure(&update_settings(true, 86_400));
+        assert!(seen.has_changed().expect("sender alive"));
+        assert!(seen.borrow_and_update().enabled, "polling is back on without a restart");
+
+        let beta = UpdateConfig { channel: UpdateChannel::Beta, ..update_settings(true, 86_400) };
+        handle.reconfigure(&beta);
+        assert_eq!(seen.borrow_and_update().channel, UpdateChannel::Beta);
+    }
+
+    /// With polling off and the handle dropped, every branch of the loop's
+    /// `select!` is disabled. The task has to end there; it used to panic.
+    #[tokio::test]
+    async fn the_updater_task_ends_once_its_handle_is_gone_and_polling_is_off() {
+        let (install, install_rx) = tokio::sync::mpsc::channel(1);
+        let (dismiss, dismiss_rx) = tokio::sync::mpsc::channel(1);
+        let (check, check_rx) = tokio::sync::mpsc::channel(1);
+        let (settings, settings_rx) = tokio::sync::watch::channel(update_settings(false, 86_400));
+        let receivers = UpdaterReceivers {
+            install: install_rx,
+            dismiss: dismiss_rx,
+            check: check_rx,
+            settings: settings_rx,
+        };
+        drop(UpdaterHandle { install, dismiss, check, settings });
+
+        let task = tokio::spawn(run_updater_select_loop(
+            crate::ipc_server::new_window_shares(),
+            receivers,
+            http_client().clone(),
+        ));
+        let ended = tokio::time::timeout(Duration::from_secs(5), task).await;
+        assert!(matches!(ended, Ok(Ok(()))), "the task must end cleanly: {ended:?}");
+    }
+
+    /// Turning polling on, or changing its interval, starts the schedule over;
+    /// turning it off or switching channel leaves the schedule alone.
+    #[test]
+    fn only_enabling_or_a_new_interval_restarts_the_schedule() {
+        let off = update_settings(false, 86_400);
+        let on = update_settings(true, 86_400);
+        assert!(restarts_schedule(&off, &on));
+        assert!(restarts_schedule(&on, &update_settings(true, 3_600)));
+        assert!(!restarts_schedule(&on, &off));
+        assert!(!restarts_schedule(&on, &on));
+        let beta = UpdateConfig { channel: UpdateChannel::Beta, ..on.clone() };
+        assert!(!restarts_schedule(&on, &beta));
+    }
+
+    /// A stage that dies must surface as a failed install, not take the
+    /// updater task down with it.
+    #[tokio::test]
+    async fn an_install_stage_that_panics_is_reported_as_a_failed_install() {
+        let outcome = run_blocking_install_step::<(), _>(|| panic!("stage died")).await;
+
+        assert!(matches!(outcome, Err(ScribeError::UpdateInstallFailed { .. })));
     }
 }

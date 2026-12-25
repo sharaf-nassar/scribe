@@ -119,15 +119,25 @@ pub struct AgentResponse {
 
 impl AgentResponse {
     /// Downgrade snapshot states for callers that did not advertise support.
+    ///
+    /// The payloads are matched without a wildcard, so a new one does not
+    /// compile until it is said whether it carries session states.
     pub fn make_background_wait_compatible(&mut self) {
-        if let Ok(AgentPayload::World { snapshot } | AgentPayload::Siblings { snapshot }) =
-            &mut self.result
-        {
-            for state in
-                snapshot.sessions.iter_mut().filter_map(|session| session.ai_state.as_mut())
-            {
-                state.make_background_wait_compatible();
+        match &mut self.result {
+            Ok(AgentPayload::World { snapshot } | AgentPayload::Siblings { snapshot }) => {
+                for state in
+                    snapshot.sessions.iter_mut().filter_map(|session| session.ai_state.as_mut())
+                {
+                    state.make_background_wait_compatible();
+                }
             }
+            Ok(
+                AgentPayload::ReadScreen { .. }
+                | AgentPayload::DispatchAction { .. }
+                | AgentPayload::WriteInput
+                | AgentPayload::Capabilities { .. },
+            )
+            | Err(_) => {}
         }
     }
 }

@@ -162,7 +162,16 @@ every underline kind reaches the phone as its own number, inverse and hidden
 cells are folded into the phone's own ANSI colours, held modifiers become the bits the key
 encoder reads, a paste is plain text within the limit, a fingerprint reads as
 the words its computer shows, a failed socket is worded without the system's
-error number, and only a lost link is worth trying again.
+error number whether it failed a dial, a link or a handshake, and only a
+lost link is worth trying again. One of each failure the shared client
+reports must get its code, a sentence and its place among the codes that
+mean a lost link. Every refusal must get a sentence of its own that carries
+neither the reason's name nor a developer's wording, the same one a
+session's control status shows; the walk over them is written so that a
+refusal added to the shared client stops it compiling. A role newer than the
+app views. A session the demo computer does not have, asked for through the
+bridge the app calls, must be reported as ended with the link still
+answering.
 
 What the app shares with the desktop is pinned where it cannot be shared
 outright. `scribe-remote-core` tests that agent states keep their fixed names
@@ -235,6 +244,46 @@ withdrawals at a registered local window: the one sent before the window
 advertised `Hello.lan_approval_dismiss` never arrives, so the first frame it
 reads is the one sent after.
 
+## Remote Listener Retry
+
+A remote transport that is wanted and down is retried by itself, without ever re-asking the keyring or disturbing a listener that is up.
+
+The tests in `crates/scribe-server/src/ipc_server/remote_reconcile.rs` pin the schedule under a paused clock: only a wanted transport without a listener is retried, at 1, 2, 4 … 60 s; a missing identity waits for a reload while the other transport keeps retrying; a reload is served at once and starts the backoff over; and the LAN transport is looked at every 15 s without the Tailscale one being reconciled.
+
+`crates/scribe-server/src/ipc_server/tests/remote_reconcile.rs` pins what a pass reports, given what tailscaled or the network read found and a runtime whose identity is already decided, so nothing asks the daemon, the interfaces or the keyring. A port still held by another listener fails every bind and the pass after it is released binds; later passes keep the same accept task; a listener short of one address is rebound only after a reload; and a LAN pass whose binds all fail leaves nothing advertised.
+
+`a_timed_pass_neither_asks_the_keyring_again_nor_forgets_a_failed_bind` runs the supervisor's own pass ([[crates/scribe-server/src/ipc_server/remote.rs#RemoteSupervision#pass]]), the whole body of its loop, three times on a timer and once as a reload: a refused identity stays refused and a short listener keeps its failed address until the reload. The schedule tests above drive a copy of the loop, so this is the one that fails if the reload-only step moves.
+
+`a_config_reload_pokes_the_remote_supervisor_before_its_other_work` in `crates/scribe-server/src/ipc_server.rs` holds the live registry, which everything a reload does after applying the file waits on, and checks the supervisor is poked while the reload is still blocked.
+
+A LAN listener coming up (which starts real mDNS) is not covered here.
+
+## Env Store Session Lifecycle
+
+A session's env-capture state leaves memory when the session ends, a kept envelope gets its last pending write, and a deleted one does not come back.
+
+The `tests_lifecycle` module of `crates/scribe-server/src/env_store/mod.rs` drives the persist task against an in-memory envelope store whose writes wait for a permit, so a write can be held in flight under a paused clock. A retired session's armed change is written and then everything is forgotten; a session with nothing pending is forgotten without a write. A write held across forget-then-delete (what `CloseSession` does) is deleted again when it lands and leaves no status behind; the same write for a session that is still there stands and reports `Active`. A write that outlives a move is removed from the window the session left and the next persist lands at the new one; a write that outlives a move away and back, with no export in between, keeps the envelope and writes the current delta over it; a write that outlives an off-and-on leaves the replacement's envelope alone and the newest value saved; `forget_window` forgets only the sessions writing into that window.
+
+`the_sweep_retires_env_state_of_sessions_that_are_no_longer_live` in `crates/scribe-server/src/ipc_server.rs` removes one of two fixture sessions from the live registry, as the exit funnel does, and checks that the sweep forgets that one alone.
+
+Not covered: the real state directory and keystore under these races, and the 30 s timer itself.
+
+## Agent Activity After Reconnect
+
+A window that asks for its session list is told which of its sessions an agent is acting on, not only on the next edge.
+
+`a_session_list_is_followed_by_the_agent_activity_already_under_way` in `crates/scribe-server/src/ipc_server.rs` takes a lease on one of two sessions, reads its first edge, dispatches `ListSessions` as a reconnecting client does, and reads the list followed by the same active edge again and nothing for the idle session.
+
+## A Peer Without Its Window
+
+A remote desktop that no longer belongs to its window is not told about the window and cannot add to it.
+
+`a_peer_that_lost_its_window_is_told_nothing_about_it` in `crates/scribe-server/src/ipc_server.rs` dispatches `ListSessions`, `Subscribe`, `RequestSnapshot`, `RequestBeadsBoard` and `CreateWorkspace` as a remote connection that holds the window id and is still attached to its sessions but is not in the share, and reads no frame back; the same five from the connection the share names produce the session list, the board and a new workspace. The guard table's pinned name lists in `message_policy.rs` carry the same five in the membership class.
+
+`guests_of_a_share_its_owner_left_are_told_they_lost_the_window` detaches the owner of a free-for-all share and reads, on a guest's socket, `ShareEnded { OwnerClosed }` and then `WindowTakenOver`; the guest is no longer a member and its sink is gone from the window's session. `guests_of_a_share_switched_to_take_control_hear_why_before_they_are_displaced` pins the same order for the other way a share ends under its guests: the owner's switch back to take control sends `ShareEnded { ModeChangedToSingleController }` and then `WindowTakenOver`.
+
+`a_remote_rejoining_a_window_the_owner_took_back_lands_as_lost_control` covers the one way a welcomed peer was not a member: under a sharing config the owner takes the window back, and the displaced remote's next claim, plain or takeover, is lost-control and adds nobody to the share.
+
 ## Mobile Connection Trust
 
 The portable client must verify a saved host key before sending session data, on either route, and invalidate failed streams without retrying requests.
@@ -267,6 +316,9 @@ Desktop attachment sets, window shares and both sessions remain intact.
 A second test connects the real portable client through the production LAN
 handler over mutual TLS, reads a session, severs its transport and verifies the
 connection slot is released without closing either PTY.
+A third parks a pinned phone between its TLS handshake and its preamble,
+withdraws the pin, and verifies the late preamble is refused `Declined` with
+no slot or sever registration left behind.
 Preamble fixtures decode the new offer through the legacy message type on both
 the tailnet and LAN transports, verify its reserved desktop version cannot be
 mistaken for a compatible client, and decode offer-less legacy frames of both
@@ -320,6 +372,33 @@ changes the host grid only while controlling, narrower on a phone and wider on
 an iPad; release returns it to 80 columns.
 Ordinary tests never start this listener, and no user shell or live server is used.
 
+`connection_link_test.dart` runs the real `Connection` against a computer
+that fails on demand. `Connection` is handed the function that makes each
+attempt's dialer; `FakeHost` and `FakeRemote` in `test/support.dart` stand in
+for the bridge's dial and session, while which failures mean a lost link stays
+the Rust side's answer. On the test's own clock it requires a dropped link to
+be redialled after 0.5, 1, 2, 4 and 8 seconds and then left to the user, with
+or without a session open; a redial that connects to reopen that session and
+start the count again; a session gone by then to be reported and not
+reopened; a first dial that fails, and a link ended by a refusal, to redial
+nothing; a refused request that leaves the link up to keep it; control that
+ends to drop unsent strokes and latched modifiers; and input cut off mid-send
+or left unconfirmed to leave a warning the reconnect keeps, never sent again.
+Scrolling the screen left up while a redial waits must not call the redial
+off; leaving the computer, the background and the user's own redial must.
+A session that ends on the computer must return the app to the list on the
+same link with nothing redialled and no control released, as must opening
+one that has just ended; when the link itself proves gone it is replaced.
+`demo_test.dart` asks the demo computer for a session it does not have, so
+the code crosses the real bridge. An error that is no `Failure`, met while
+reading a screen, the session list or a project, or while opening a
+session, must end the link with a message, be reported, and redial nothing.
+Leaving a session while it is still being opened, or while text is still
+crossing the link, must leave the link free to open another and warn of
+nothing later; leaving while a redial has its link but not its list must
+dial again and watch that link's list. In Rust, a computer that ends the
+connection must be told apart from a refusal and count as a lost link.
+
 The driver passes `--no-uninstall` to `flutter test` and `--keep-app-running`
 to `flutter drive`, because both otherwise uninstall the app when they finish
 and an uninstall takes its home-screen icon with it; it force-stops the app
@@ -339,7 +418,8 @@ builds; the viewer test keeps the injected path. Going back from the session
 must not open a further connection, which the fixture's exact count checks.
 Because typing now raises the real keyboard on a phone, the soak's memory
 figures include the 64 MB of window buffers Android adds the first time any
-keyboard appears; `apps/mobile/README.md` records how that was isolated. A
+keyboard appears; `apps/mobile/MEASUREMENTS.md` records how that was isolated,
+with every dated figure these runs produced. A
 timed-out wait reports the text on screen, since the app blocks screenshots.
 
 `--latency` sets `SCRIBE_MOBILE_ECHO`, which makes the fixture echo every input
@@ -535,6 +615,8 @@ Overlay, dialog, and paste tests fail on observable output rather than leaving s
 
 `settings-entry.sh` and `settings-theme-picker.sh` check live behavior instead of collecting static page and hover screenshots. `settings-anchor.sh` measures the settings window's center on X11, both at first open and after moving its parent and raising settings again.
 
+`settings-singleton.sh` drives the standalone `--settings` process from outside: a second launch exits and the first window moves over the launcher rectangle it sent, the server's quit frame ends the process and leaves its geometry on disk, the next launch opens at that size, and a close requested through the window manager (Alt+F4) saves the geometry as well.
+
 The screenshot-only reconnect script was removed in favor of attach, server-lifecycle, and cold-restart assertions. Font zoom remains solely in `terminal-zoom.sh`, which checks both pixels and published cell geometry.
 
 ### Compact unit matrices
@@ -552,7 +634,11 @@ two-leaf authoritative window tree.
 
 Success coverage asserts both trees, session ownership, env coordinates,
 controller and viewer severance, source refresh, and destination activity-lease
-rebroadcast.
+rebroadcast. One fixture arms a held mobile lease, a pending paced resize and a
+sink no participant owns on a session, then requires `TransferWorkspace`,
+`TransferTab` and a cross-window `MoveWorkspace` each to leave no lease holder
+and no pending resize. A non-controlling participant naming an existing window
+as the target is refused `NoWindowControl` by both transfers.
 
 Refusal tests serialize the workspace manager and env coordinates before and
 after capability, handoff, ownership, sole-workspace, target-collision, and
@@ -584,11 +670,11 @@ Workspace-manager tests derive exact populated-target edge trees, bidirectional
 swap trees, ownership maps, and sole-source close/refusal outcomes. Server tests
 activate unchanged live sessions over real PTY pairs in two populated windows.
 They assert no replacement session is created, both env owners and workspace
-identities survive, and outgoing sinks/attached sets are severed.
+identities survive, and outgoing sinks, and the attachments with them, are severed.
 
 Share-route coverage runs a swap between two shared windows, each with a
 remote participant. It asserts symmetry in both directions: every moved
-session ends with no sink, no session attachment, and no armed pending resize
+session ends with no sink and no armed pending resize
 (armed through the pacer before the move), while sessions that stayed keep
 their window's sink; and neither window's participants retain a departed
 session or adopt an arriving one. The frame oracle then reads each of the four
@@ -599,9 +685,10 @@ dispatcher leaves it alive) while the destination window is authorized, that a
 remote participant holding control is refused `NoSourceWindowControl` with a
 byte-identical state snapshot, and that the session-initiated route flips to
 the destination window while an unmapped legacy session keeps its start-time
-window. The disconnect race replays the source connection's pre-move attached
-set against the registry after the destination has attached the arrived
-session, asserting neither its sink nor its attachment is clobbered.
+window. The disconnect race runs the source connection's disconnect cleanup,
+which asks every live session for that connection's sink, after the destination
+has attached the arrived session, asserting neither its sink nor its attachment
+is clobbered.
 
 Sole-source coverage removes the empty `WindowShare`, reads `Moved` plus
 `WindowClosed`, retries the same move id, then named-MessagePack round-trips the
@@ -648,6 +735,28 @@ Disabling the server-owned control drops its worker and filesystem watchers, clo
 #### Receiver reacquires after re-enable
 
 The tracker receives both live transitions and takes a fresh single-consumer event receiver after the watcher restarts.
+
+#### Waiting on Git never holds the running check
+
+With the repository map held by someone slow to let go, a queued registration, a queued sweep and a queued stop each leave `is_running` and the receiver hand-off answering at once.
+
+#### Git runs outside the repository map
+
+A push made after a repository is entered and before its baseline is in is reported once the baseline is installed.
+
+The first test registers a repository in two steps, checks the map is free in between, pushes, sees nothing reported for four debounce periods, installs the baseline and receives the push as a same-OID generation. The second pins the registration number: a baseline taken for a registration that was released and made again is not installed into the new one, so the new registration still waits for its own.
+
+`a_baseline_that_failed_is_taken_by_the_worker_for_everyone_registered` enters a repository, registers it a second time, fails the first registration's baseline, and checks the repository stays entered, the worker takes the baseline, and a push is then reported. `a_baseline_that_keeps_failing_is_retried_with_longer_waits_and_then_given_up` pins the waits (1, 5, 30 s) and, with no worker running, that the repository is released only after the last retry, and never over one failed rescan of a repository that has a baseline.
+
+`the_sweep_resolves_paths_before_it_takes_the_repository_map` hands a symlink to the checkout to the whole sweep, which keeps the repository, and to the half that runs under the map, which does not follow it and releases the repository.
+
+#### Git has a deadline
+
+A command returns its status and both streams however much it prints, and one past its deadline is killed with everything it started.
+
+The second test runs a shell that starts a 60 s `sleep` holding both pipes and waits on it, with a 500 ms deadline: the call returns without output inside ten seconds and the `sleep` is gone, which a kill of the shell alone would not achieve. Linux only, because it reads `/proc`.
+
+`ending_a_command_that_cannot_be_killed_yet_does_not_wait_for_it` gives `end_overdue` a command that stays alive however it is asked and whose wait blocks until the test releases it: the call returns within its grace, and the wait is found on a reaper thread. `stopping_does_not_wait_for_a_worker_that_is_stuck` does the same for the worker join: a stuck thread is left running, a finished one is joined, a panicked one is reported.
 
 #### Loose refs emit pushed head
 
@@ -776,7 +885,7 @@ Disabling clears all retained heads and dismissals. In a single-controller move 
 What windows and phones are shown is one view the server owns, and a finished head leaves it by the clock. See [[server#Server#Sessions#GitHub Actions Tracking#Shown heads]].
 
 `a_new_head_makes_way_for_itself_among_finished_ones_only` in
-`crates/scribe-common/src/protocol.rs` tests the one rule the server and
+`crates/scribe-common/src/protocol/ci.rs` tests the one rule the server and
 every window apply: a head already shown is replaced where it stands, a new
 head drops finished ones but not a run still going, and the head cap holds.
 `a_finished_head_is_shown_for_a_stated_time_and_a_running_one_until_it_ends`
@@ -805,7 +914,7 @@ Shared unit tests pin wire compatibility, DTO redaction, capability mapping, err
 
 `crates/scribe-common/src/agent.rs` serializes every request, payload, response, world DTO, screen DTO, action result, capability, policy mode, and typed error, then rejects forbidden keys including launch id, prompt state/text, conversation id, model, tool, and agent metadata. The exhaustive automation-action test asserts every current action uses the ordinary or destructive capability intended for it.
 
-`crates/scribe-common/src/protocol.rs` round-trips the request, response, prompt, activity, correlated-action, and completion frames. Legacy Hello/Welcome schemas omit `agent_api` and must decode to false; newer fields remain ignorable by old named-MessagePack schemas.
+`crates/scribe-common/src/protocol/tests/agent.rs` round-trips the request, response, prompt, activity, correlated-action, and completion frames. In `protocol/tests/capabilities.rs`, legacy Hello/Welcome schemas omit `agent_api` and must decode to false; newer fields remain ignorable by old named-MessagePack schemas.
 
 `crates/scribe-common/src/config.rs` proves an absent `[agent_api]` table leaves every axis at `Deny`, over-ceiling numerics clamp to their hard limits, and unknown keys are tolerated. Server config projection tests prove separate loads carry changed modes into the snapshot used by `ConfigReloaded`.
 
@@ -904,6 +1013,26 @@ The two-process model keeps the server connection alive across many short-lived 
 ### Error Model
 
 Two exit codes distinguish failure kinds.  has two variants: `TestFailure` (exit 1) for assertion mismatches, and `InfraError` (exit 2) for socket, spawn, or timeout problems.
+
+## In-Process Probes Under cargo test
+
+`crates/scribe-test/tests/probes.rs` runs each of the eighteen in-process `scribe-test` probes as its own process, with the arguments its `tests/e2e` wrapper script uses, so `just test` and the Quality workflow cover them.
+
+The probes drive production seams with no server, socket or display, but they are subcommands of a binary, so `cargo test` never reached them: only the Docker func image and the manually dispatched macOS workflow did, and neither `just e2e` nor any CI job names the wrapper scripts. Each test gives its probe a scratch directory under the system temp dir, a cleared environment, and `HOME`, every XDG directory and `TMPDIR` pointed into that scratch, then requires exit 0 and a non-empty evidence file. So the settings probe writes its `config.toml` there and never into the config of whoever runs the tests.
+
+The probes stay separate processes because the decode scheduler and the image policy are process-wide `OnceLock`s, and a mutex runs them one at a time because several carry wall-clock budgets tuned for a probe running alone. All eighteen take six to eleven seconds in a debug build. The cost is one more build per platform: `cargo test` now also compiles and links the non-test `scribe-test` binary, about 25 seconds on four cores once its dependencies are built. The shell wrappers remain the entry points that publish evidence under `test-output/` for [[test#Test Harness#Terminal Image Release Gate]].
+
+### Golden wire fixture matches the encoder
+
+`golden_wire_fixture_matches_the_encoder` runs `terminal-image-ipc` against `tests/e2e/fixtures/terminal-images/ipc.json` on every platform, so a wire change that leaves the golden bytes behind fails `cargo test`.
+
+`ipc_fixtures::verify` fails on a `remote_protocol_version` mismatch or on any byte of drift in the named MessagePack records. Nothing automatic ran it before, which is how the fixture stayed stale from 2026-10-30 to 2026-12-19 across at least three commits that changed the wire (two local-handshake fields and the remote protocol version). After an intended wire change, set the fixture's version if it moved, run the probe with `--dump`, and copy the `messagepack_hex` map it writes into the fixture.
+
+### Every probe passes as its wrapper runs it
+
+The other seventeen probes run on Linux, one `#[test]` each, and are `#[ignore]`d on other platforms until an automatic run has shown them green there.
+
+They are accounting, client replay, client scene, convergence, framing, handoff, Kitty decode, mutations, observer parity, replay, replies and sharing, scheduler, server state, settings, Sixel decoder, state seam and transfer lifecycle. Nothing in them is Linux-specific and `tests/native-macos/terminal-images-metal.sh` runs the same set natively, but only from the manual workflow; `cargo test -p scribe-test -- --ignored` runs them anywhere. The settings test also repeats its wrapper's check that the run log carries no image payload bytes. `terminal-image-contract.sh` is a Python check rather than a probe and is not covered here.
 
 ## Terminal Image Client Scene
 
@@ -2207,7 +2336,7 @@ Dropping an old endpoint does not unlink a replacement socket that now occupies 
 
 A rollback-style client still acquires `client.sock` when strict-prefix focus endpoint debris exists beside it.
 
-## Server Lifecycle
+## Server Process Control
 
 Start, stop, and hot-reload the scribe-server process from tests using PID-file tracking and socket polling.
 
@@ -2260,8 +2389,17 @@ Offline shell harness for Debian `postinst` behavior so packaging regressions ca
 
 `tests/install/postinst-regressions.sh` sources only function definitions from
 `dist/debian/postinst`, then tests fixtures without a live user session. It
-checks zombie client exits, that stopping a remote window records its dial
-environment while a local client leaves no record, and the Vulkan-less upgrade guard: a failed probe
+checks zombie client exits, that stopping a remote window records exactly the
+lines of `tests/install/fixtures/remote-reopen-record` (the fixture the
+client's own reopen test reads) while a local client leaves no record, that a
+client taking two seconds to flush after SIGTERM is allowed to finish while one
+that ignores SIGTERM is ended by SIGKILL, that three such clients cost one
+stop window rather than three, that a client list rewritten to `-1`, `1`,
+shell syntax, an oversized number and another process of the same user gets
+only the real client signalled (with `kill` wrapped so the case sees every
+signal and forwards none that would be dangerous), that the list is read as
+numbers from a regular file only, the order of `cold_restart_server`'s
+steps against stubbed `systemctl`, `pkill` and `pgrep`, and the Vulkan-less upgrade guard, which must ignore a client copy left in the user's state directory or reached through a symlink and restore only from the root-owned stash: a failed probe
 restores the preinst stash, leaves a running session alive, emits a warning,
 and disables relaunch. A stubborn predecessor fixture records the real PID,
 start time, and executable hash, then requires the bounded retirement helper to
@@ -2273,13 +2411,92 @@ server that keeps writing after its bind-ready line, then runs
 the state-dir `upgrade.log` — `readlink` reports `(deleted)` if the log was
 unlinked underneath it. `just test-install-vulkan-guard` runs the harness in a
 disposable Debian container. The same offline fixture runs both AI-hook
-installers, requires unmatched Claude and Codex `SessionEnd` registrations and
-Codex's trusted-hash state, then drives malformed payloads through both
-adapters with a failing `python3` shim to prove each emits `state_cleared`
-without parsing the payload. Beads diagnostics run with a sanitized PATH,
+installers the way their callers do, with `--hook-source` and no
+`SCRIBE_INSTALL_PREFIX`, requires unmatched Claude and Codex `SessionEnd`
+registrations and Codex's trusted-hash state, then drives malformed payloads
+through both adapters with a failing `python3` shim to prove each emits
+`state_cleared` without parsing the payload. A second Claude run passes a
+relative `--hook-source=dist` and requires every registered command and the
+`statusLine` to name the absolute `dist` directory, while a run with neither
+flag nor variable must fall back to a packaged location. The two installers
+are deliberately two files rather than one sourced helper, since any packaging
+list that missed the helper would fail every install at `source`; instead the
+harness requires their three shared blocks (the `--hook-source` parsing, the
+Python prelude with its runner, and the agent-skill install apart from its
+heading, skill directory and closing message) to be identical. `tests/install/codex-config-fixtures.py`
+then runs the Codex installer over every directory in
+`tests/install/fixtures/codex/`: a starting `config.toml`/`hooks.json` pair and
+the pair it must leave behind, covering a fresh directory, a trusted third-party
+hook in each config shape, both pre-consolidation layouts, each legal spelling
+of the features table, a commented header after it, the duplicate table older
+installers appended, and two inputs the installer must refuse untouched. Each
+fixture runs twice; the second run must keep both files' inode and mtime, and
+where Python has `tomllib` the result must parse, keep everything outside
+`[features]` and `[hooks]`, and point every trust entry at the hook it names.
+Beads diagnostics run with a sanitized PATH,
 proving lookup finds the target user's executable `~/.local/bin/bd` without
 running it; a forced miss must remain nonfatal and explain that boards stay
 hidden until `bd` is installed.
+
+Both one-shot migrations that `postinst` runs as root on every configure are
+pinned too. The prompt-bar colour migration must leave a config without the
+legacy key untouched down to its inode, rename a lone `prompt_bar_bg` while
+keeping value comments and file mode, re-mix an old two-colour override through
+the documented formulas, drop the legacy key beside its replacement, and leave
+an unparseable value alone. The workspace-notes cleanup must delete only
+`workspace_notes.toml` and its `.tmp` siblings, be idempotent, and refuse a
+state directory that is a symlink.
+
+A symlink case plants a link to a victim file at the runtime-generation stamp,
+the restart-required flag and `upgrade.log`, and a link to a victim directory
+at the state directory itself. Each write must leave the victim's content,
+mode, owner and mtime untouched and end with a plain file of its own at the
+name; a dangling link must not be followed into a new file, the successor's
+stdout must be the replaced log, a symlinked state directory must be refused,
+and one owned by another uid must not count as safe.
+
+The last block drives `upgrade_running_server`, the `configure` path for a
+server that is already running, the way dpkg does: under `set -e`, against a
+fixture state directory, with `systemctl`, `pgrep`, predecessor retirement, the
+cold restart and the client relaunch replaced by stubs that record their calls.
+An unchanged binary and runtime must leave the server alone while a changed
+client is still relaunched; a ready successor must retire the captured
+predecessor, record the runtime generation and never be signalled; a failed
+handoff under the updater's defer flag must stop only the successor and leave
+the old server and its clients untouched; and the same failure with no old
+server left must cold-restart without asking.
+
+Six more cases pin the three hot-reload outcomes of
+[[server#Server#Handoff#Installer status file]]. A successor that logs nothing
+must be accepted on the status file alone. One that writes `committed` and
+never `ready` must still be alive after both waits, with no cold restart, no
+client stopped, the predecessor retired and a degraded report naming its PID;
+the same holds for a binary without a status file once its log shows
+`handoff received`. A status file naming another PID must neither count as
+ready nor shield an uncommitted successor. A successor that dies after
+committing is replaced by a cold restart. `stop_uncommitted_upgrade_server`
+must refuse a successor whose commit landed late, ignore a symlinked status
+file, and stop only a successor with nothing to its name.
+
+Two cases use a successor that turns ready only once the old server is gone,
+as one blocked on the singleton lock does, and retire a real captured process.
+With the grace period at 2 s and the restore timeout at 120 s the upgrade must
+end ready, with clients relaunched, in a few seconds and with one retirement.
+With the restore timeout shorter than the grace period the final retirement
+must be followed by a second look that promotes the outcome to ready. A
+successor whose commit lands as it is being stopped must be waited for and end
+as a normal hot-reload.
+
+A successful hot-reload and a cold restart with no old server left must each
+remove the updater's `update-defer-cold-restart` flag.
+
+The stop itself is driven with `kill` wrapped to record every signal. A
+successor with no marker must receive exactly SIGSTOP then SIGKILL. One whose
+`committing` or `committed` marker appears between the last look and the stop
+must receive SIGSTOP then SIGCONT, stay alive and not be left stopped. A
+successor that only reached `committing` by the end of both waits is left
+running while the old server is not retired and no generation is recorded, and
+one that dies after `committing` is replaced by a cold restart.
 
 ## AI Hook Helper
 
@@ -2303,6 +2520,14 @@ The helper's `--event=mirror_stream` mode, driven as the Pi extension drives it,
 
 `scribe-hook-helper --provider=pi --event=mirror_stream` opens one connection whose first frame is `MirrorStreamAttach` for `SCRIBE_SESSION_ID`, writes the server's `MirrorViewport` and `MirrorScroll` to stdout as the JSON lines `{"cols","rows"}` and `{"scroll"}` while ignoring other server traffic, turns each `{"cols","rows","frame"}` line on stdin into a `MirrorFrame` carrying that grid and the frame's bytes, and exits 0 silently when its stdin closes ([[server#Tab Mirror Streams#A stream and its viewer are paired per session]]).
 
+### Shipped adapters speak the helper's vocabulary
+
+Every failure on the hook channel is exit 0 with no output, so each spelling a shipped script can send is checked against what the helper and the PTY parser accept.
+
+`crates/scribe-hook-helper/tests/adapters.rs` runs `sh dist/ai-hook-{claude,codex}.sh <event>` against the built helper with a hook document on stdin, a sandboxed `HOME`, `XDG_RUNTIME_DIR` and `XDG_CACHE_HOME`, and a listening socket, then compares the decoded `HookEvent` sequence for every event name the two installers register plus the two pre-consolidation Codex names. It requires `python3`, repeats the Codex cases with a failing `python3` shim to pin the field-free fallback, checks that a non-null `subagent` delivers nothing, and fails when an installer registers an adapter event with no case. Each run must also exit 0 with empty stdout and stderr.
+
+The helper's unit tests scan `dist/` for literal `--event=`, `--provider=` and `--state=` values and scan `dist/pi-extension.ts` for its `EventName` union and state literals; each must parse. `crates/scribe-pty/src/metadata.rs` does the same for every `1337;<payload>` literal under `dist/shell-integration/`, which must produce a metadata event.
+
 ## Pi Provider Compatibility
 
 Unit and transport tests pin Pi's shared provider boundary and every mixed-version fallback before provider-specific lifecycle installation is involved.
@@ -2324,6 +2549,12 @@ Old `Hello` and `Welcome` maps default `pi_provider` to false, while old schemas
 A client that did not advertise `Hello.ai_background_wait` never receives a `WaitingForBackground` it cannot decode.
 
 The server's per-connection output sink reports the state as `Processing` in both a live `AiStateChanged` and a `SessionList`, then delivers it unchanged once the capability is recorded.
+
+### One classification of AI frames
+
+Which server frames carry an AI provider or state is written once, beside `ServerMessage`, and both downgrades read it.
+
+`every_frame_carrying_ai_values_is_classified_once_for_both_downgrades` in `protocol/tests/agent.rs` takes the five carrying frames, each as Pi in a background wait. It requires `carries_ai_metadata` to name them, the Pi downgrade to withhold the four live frames and rewrite the session row, and the background-wait downgrade to leave only `Processing`. A frame with no AI values passes through both untouched. The exhaustiveness itself is the compiler's: see [[protocol#Protocol#Local Compatibility Shims#AI value downgrades]].
 
 ### Remote and handoff version gates
 
@@ -2347,8 +2578,8 @@ Package regressions prove Scribe can repair its own global Pi extension without 
 
 `tests/install/postinst-regressions.sh` covers fresh mode-0644 installation,
 identical-content no-op, atomic replacement of stale marked content, readable
-refusal of unmarked files and every symlink or non-regular collision, sibling
-preservation, and target-user deferral. Package payload checks belong to the
+refusal of unmarked files and every symlink or non-regular collision, and
+sibling preservation. Package payload checks belong to the
 package extraction and release jobs rather than source-text greps here.
 Startup and settings tests require repair only while enabled and only once on a
 false-to-true transition; disabling leaves the installed file available for a
@@ -2426,9 +2657,31 @@ The default policy trusts what a plain Pi reports and gives the launch a provide
 
 An older client cannot decode the variant, so sending it during a server-only upgrade would break a running window.
 
+A remote connection is not served the capability whatever it advertised, and a session list names a session's command to this machine and leaves it out for a remote peer.
+
+### A remote peer cannot replay a resume command
+
+A `CreateSession` from another machine that carries a resume command starts a plain shell.
+
+The command and every launch intent beside it are dropped, the launch id is kept, a local replay is untouched, and a remote create without a resume command is left as it was sent.
+
+### The wire additions are additive
+
+Each field and frame Program Resume added leaves the bytes of a peer that does not use it unchanged, and a peer that predates it reads past it.
+
+A `Hello` that does not announce `program_resume` writes the handshake bytes pinned before the field existed; announcing it adds one pair ahead of `binary_output` and moves nothing else. A `CreateSession` without a replay re-encodes byte for byte through the schema that predates the field, and one with a replay round-trips its arguments, quotes and an empty one included, and still decodes there. `ResumeProgramChanged` round-trips with and without a command and carries no AI metadata. A `SessionList` row writes no key without a command and round-trips one. The golden wire fixture pins all four as records of their own: `local_hello_program_resume`, `create_session_resume_program`, `resume_program_changed` and `resume_program_cleared`.
+
+### A handoff keeps the token and the command
+
+A session restored from a handoff has the token and the command its predecessor held, and hands both on again.
+
+On the wire the state is one more named key: a session record from a sender that predates it decodes to a pane with no token, a receiver that predates it ignores the key, and adding it asks for no newer handoff version.
+
 ### End-to-end program resume
 
 `just e2e-func func/program-resume.sh` drives the protocol against a real server, and the visual restore test proves the whole cold-restart loop.
+
+Both run as root in the container, so both turn `allow_root` on before the server that spawns their panes starts: the functional script restarts the server onto the file it writes, and the visual one seeds it through its `# e2e-config:` header. A spawn is held to the config the server applied, so writing the file under a running server would change nothing.
 
 `tests/e2e/bin/osc7577-report` reports a command with the pane's token the way a real program does and stays alive as its owner. The functional script requires a distinct 64-character token per pane, a verified report to reach the client with a space-bearing and an empty argument intact and the reporter's directory as `cwd`, the record to disappear after the reporter is interrupted, and a report signed with another token to change nothing. It then replays a trusted command and requires the `pi` stub to receive an argument holding `$(...)` as one untouched argument, and replays two untrusted ones and requires a plain shell with nothing run. `scribe-test session resume-program <id>` prints the command the server last reported; `session create --resume-argv <arg>` (repeatable) sends the replay.
 
@@ -2457,6 +2710,13 @@ Two assertions run across every event the whole run produced, not per case: the
 argv is always exactly `--provider=pi`, a lowercase `--event=` drawn from the
 eight known names, and `--payload-stdin` with parseable JSON behind it; and no
 payload ever carries `permission_prompt`, the state Pi cannot observe.
+
+A third replays every distinct recorded invocation through the real
+`scribe-hook-helper` when one is built (`SCRIBE_REAL_HOOK_HELPER`, else the
+workspace's `target/debug` or `target/release` binary) and requires each to put
+a frame on a listening socket, since that is the only place a rejected event
+shows. With no binary the replay is skipped with a notice, or fails under
+`SCRIBE_REQUIRE_REAL_HOOK_HELPER=1`.
 
 ### Startup and duplicate guard
 
@@ -2634,7 +2894,19 @@ A `SCRIBE_HOOK_HELPER` pointing at a path that does not exist still lets
 
 Docker E2E recipes default to portable software rendering and keep test sources immutable, while explicit image and environment parameters support focused diagnostics.
 
-`just e2e-func <script> image=<tag>` and `just e2e-visual <script> image=<tag>` select a prebuilt release or debug image. Both recipes pass through `TEST_TIMEOUT`, `RUST_LOG`, and `SCRIBE_KEYRING` from the host environment.
+`just e2e-func <script> image=<tag>` and `just e2e-visual <script> image=<tag>` select a prebuilt release or debug image. Both recipes pass through `TEST_TIMEOUT`, `RUST_LOG`, `SCRIBE_KEYRING`, and `SCRIBE_GITHUB_API_URL` from the host environment, and append the words of `SCRIBE_E2E_DOCKER_ARGS` to `docker run`.
+
+### Scripts declare their own rig
+
+A test script names the rig it needs in header comments, so its named recipe, the generic recipe, an aggregate, and a runner outside Docker all select the same one.
+
+Both entrypoints read the headers of the script they are about to run, before anything else consults the environment: `# e2e-timeout: <seconds>`, `# e2e-env: NAME=VALUE` (repeatable), and `# e2e-config: <file>`, which becomes `SCRIBE_EXTRA_CONFIG` from a file beside the script. A value the caller passed wins, so `TEST_TIMEOUT=600 just e2e-visual-find` and the HiDPI recipes' `-e GPUI_X11_SCALE_FACTOR=2 -e RESOLUTION=3840x2160` still vary one knob; a variable that merely holds a default the image bakes in (`SCRIBE_DISABLE_ANIMATIONS=1`) does not count as passed. The block that does this is duplicated verbatim in `docker/entrypoint-func.sh` and `docker/entrypoint-visual.sh`.
+
+The named `e2e-visual-*` and `e2e-func-*` recipes are therefore one-line wrappers over the generic recipes, kept for their names and explanations. A recipe carries arguments of its own only for what cannot be applied inside the container, through `SCRIBE_E2E_DOCKER_ARGS`: `--cap-add NET_ADMIN` for `settings-trust.sh`, a read-only mock mount for the two Beads visual scripts, or an overriding `-e`. Such a script also names those arguments in a `# e2e-docker:` header, and `tools/e2e-docker-args.sh` makes the generic recipes refuse to run it without them rather than run it with the wrong rig. `e2e-func-beads-board` keeps its own `docker run` because it uses a derived image whose entrypoint seeds a board first. `# e2e-optional: NAME` marks a variable a script reads but can run without.
+
+`just e2e-rig-check` (`tools/check-e2e-rig.py`, part of `just ready` and a pre-commit hook) starts no container. It fails on a malformed, repeated or misplaced header or a missing config file; on a script that mentions a rig variable, the wire record, the notification recorder or the settings window without declaring the rig that provides it; on a recipe that passes a different value than the header, on a script's own recipe passing anything its header does not declare, or omitting declared docker arguments; on an `e2e-all-visual` mapping that names a missing recipe, a recipe that runs another script, or does not cover exactly the executable visual scripts; and when the two entrypoint blocks differ. `--list` and `--json` print each script with its recipe and rig.
+
+The visual entrypoint also removes a wire record left by an earlier run and truncates it when it starts the tap, so a script never reads another run's frames from the persistent `test-output/`.
 
 Each E2E image carries a label hashing its Rust, Cargo, Docker, and packaged-script inputs. Generic and specialized recipes validate that label before running, so a changed binary input fails with a rebuild instruction rather than testing a stale image. `tests/e2e` is bind-mounted and deliberately excluded from the hash: shell-only edits keep the no-rebuild fast path. The aggregates, `e2e-visual-agent-action`, and the Beads image builder reuse matching release images and build missing or stale ones. The Beads recipe still builds its derived image with official `bd`. Explicit `docker-func` and `docker-visual` recipes always request a build.
 
@@ -2672,9 +2944,9 @@ Every recipe runs `--network none` and mounts `./tests/e2e` at `/tests:ro`, leav
 
 Every recipe mounts `/output` through the shared `e2e_output` justfile variable, which also passes the invoking `HOST_UID` and `HOST_GID`. Both entrypoints `chown -R` `/output` back to that identity from their exit trap. The default runtime profile runs the container as root, so without the handback the bind-mounted `test-output/` returns root-owned: `git worktree remove` then fails on an agent worktree and the directory survives the branch, needing a privileged `rm`. Hardened containers already run as that identity, so the chown is a no-op there.
 
-`just e2e` runs every executable `tests/e2e/func/*.sh` script in sorted order. It discovers scripts directly, with special dispatch for tests needing a different image, environment, or timeout. Only `env-persistence.sh` receives `SCRIBE_KEYRING=1`; the more expensive encrypted rows in the three AI shell scripts remain the focused opt-in commands documented below.
+`just e2e` runs every executable `tests/e2e/func/*.sh` script in sorted order. It discovers scripts directly, with special dispatch only for tests needing a different image or a host-side step first; environment and timeout come from each script's header. Only `env-persistence.sh` declares `SCRIBE_KEYRING=1`; the three AI shell scripts mark it `# e2e-optional:`, so their more expensive encrypted rows remain the focused opt-in commands documented below.
 
-`just e2e-all-visual` runs every executable `tests/e2e/visual/*.sh` test serially except the manual `drag-latency-probe.sh`. `update-common.sh` is a non-executable sourced helper, not a test. Each test delegates to its specialized recipe when one exists, preserving that recipe's timeout, fixture, and config contract; remaining tests use `e2e-visual`. A sorted inventory-to-mapping comparison makes omissions fatal.
+`just e2e-all-visual` runs every executable `tests/e2e/visual/*.sh` test serially except the manual `drag-latency-probe.sh`. `update-common.sh` is a non-executable sourced helper, not a test. Each test delegates to its named recipe when one exists, which adds only the docker-level arguments a script's header declares; remaining tests use `e2e-visual`. A sorted inventory-to-mapping comparison makes omissions fatal.
 
 The visual aggregate truncates `test-output/e2e-visual-summary.jsonl` at startup, then immediately appends one JSON object after each script. Rows contain `script`, `recipe`, `status` (`pass` or `fail`), integer `exit_code`, and integer `duration_s`. Failures do not stop later scripts, but any failure makes the aggregate exit nonzero after collection.
 
@@ -2703,6 +2975,10 @@ Failed nightly runs upload `test-output/` for 14 days, including `test-output/e2
 Hosted validation covers the smoke job. Pull-request run 47942970747 on 2026-12-07 passed every step: both image builds, the four functional scripts, the five visual smoke scripts, `e2e-func-beads-board`, whose `docker-beads-read-e2e` dependency also proved the default-builder arrangement, and `e2e-visual-beads-board`. The job took 39 minutes against the 25-minute warm target: about 5 installing packages, 11 compiling release binaries, 15 in `e2e-func-beads-board`, and 3 each in the visual smoke scripts and `e2e-visual-beads-board`. The next run, 47949509715, restored the Rust cache that run saved and took 31 minutes: 6 compiling, 15 in `e2e-func-beads-board`, so the warm target is not met while that contract is in the job. A manual-nightly artifact/summary result still has no hosted run to cite.
 
 `quality.yml` runs `just clippy` and `just test` on `ubuntu-22.04` and `macos-15` through one matrix. A failure on either platform leaves the other running. Both use the same recipes as `just ready`. Quality sets `CARGO_PROFILE_TEST_DEBUG=0` to reduce compilation time and cache size. Test assertions and overflow checks stay enabled; local builds keep their debug symbols.
+
+Quality also sets `SCRIBE_CARGO_LOCKED=1`, which makes those two recipes pass `--locked`: a manifest change that leaves `Cargo.lock` stale fails the run instead of being re-resolved. The variable is unset locally, where cargo may update the lockfile. A separate `format` job runs `cargo fmt --all -- --check`, the non-mutating form of the `cargo fmt` in `just ready`, and the lint-suppression job finishes with `tools/check-no-new-lint-suppressions-tests.sh`, the guard's own regression test. A `hygiene` job runs `cargo deny --locked check bans licenses sources`, `cargo machete` and a gitleaks scan of the checked-out ref's history (`--log-opts=HEAD`), each tool installed by `dist/ci/install-tool.sh`. RustSec advisories are left out of that job on purpose: `advisories.yml` runs `cargo deny --locked check advisories` every Monday and on manual dispatch, so an advisory published overnight reports against main instead of failing a pull request that changed no dependency. taplo still runs only in pre-commit, and nothing checks the review dates written beside the `deny.toml` ignores.
+
+Two `ubuntu-24.04` jobs cover the shipped scripts. `install-scripts` runs `just test-install`; it stays out of `just ready` because the harness reads `/proc` and calls `sha256sum`, so it fails on macOS. `shell-integration` installs fish and runs the `shell_integration` unit tests with `SCRIBE_REQUIRE_SHELLS=fish`. Those tests skip when their interpreter is missing, which is how they pass in the matrix job; a shell named in that comma- or space-separated variable must run or the test fails. The job is not on `ubuntu-22.04` because its fish 3.3 rejects the top-level `return` in `scribe.fish`; `ubuntu-24.04` has fish 3.7. Nushell is not installed, so its test still skips in CI.
 
 The macOS job exists because a Linux runner cannot compile `#[cfg(target_os = "macos")]` code at all. Until it was added, the only thing that ever type-checked that code was `release.yml`'s macOS build leg, which fires on a version tag — too late to stop drift, and it runs no tests. That gap is why a `hdiutil` mount-point parse that could never succeed shipped, alongside denied lints in `macos_proc`, `x11_focus`, and `config`. The job needs no system dependencies: the apt list is Linux-only in both workflows.
 
@@ -2942,7 +3218,8 @@ drawer's own bounds, the text steppers, and A3's band, graph, node, rank-pitch,
 and position-bar numbers. Copying those numbers into the script instead would
 let the mock and the suite drift apart silently.
 
-Where the adaptive rail actually put its tracks is measured, not derived.
+Where the adaptive rail actually put its tracks is measured, not derived, and
+so is the pill's Beads mark every hover aims at (`badge-center`).
 The shared [`beads_board_image_oracle.py`](../tests/e2e/beads_board_image_oracle.py)
 `rail-search` finds the one row where every visible track -- full lane, pinned
 lane, and collapsed tab alike -- paints its 2px state seam at
@@ -3343,9 +3620,9 @@ The oracle for the signal count is a size reporter running inside the pane — a
 
 ### Shared-Grid Debounce E2E
 
-`tests/e2e/func/viewport-debounce.sh` checks that a shared pane receives one `SIGWINCH` at the final drag size while its sibling keeps its original dimensions and receives no signal.
+`tests/e2e/func/viewport-debounce.sh` checks that a drag in a shared pane costs paced `SIGWINCH`es, not one per report, and ends at the final drag size, while its sibling keeps its dimensions and receives no signal.
 
-It reuses the in-pane `trap 'winch=$((winch+1))' WINCH` oracle for the same reason the geometry script does — a mid-drag apply and its correction leave no trace in any screen snapshot. Phase 1 is what makes the test reach the code at all: `Resize` is only a viewport report in a shared mode, and the mode is snapshotted onto the share at claim time, so the script rewrites the config to `free_for_all` and restarts the disposable server *before* the harness daemon says Hello. Phase 3 then reports 16 viewports 50 ms apart — closer together than the 250 ms debounce, but a full second end to end — and fails loudly if the drag happened to fit inside one window, since nothing would have been coalesced. A per-report timer fails phase 4 with a double-digit signal count; the pre-fix binary times out there.
+It reuses the in-pane `trap 'winch=$((winch+1))' WINCH` oracle for the same reason the geometry script does — a mid-drag apply and its correction leave no trace in any screen snapshot. Phase 1 is what makes the test reach the code at all: `Resize` is only a viewport report in a shared mode, and the mode is snapshotted onto the share at claim time, so the script rewrites the config to `free_for_all` and restarts the disposable server *before* the harness daemon says Hello. Phase 3 then reports 16 viewports 50 ms apart — closer together than the 250 ms batch interval, but a full second end to end — and fails loudly if the drag happened to fit inside one interval, since nothing would have been paced. Phase 4 allows at most one signal per started interval plus two, the bound [[server#Remote Control#Sharing]] batching gives (the first batch 50 ms after the first report, later ones at least 250 ms apart), and has the pane judge its own count; one apply per report gives sixteen and fails it, and so does a drag slow enough to make the bound reach sixteen. The script once required exactly one signal, from when the server waited for reports to stop; a drag that never paused then never reflowed, and the server now paces instead.
 
 ### Resize Coalescing E2E
 
@@ -3363,9 +3640,11 @@ In every script the `scribe-test` daemon is the client stand-in: `daemon stop` i
 
 `tests/e2e/func/attach-lossless.sh` covers detach/reattach with output *in flight*, which is the only condition the snapshot/install window is visible under. It backgrounds a 6,000-line burst in the session, cycles `daemon stop` / `daemon start` / `session attach` across three rounds, then lets each round drain and closes on `replay assert-matches`. Because the replayed view is the last replay plus every `PtyOutput` byte after it, a chunk lost in the attach window shifts it against the server's screen permanently and a duplicated flush shifts it the other way — neither survives the comparison, while `RequestSnapshot` alone stays green for both. This stronger case subsumes the retired idle reconnect smoke.
 
-`tests/e2e/func/hot-reload.sh` covers server `--upgrade` under a live client: it snapshots a session, stops the daemon, runs  (fd handoff to the new server), then reconnects and asserts the session, its background job, and its on-screen scrollback all survived the graceful handoff.
+`tests/e2e/func/hot-reload.sh` covers server `--upgrade` under a live client: it snapshots a session, stops the daemon, runs  (fd handoff to the new server), then reconnects and asserts the session, its background job, and its on-screen scrollback all survived the graceful handoff. Between the two it requires the successor's `upgrade-status` file to read `ready` with the new server's PID, which is the only check that sees across the contract between the server binary and Debian `postinst` (see [[server#Server#Handoff#Installer status file]]).
 
 `tests/e2e/func/handoff-truecolor.sh` covers the same `--upgrade` with a screen the replay decoder used to choke on. It paints 60 rows of per-cell 24-bit fg/bg — every cell forcing its own SGR run — and asserts the truecolor cell count is unchanged across the handoff, so a decode that failed and left [[server#Server#Handoff#Session Replay Encoding|restore_from_handoff]] with no legacy snapshot to fall back on shows up as a blank grid rather than passing quietly. The regression proof lives in the Rust round-trip tests, which size the fixture against the retired bound directly; this script is the end-to-end confirmation on a disposable server.
+
+`tests/e2e/func/upgrade-output-continuity.sh` upgrades under output that never goes quiet: two writers print a numbered line every 100 microseconds, one of them wrapping each line in its own DEC 2026 begin/end pair, and the new server's screen and history for each session must hold every number once, in order, with no row that is the tail of an escape sequence drawn as text. It is the end-to-end proof that the old server's readers stop before the snapshot and stop between sequences ([[server#Server#Handoff#Reader Pause]]).
 
 `tests/e2e/func/cold-restart.sh` covers the **server** half of cold-restart recovery: every session, its scrollback, its terminal geometry, and its background jobs survive the client going away entirely. It opens three sessions with distinct markers, resizes one to 132x50, starts a background job, then disconnects the client (`daemon stop`) while the server keeps the sessions. A fresh `daemon start` must re-attach all three; the script asserts each replayed and accepts input, the resized session still reports 132 cols, and the background job survived.
 
@@ -3375,13 +3654,21 @@ It is deliberately **not** the oracle for the client's own restore. The daemon h
 
 Degraded-path coverage proves launch failure is bounded and real-client server-loss recovery works without touching the user's live server.
 
-`tests/e2e/func/failure-server-down.sh` covers server-down-at-launch and adoption failure. With the server stopped, `daemon start` must return non-zero within its bounded socket wait rather than block, because  fails its initial `ipc::connect()` and the client socket never appears. It then recovers, and — on a fresh daemon with no cached `SessionCreated` — asserts that adopting a nonexistent session id errors (server denies,  times out) without crashing the still-usable client.
+`tests/e2e/func/failure-server-down.sh` covers server-down-at-launch and adoption failure. With the server stopped, `daemon start` must return non-zero within its bounded socket wait rather than block, because  fails its initial `ipc::connect()` and the client socket never appears. It then recovers, creates a session, and — from that same daemon, with that session's `SessionCreated` already heard — asserts that adopting a nonexistent session id errors (the server sends no `SessionCreated` for it, so the attach wait times out) without crashing the still-usable client. An attach is confirmed only by a `SessionCreated` naming its own session that arrives after the request; the daemon counts those frames per session.
 
 Mid-session loss belongs to the real GPUI lifecycle suites: `tests/e2e/visual/server-lifecycle.sh` covers failed connection diagnosis and autostart, while `tests/e2e/visual/cold-restart.sh` kills and replaces the disposable server and proves the client restores usable windows and panes. The retired daemon-only socket-loss script mainly tested the harness command socket.
 
 ## Visual E2E Tests
 
 Visual end-to-end tests run the real `scribe-client` window headlessly (`docker/Dockerfile.visual`) and assert against screenshots written to `/output`.
+
+### Shared helper library
+
+`tests/e2e/visual/lib.bash` holds the X11 and log helpers the visual scripts used to copy into each file. A script sources it first, so a helper the script defines itself still replaces the shared one.
+
+It defines `find_window`, `focus`, `send_keys`, `shot`, `count_log`, `last_log_line`, `wait_for_log_growth`, `launch_client`, `wait_for_client_exit`, `pixel_diff`, `window_ink` and `oracle`, each with the body most scripts already carried. The 46 scripts that source it dropped only local definitions that bash prints identically to the library's (`declare -f`; arithmetic spacing and the order of bare `local` names aside), so no script ended up with a different helper. Helpers call each other by name at run time, so the shared `focus` uses a script's own `find_window` when it has one.
+
+A script whose rig needs something else keeps its own definition after the source line: a different settle time, a window looked up by name, geometry cached in `WIN_*`. `focus` is the least shared for that reason — 9 scripts use the library's and 36 keep one of 25 other bodies. `FOCUS_SETTLE_S` (0.8 s) is where the wait after activating a window is tied to the client's 300 ms `REACTIVATION_DEBOUNCE` in `crates/scribe-client/src/x11_focus.rs`, which swallows keys sent sooner. Eighteen local `focus` copies still sleep 0.3 s, on that debounce rather than past it; moving one onto the shared helper lengthens its waits and needs its own run.
 
 ### Collapsed CI run bar visual contract
 
@@ -3620,6 +3907,14 @@ A lit-pixel phase runs first and fails separately when the window holds no pane 
 
 A single-line paste carrying an escape byte paints the confirmation and remains absent from the PTY before and after Escape. A plain single line reaches the PTY directly.
 
+The gate only asks about a pane that has not enabled bracketed paste, so the script first runs `cat -v` there. It waits for the client to log that the shared session is in a pane before typing, and requires the shell's echo of the command before going on: typed earlier the keys were lost, the shell kept bracketed paste on, and the paste going through as designed was reported as a gate failure.
+
+### An unparseable config starts the client fail-closed
+
+`tests/e2e/visual/config-fail-closed.sh` appends invalid TOML to the config, whose intent was `paste_confirmation = false`, and drives the real client.
+
+The client logs a fail-closed start, a paste carrying an escape byte into `cat` paints the confirmation dialog although the setting could not be read, and Escape removes it with nothing delivered. A client that fell back to the defaults would have pasted without asking.
+
 ### Overlay actions run for real
 
 `tests/e2e/visual/overlay-actions.sh` verifies that real palette and context-menu choices have observable effects, and that blank-grid menus contain no extra demo row.
@@ -3728,7 +4023,7 @@ The live half needs more than a tab appearing: the terminal window must produce 
 
 [[client#Client#Scrollbar]]'s own `#[gpui::test]` suite already proves the geometry — `hit_test_scrollbar`, `hit_test_thumb`, `offset_from_track_click` and `offset_from_drag` all have unit tests, and they were green the whole time the settings pane painted a thumb that answered nothing. The gap is reachability in both directions: that a real pointer press lands on the settings window's handler rather than on the control it is painted over, and that the invisible overlay does *not* eat presses on a page with nothing to scroll.
 
-Every measurement comes from a 32px strip cropped off the content pane's right edge, the only region the overlay writes into — the rows are laid out inside the scroller's 44px padding, so no glyph ever reaches it. A helper reports the bright-pixel box in that strip as count, painted width, top edge and centre column, and each gesture is aimed at the thumb the previous capture actually found, so the script carries no constant for where the scrollbar sits. Keybindings is the overflowing page (60 action rows) and Releases the page that fits (two rows under one heading); both are reached by Down-key traversal from the inert sidebar footer, never by a pixel offset.
+Every measurement comes from a 32px strip cropped off the content pane's right edge, the only region the overlay writes into — the rows are laid out inside the scroller's 44px padding, so no glyph ever reaches it. A helper reports the box of pixels brighter than the strip's own ground as count, painted width, top edge and centre column, and each gesture is aimed at the thumb the previous capture actually found, so the script carries no constant for where the scrollbar sits. Keybindings is the overflowing page (60 action rows) and Releases the page that fits (two rows under one heading); both are reached by Down-key traversal from the inert sidebar footer, never by a pixel offset.
 
 The recipe passes `SCRIBE_DISABLE_ANIMATIONS=0`, deliberately unpinning the image default. That switch flips GPUI's global reduce-motion flag, and `tick_content_scrollbar` honours it by pinning the thumb fully opaque and requesting no animation frames — so under the image default there is no idle fade to stop and no hover width lerp to observe. Nothing this script asserts is a byte-identical frame comparison, so motion stays on for this one suite.
 
@@ -3816,6 +4111,14 @@ The client is then killed and relaunched so the fresh window rebuilds both regio
 
 Phase 11 covers the one input shape a plain `xdotool click` can never produce: a jittered real-mouse click whose pointer travels a few px between press and release. That travel crosses GPUI's ~2 px native drag threshold (`DRAG_THRESHOLD` in gpui's `div.rs`), which engages the tab's `on_drag` and cancels the element-level click — the mechanism that swallowed every real-mouse tab click while the suite's zero-jitter clicks stayed green. The phase presses on a non-selected tab, moves the pointer 3 px in two steps while held, releases, and requires the resulting `AttachSessions` plus `KeyInput` routing, proving [[crates/scribe-client/src/titlebar.rs#TitlebarView#end_drag]] treats an engaged drag that never reordered as the click it was.
 
+#### A split answered after its tab was left does not take the keyboard
+
+`tests/e2e/visual/split-answer-focus.sh` asks for a split in one tab, leaves for another before the server's answer arrives, and requires what is typed next to go to the tab on screen.
+
+The gap between a split's request and its answer is milliseconds locally, so the script widens it with the wire tap's `SCRIBE_SHARE_TAP_SESSION_CREATED_DELAY_MS` seam: the server answers at once and the frame is recorded at once, but the client receives it three seconds later. The split chord is pressed in tab 1 and the next-tab chord after it. The record proves the order from the client's side: `CreateSession`, then `AttachSessions` for tab 2, and only then the first client frame naming the split's session, which the client cannot send before the held answer has told it the id.
+
+A marker is then typed through XTEST. Every byte must leave the client as `KeyInput` for tab 2's session, which the last `ReportWorkspaceTree` must also name as the active tab, and none may go to the session the split created. Before the fix the whole marker went to the split's session, a shell in a tab that is not on screen. It runs through the generic `just e2e-visual`.
+
 ### Pane and workspace layout is live
 
 `tests/e2e/visual/pane-workspace-layout.sh` is the scripted oracle for the fourteen pane and workspace parity rows, whose models () passed their headless suites for the whole rebuild while the running binary never instantiated them.
@@ -3856,7 +4159,7 @@ Asserting on the log rather than on pixels alone is deliberate: the status bar's
 
 `tests/e2e/visual/x11-focus-guard.sh` is the scripted oracle for the X11 focus guard parity row: it proves the guard is started by  on the real window and actually gates keystrokes, which no unit test over  can show.
 
-The probe keystroke is Ctrl+Shift+U, the client-local annotation-demo cycle, so the guard's verdict is a pure pixel change inside the window and nothing can reach a PTY. The script asserts the startup line naming the guarded window id, then walks three phases: with the client active the first annotation-demo state changes the crop; with an `xmessage` window holding `_NET_ACTIVE_WINDOW` the same `xdotool key --window` keystroke leaves that crop pixel-identical and adds a `suppressed keystroke` line (proving the key was delivered and dropped, not merely lost); and after re-activation the next demo state paints.
+The probe keystroke is Ctrl+Shift+U, the client-local annotation-demo cycle, so the guard's verdict is a pure pixel change inside the window and nothing can reach a PTY. That holds only while the seam is armed: `docker/entrypoint-visual.sh` exports `SCRIBE_VISUAL_TEST_SEAMS=1` for every visual script, and without it the chord is an ordinary keystroke for the PTY. The script asserts the startup line naming the guarded window id, then walks three phases: with the client active the first annotation-demo state changes the crop; with an `xmessage` window holding `_NET_ACTIVE_WINDOW` the same `xdotool key --window` keystroke leaves that crop pixel-identical and adds a `suppressed keystroke` line (proving the key was delivered and dropped, not merely lost); and after re-activation the next demo state paints.
 
 The crop excludes the status bar deliberately — its sparklines resample every two seconds, so a whole-window comparison could never assert pixel identity.
 
@@ -3890,7 +4193,7 @@ Keystroke *suppression* is asserted from both the client log and an absent `KeyI
 
 `tests/e2e/visual/ai-indicator.sh` checks tab and pane-border pixels from a real provider hook, then verifies a hot-reloaded processing color repaints both surfaces without another hook edge.
 
-This proves the live hook-to-paint and config-to-paint paths documented in .
+This proves the live hook-to-paint and config-to-paint paths documented in . The baseline waits for the first painted frame: against a blank one every later pixel reads as changed. The border band runs from the window's edge to just inside the pane card's hairline, where the outline is drawn.
 
 Nothing is stubbed. The image ships `scribe-hook-helper`, so the script posts a real hook event to the real `scribe-server` (the hook channel's endpoint *is* the server socket, exported as `SCRIBE_RUNTIME_DIR` by the entrypoint), the server translates and broadcasts the notice through , and the running client's tab strip repaints. `--provider=claude_code` drives the provider-tagged pair and `--provider=codex_code` the legacy Codex pair, because the server splits Codex back out for backward compatibility — so all four wire variants are exercised against one window.
 
@@ -3906,7 +4209,7 @@ It runs through the recording wire tap ( with `SCRIBE_SHARE_TAP=1`, described un
 
 The OSC 52 phases drive the escape from inside the real pane (`printf '\033]52;c;<base64>\a'` typed through XTEST), because only a PTY-side emission reaches the server's policy engine. Each asserts three things: the client raised a modal, the answer left as a `ClipboardPromptResponse` frame on the wire, and the effect landed — the allowed write shows up in `xclip -o -selection clipboard`, and the allowed read comes back as a `ClipboardBridgeReadReply` whose `Ok` payload carries what was on the host clipboard.
 
-The copy phase drags a real mouse selection across the pane and first requires release to place the selected needle on the X11 clipboard. It then reseeds the clipboard, presses the `copy` chord, and requires the needle again, distinguishing copy-on-select from chord wiring. The paste phase seeds the clipboard, presses the `paste` chord, and asserts the pasted bytes appear inside a `KeyInput` frame on the wire and that the shell's echo repaints the grid.
+The copy phase drags a real mouse selection across the pane and first requires release to place the selected needle on the X11 clipboard. It then reseeds the clipboard, presses the `copy` chord, and requires the needle again, distinguishing copy-on-select from chord wiring. The paste phase seeds the clipboard, presses the `paste` chord, and asserts the pasted text leaves as one `PasteInput` frame on the wire and that the shell's echo repaints the grid.
 
 ### Terminal viewport navigation
 
@@ -3925,6 +4228,22 @@ It starts on the  with `terminal.scroll_pin = false`, so the plain terminal path
 The vi-mode phase asserts three things, because the mode is only correct if all three hold: `ctrl+shift+space` logs `active=true`, three `k` presses add the hollow cursor box to the frame, and the daemon's own screen snapshot contains no `kkk` — a copy mode that leaks its motions into the shell is worse than no copy mode. `Escape` must log `active=false`.
 
 Split-scroll needs both halves of its gate, so the phase posts a real `state_changed` event through `scribe-hook-helper` to make the client believe the pane is a Claude Code session, then pages up and requires the reported `pin_rows` to be non-zero. Finally a right-click over a viewport filled with URLs must log `smart selection matched` naming the `URI` rule, which only the live context-menu path can write.
+
+#### A selection in the split-scroll pin is painted on its own row
+
+`tests/e2e/visual/split-scroll-selection.sh` pins an AI pane's live tail with split-scroll, double-clicks a word on the last pinned row, and requires the highlight to be painted on that row.
+
+With the pin up, the bottom rows show live lines while the rows above show history, so a painted row and the grid line on it no longer differ by one offset. The selection model holds the right line either way, which is why only pixels show the defect: before the viewport map the highlight was painted several rows away from the click, or not at all. The script turns `terminal.scroll_pin` on by hot reload, marks the shared session as an AI pane through the hook helper, and scrolls back until the client logs a non-zero `pin_rows`.
+
+It then finds the lowest text row in the grid, double-clicks 30 px into it, and diffs the capture before and after. Everything that changed in the left of the grid must fit in one text row (at most 40 px tall) and contain the clicked point. It runs on the shared-pane rig through the generic `just e2e-visual`.
+
+#### A selection drag ends wherever the button is released
+
+`tests/e2e/visual/selection-release.sh` drags a selection, releases the button somewhere the grid band's own listeners do not hear it, and requires a bare pointer move afterwards to leave the grid unchanged.
+
+A headless test calls the release handler directly and cannot show which listener a real release reaches, so this is driven with a real pointer through XTEST. Each phase captures the grid after the release and again after moving the pointer, no button held, to a far part of the pane. An ended selection changes at most hover chrome (a few hundred pixels at most); one still armed repaints every row in between (about 391,000 pixels before the fix).
+
+Phase 2 releases over the open find box, a child of the grid band that stops the event; that is the case the window-level release listener fixed. Phase 3 releases over the status bar, outside the band, which failed on the audit base and was fixed one step earlier. It runs on the shared-pane rig through the generic `just e2e-visual`.
 
 ### The wheel scrolls and mouse reports reach the PTY
 
@@ -3949,7 +4268,8 @@ Phase 12 hands OS activation to `xmessage`, then moves across Scribe's panes.
 Internal pane focus must change while `_NET_ACTIVE_WINDOW` stays on `xmessage`;
 the wheel must still move the pointed-at pane without raising Scribe. Phase 13
 holds a scrollbar press while crossing the split and requires focus to stay
-put until the first button-free move after release.
+put until the first button-free move after release; the press must scroll the
+pane, which is what shows it reached the scrollbar.
 
 `ctrl+-` must log `level=-1`, repaint the grid, and publish a smaller cell box with *more* columns; two `ctrl+=` presses must reach `level=1` with a bigger cell box and fewer columns than both the zoomed-out grid and the baseline. The column assertions are the point: a client that rescales glyphs inside a frozen `cols`x`rows` box also repaints and also emits a `Resize`, so pixels and frame counts alone cannot tell a real zoom from a cosmetic one. `ctrl+0` must return `level=0`, republish the pre-zoom geometry field for field, and leave a frame within a few hundred pixels of the pre-zoom capture — the seeded rows are short enough that no zoom level wraps them, so a restored grid is a restored image.
 
@@ -3999,11 +4319,11 @@ The trim phase drives the server's real AI path — arm the pane with `ScribeAiL
 
 Neither message could be proven by a headless test, because the gap was reachability — the frames existed in the frozen protocol and nowhere in the client. The run therefore reuses the  wire tap (`SCRIBE_SHARE_TAP=1`) purely as a recorder, truncating `/output/share-wire.jsonl` at each phase boundary so a frame found afterwards can only have come from the action that phase performed. Phase 0 is the same daemon-stop-and-relaunch preamble as `overlay-actions.sh`, which is what puts the client on the `ListSessions` →  path.
 
-The `Subscribe` half asserts a client frame naming the attached session, that its record line follows the `AttachSessions` that authorises it, and that `scribe-server` logged no `Subscribe denied for unattached session`. The `RequestSnapshot` half types a marker into the pane, edits `appearance.font_size` under the running window so  fires, then asserts the request follows its `Resize`, that the server answered with a `ScreenSnapshot` whose per-cell grid contains the marker, and that the client logged `repainted pane from server screen snapshot` with the same `cols`/`rows` the recorded frame carried — tying the repaint to that exact reply rather than to some other snapshot.
+The `Subscribe` half asserts a client frame naming the attached session, that its record line follows the `AttachSessions` that authorises it, and that `scribe-server` logged no `Subscribe denied for unattached session`. The `RequestSnapshot` half types a marker into the pane, edits `appearance.font_size` under the running window so  fires, then asserts the request follows its `Resize`, that the server answered behind it with a `SessionReplay` whose decoded text (`scribe-test replay decode`) contains the marker, and that the client logged `repainted pane from server replay` with the same `cols`/`rows` the recorded frame carried — tying the repaint to that exact reply rather than to some other snapshot.
 
-#### ScreenSnapshot resize resync preserves scrollback
+#### SessionReplay resize resync preserves scrollback
 
-The session-tooling run fills history and pages up before a font-size reload drives a `ScreenSnapshot`. That resync must leave the viewport scrolled.
+The session-tooling run fills history and pages up before a font-size reload drives a `SessionReplay`. That resync must leave the viewport scrolled.
 
 A following `shift+End` must move to offset zero, which rules out a resync that silently returned the pane to the live bottom.
 
@@ -4036,6 +4356,12 @@ Phase 1's baselines are sampled before the relaunch, because the LAN probe runs 
 Desktop transport regressions run without a live peer. [[crates/scribe-server/src/ipc_server/tests/session_observer.rs#desktop_tls_delivers_the_last_frame_after_backpressure_without_another_write]] sends a single 32 KiB frame across a 4 KiB mutual-TLS pipe. The tests for [[crates/scribe-common/src/framing.rs#write_server_message]] exercise old array readers, binary negotiation and exact payload round trips.
 
 [[crates/scribe-server/src/ipc_server/tests/remote_pty.rs]] stalls one input writer while another pane and a window-list probe advance. The tests check paste ordering, displacement, generation invalidation, cancellation and the connection limit on queued input. The overflow test for [[crates/scribe-server/src/ipc_server.rs#repair_session]] holds the terminal lock, injects a final echo before snapshot capture and checks that the stalled viewer receives the replacement followed by the echo. The healthy viewer of the same session gets only the echo.
+
+[[crates/scribe-server/src/ipc_server/tests/local_input.rs]] runs the same loop as a local window. A pane whose program never reads its input is pasted more than its PTY holds, and the same connection must still type into another pane, resize the stuck one and close it, discarding its queued input. The other tests pin the local rules: a full lane loses the excess without a disconnect, a client that hangs up is still heard without waiting on a stuck pane, and an interrupt discards the typing queued behind a blocked write only when the terminal's own modes would flush for it: in the default mode it does, keeping a queued focus report and any earlier interrupt; in raw mode or with `NOFLSH` nothing is discarded; a rebound interrupt character is the one honoured; the key after a literal-next (Ctrl+V) is not an interrupt, though the one after a quoted Ctrl+V is, and Ctrl+V quotes nothing without `IEXTEN`; and a lane that is refusing input still takes an interrupt. Two more hold a lock a lane job is in line for and require that the connection still ends when its output fails mid-request, and that admitting the next input does not wait behind a job nobody is running.
+
+[[crates/scribe-server/src/ipc_server/tests/reader_replies.rs]] holds a session's PTY writer the way a parked paste does, has the program ask for device attributes and keep printing, and requires that the later output still reaches the window and that the answer is delivered once the writer is free. Three more park a reader that owes an answer: it acknowledges without waiting on the program and without keeping a place in line for the PTY writer, writes nothing while parked, delivers the answer after a failed handoff and never after a committed one, a reader the handoff gave up on queues its answer without writing it, and one given up on in the middle of its settle, with the clock frozen to hold it there, does not write an answer the PTY would take at that instant. The queue's own tests in [[crates/scribe-server/src/ipc_server/pty_replies.rs]] cover ordering, the drop of the newest answers when full, an OSC 52 answer emptied by a control change while it queued, and a held answer of either kind giving up the PTY writer and being decided again on the retry.
+
+[[crates/scribe-server/src/ipc_server/tests/reader_panic.rs]] starts a restored session whose event channel the test keeps, sends the reader a reply formatter that panics, and requires the ordinary exit: `SessionExited` published, the registry entry and attachment gone, and the reader task ended by returning.
 
  and  passed their headless suites for months while both modules sat outside `main.rs`'s import closure, which is exactly the failure mode this script exists to catch — so every assertion is either a frame recorded leaving the real client or a pixel change in the real window.
 
@@ -4115,21 +4441,41 @@ The bounded raw-PTY stand-in reproduces Claude's exact alternate-screen suspend 
 
 ### Window manager
 
-`tests/e2e/visual/window-manager.sh` reaches every kind of row through the real palette and asserts each outcome on the wire or the X server. `just e2e-visual-window-manager` runs it with the wire tap and remote control off.
+`tests/e2e/visual/window-manager.sh` reaches every kind of row through the real palette and asserts each outcome on the wire or the X server. `just e2e-visual-window-manager` runs it.
 
-Remote control stays off so the run proves the [[client#GPUI Overlays#Window Manager|manager]] asks for the window list on its own. Phases 1 to 3 are real end to end. The harness daemon's window stands in for a window in another Scribe process, and phase 1 requires the `DispatchAction` naming it and the server's `ActionDispatched`. Stopping the daemon leaves that window with a running session and no client, and phase 2 requires a `Hello` claiming it with `join_window`, an `AttachSessions` for its session, and a second mapped window. Phase 3 raises the first window from the second and checks X11 activation.
+Its headers declare the wire tap and seed no config ([[test#Test Harness#E2E Recipe Contract#Scripts declare their own rig]]). Remote control stays off so the run proves the [[client#GPUI Overlays#Window Manager|manager]] asks for the window list on its own. Phases 1 to 3 are real end to end. The harness daemon's window stands in for a window in another Scribe process, and phase 1 requires the `DispatchAction` naming it and the server's `ActionDispatched`. Stopping the daemon leaves that window with a running session and no client, and phase 2 requires a `Hello` claiming it with `join_window`, an `AttachSessions` for its session, and a second mapped window. Phase 3 raises the first window from the second and checks X11 activation.
 
 A container has no second machine, so phases 4 and 5 inject the `WindowList` a remote-held window would produce. The injection follows a real poll so the next one cannot overwrite it, and the query is typed first to keep only the screenshot and Enter inside that interval. The shared window must be claimed with `takeover: false` and the exclusive one with `takeover: true`. No `KeyInput` may leave the client during the run.
 
 ### Remote-created windows open here
 
-`tests/e2e/visual/remote-window-adopt.sh` proves the owning machine opens a window only another device has, without disturbing either user. `just e2e-visual-remote-window-adopt` runs it with remote control on and windows shared.
+`tests/e2e/visual/remote-window-adopt.sh` proves the owning machine opens a window only another device has, without disturbing either user. `just e2e-visual-remote-window-adopt` runs it.
+
+Its headers declare the wire tap and `remote-window-adopt-config.toml`, which turns remote control on and shares windows ([[test#Test Harness#E2E Recipe Contract#Scripts declare their own rig]]).
 
 The harness daemon reports no workspace tree, and a window with one is attached through a different path, the one a real remote-created window takes. Setup therefore has a real client join the daemon's window once to report a tree, then replaces it with the plain client under test, which owns the singleton. Without that step the test passed against a build whose opened window still reported its size.
 
 Only the `WindowList` reply naming a remote-only window is injected; the claim, the share, the attach and the snapshot are real ([[client#GPUI Overlays#Window Manager#Remote-created windows open here]]). Each window polls on its own clock and a real reply replaces an injected one, so the notice is repeated until the client logs the adoption. Phase 1 lets two real polls pass and requires that the harness daemon's window, which this machine already shows, is not claimed. Phase 2 requires exactly one join claim for a remote-only window, a second mapped window, and X11 activation back on the first.
 
 Phase 3 minimizes both windows so nothing of Scribe's is active, then names the daemon's window, which holds a real session. The opened window joins the real share and keeps the focus the window manager gives it, yet typed keys produce no `KeyInput` and no `Resize` leaves for that session. Phase 4 requires a restore snapshot with a launch and an index entry for the window. Phase 5 clicks in it and requires the `Resize`, then a `KeyInput`, which also proves the earlier zero counts were not a matcher that could never match.
+
+### Copies in a remote-created window
+
+`tests/e2e/visual/remote-window-clipboard.sh` proves a program's copy lands on the clipboard of the machine the person typing is at. `just e2e-visual-remote-window-clipboard` runs it.
+
+The rig is a real second desktop ([[tests/e2e/visual/remote-desktop-common.bash]]): another `scribe-client` with a home and an X display of its own, so its clipboard, windows and keyboard are its own. It dials the owning machine's LAN listener over the synthetic LAN the entrypoint seeds, goes through mutual TLS and is approved in the owning machine's prompt, and creates the window. The owning machine's client then opens that window by itself, from a real `WindowList`. The one thing the second desktop borrows is its device identity, which it asks "its own" local server for, and in one container that is the same server.
+
+Phase 1 types an OSC 52 `printf` at the remote desktop: its clipboard gets the text, the owning machine's keeps what was seeded, and the wire tap, which records the owning machine's client only, holds no `ClipboardBridgeWrite` or prompt. Phase 2 clicks and types in the owning machine's view and requires the reverse, with exactly one recorded frame. Phase 3 goes back. Before the change to [[server#Sessions#Clipboard Gating#Who a request goes to]] phase 1 failed with the copy on the owning machine's clipboard.
+
+### Remote desktops told of a closing
+
+`tests/e2e/visual/remote-window-close.sh` proves what a remote desktop is told, and is left with, when the owning machine's view of a shared window goes away. `just e2e-visual-remote-window-close` runs it.
+
+The rig is the second desktop of [[test#Test Harness#Visual E2E Tests#Copies in a remote-created window]], and a variable set in its shell tells the same shell from a new one. The outcomes are those of [[server#Remote Control#Sharing#When the owning machine's view goes]]. Phase 1 kills the owning machine's client: the remote is sent a roster, shows the notice, and goes on typing. Phase 2 starts that client again and requires its two restored windows and no third, one of them back in the remote's share. Phase 3 quits Scribe there: the remote is told the owner closed the window and then displaced, shows the banner, and a command run at it with Ctrl+J, which works before, does nothing then or after the reclaim; one Enter claims the window and finds the same shell. Phase 4 has the owning machine open the window again and kill it: the remote window stays up under its banner instead of vanishing, and one Enter closes it.
+
+The notice and the banner are looked for where each is hung, as bright pixels in a band of the remote window that is bare ground otherwise. A comparison of whole screenshots would pass on a blinking cursor.
+
+Before the change phase 1 failed: the remote was displaced from the window it had created.
 
 ### Client relaunch handling
 
@@ -4158,6 +4504,14 @@ It exists because neither requirement can be shown headlessly and neither can be
 The wire tap is deliberately not interposed — it renames the socket out from under `scribe-test server stop/start`, which this test has to perform. Assertions instead read both process logs: the client's for what it claimed, replayed and requested, and the server's for the PTYs it actually spawned in answer. Because the client logs with ANSI styling on, every numeric field is read through an escape-stripping filter; a raw `grep` would silently compare against a colour-coded value and pass on garbage.
 
 Phase 0 hands the client a live pane through the same daemon-stop-and-relaunch trick  documents — CLOSING the entrypoint's client rather than killing it, because a killed client leaves its own login shell in a window the server keeps and the relaunch would rightly reopen that window too, leaving two windows and two snapshots for every assertion below to be ambiguous about — then splits it so the snapshot has a real pane tree, waiting for the split pane to actually adopt a session (an un-adopted pane is pruned from the snapshot). Phase 1 asserts exactly one window snapshot on disk carrying two `` plus a geometry record. Phase 2 resizes the window with `xdotool` and asserts the geometry record followed it, within a few pixels of WM frame slop. Phase 3 crashes the client and cold-restarts the server. Phase 4 asserts the relaunched client claimed the snapshot, replayed three panes across two regions, sent three restored `CreateSession` frames, and that the *server* answered with three brand-new PTYs. It also counts what reached the strip: three sessions are adopted but only **two** tabs are opened, because a tab owns its pane tree and the split's second pane is restored inside its tab rather than beside it. The launch-to-adoption pairing is therefore read off the adoption log rather than off the tab log, which no longer has one line per restored pane. Phase 5 asserts the window reopened at the persisted geometry, that every restored pane adopted a session, and that both panes asked for the same, less-than-full width — which is the pane tree surviving rather than one full-width pane coming back.
+
+#### A restored region comes back on its active tab
+
+`tests/e2e/visual/cold-restart-active-tab.sh` replays one region holding three tabs whose first was active, and requires the region to come back showing that tab with the keyboard on it.
+
+The main script replays one tab per region, where the tab opened last is the only tab. Here every answer of the replay opens its tab on top of the previous one, so without the step that re-shows each region's recorded tab the region ends on its third tab. A cold restart leaves nothing on screen to read, so the first tab is marked by its working directory, which the snapshot carries and the restored shell starts in. Phase 1 requires that directory on the first tab's launch alone, next to `active_tab_index = 0`.
+
+After the restart one command is typed into the window through XTEST. It writes its shell's directory to a file and fills its screen with a 24-bit colour. The file must name the first tab's directory (the keyboard is on the tab that was active, not the one restored last), and a screen capture must hold that colour (the tab with the keyboard is the one the region shows). It runs through the generic `just e2e-visual`; like the main script it restarts the real server, so it uses no wire tap.
 
 ### Layout restore drives the real client
 
@@ -4259,7 +4613,7 @@ The dropped path deliberately holds a space and a single quote, because survivin
 
 `tests/e2e/visual/server-lifecycle.sh` (`just e2e-visual-server-lifecycle`) is the app-level oracle for . The two halves are asserted separately because they fail separately.
 
-Phase 1 plants a bound-but-unlistened socket — exactly what a crashed server leaves, so `connect` gets `ECONNREFUSED` rather than `ENOENT` — with no `systemctl` on `PATH`, so the autostart cannot succeed and the diagnosis is what the client is left holding. It asserts the client names the stale socket, tries the autostart anyway, and carries the diagnosis into the status-line failure rather than reporting a bare exit code.
+Phase 1 plants a bound-but-unlistened socket — exactly what a crashed server leaves, so `connect` gets `ECONNREFUSED` rather than `ENOENT` — with no `systemctl` on `PATH`, so the autostart cannot succeed and the diagnosis is what the client is left holding. It asserts the client names the stale socket, tries the autostart anyway, and carries the diagnosis into the logged window-status failure rather than reporting a bare exit code.
 
 Phase 2 replants the same stale socket and puts a `systemctl` shim on `PATH` that starts the real `scribe-server`. The shim stands in for the service manager only — systemd does not exist in a container — while the refused connect, the decision to start, the retry loop, the handshake and the mapped window are all the shipped code path. It asserts the client reaches `connected to scribe-server`, completes a `Welcome` handshake, requests exactly the fresh window's initial shell, adopts the created session into its pane, and maps a painting window.
 
@@ -4269,21 +4623,21 @@ Phase 2 replants the same stale socket and puts a `systemctl` shim on `PATH` tha
 
 The run starts at `tab_height=16` / `tab_bar_padding=0` / `status_bar_height=8`, so the fresh 120x36 window must be 1008x705. In that client process it captures the bottom 100px, hot-reloads only `status_bar_height=48`, captures again, requires a non-zero ImageMagick AE delta, measures exactly 8px then 48px, and requires the published pane rows to decrease. The pre-fix status renderer produces `status_bar_height AE=0`. It restores the 8px band, then hot-reloads tab height 60 and padding 20, requiring non-zero top-band deltas and exact 16, 60, and 80px tab rows. Every edit must republish pane geometry while the client pid stays fixed.
 
-After restoring the 16px tab row and 8px status band, the suite fills the shared pane and proves row 36 plus the bottom status bar remain on screen, then raises a real prompt strip and requires its band to repaint without moving status. It finally restores the 80px tab row, creates a lower workspace through `ctrl+alt+-`, measures the lower bar at the same 80px, paints the lower pane red to locate its first content row, and enables application mouse tracking: a click inside the bar must emit no mouse report, while a click on painted grid must reach the pane. The lower bar's top is `PADDED_BAR_H + GRID_H / 2`, floored the way the paint floors it: [[crates/scribe-client/src/workspace_layout.rs#split_rect]] divides a region by `height * ratio` in floats, so an odd grid puts the boundary on a half pixel. Rounding up instead started the scan one row inside the bar. The pane's ink is expected `PANE_INK_INSET` (17px) below the bar rather than flush with it, because a region-edge pane paints a card inside its placement rect: `PANE_CARD_MARGIN` of window ground, the card's `PANE_BORDER_WIDTH` hairline, then `PANE_CONTENT_PADDING`. The placement rect still begins exactly at the bar's bottom, so a pane that stopped reserving the bar still fails — its ink would start above the rect. Equalize and settings clicks at the compact status band's vertical centre must hit their controls. Captures use `import -window`, so every offset is window-relative and no WM decoration can shift the measurement. `measure_bar_height` in `tests/e2e/visual/tab-geometry-common.bash` finds the bar boundary from the pane card under it, not from a single right-edge column. Once tabs capped at 230px inside a 6px run inset, that column was bare ground from the strip down to the status bar, so the old trim-based scan reported a -1px bar and every suite built on it pressed its pill above the window. The helper now samples columns across the window and takes the row most of them agree is the first mark after at least 6px of ground: the pane card's top edge, `PANE_CARD_MARGIN` below the bar. A column under an open tab votes for nothing, because that tab's card runs unbroken through its bridge into the pane, and stray glyph rows are outvoted. Pixels are read through ImageMagick's `txt:` output because the E2E image carries no PIL. It returns the old detector's "last bar row" offset, unchanged on pre-tab-redesign captures.
+After restoring the 16px tab row and 8px status band, the suite fills the shared pane and proves row 36 plus the bottom status bar remain on screen, then raises a real prompt strip and requires its band to repaint without moving status. It finally restores the 80px tab row, creates a lower workspace through `ctrl+alt+-`, measures the lower bar at the same 80px, paints the lower pane red to locate its first content row, and enables application mouse tracking: a click inside the bar must emit no mouse report, while a click on painted grid must reach the pane. The lower bar's top is `PADDED_BAR_H + GRID_H / 2`, floored the way the paint floors it: [[crates/scribe-client/src/layout.rs#Rect#split]] divides a region by `height * ratio` in floats, so an odd grid puts the boundary on a half pixel. Rounding up instead started the scan one row inside the bar. The pane's ink is expected `PANE_INK_INSET` (17px) below the bar rather than flush with it, because a region-edge pane paints a card inside its placement rect: `PANE_CARD_MARGIN` of window ground, the card's `PANE_BORDER_WIDTH` hairline, then `PANE_CONTENT_PADDING`. The placement rect still begins exactly at the bar's bottom, so a pane that stopped reserving the bar still fails — its ink would start above the rect. Equalize and settings clicks at the compact status band's vertical centre must hit their controls. Captures use `import -window`, so every offset is window-relative and no WM decoration can shift the measurement. `measure_bar_height` in `tests/e2e/visual/tab-geometry-common.bash` finds the bar boundary from the pane card under it, not from a single right-edge column. Once tabs capped at 230px inside a 6px run inset, that column was bare ground from the strip down to the status bar, so the old trim-based scan reported a -1px bar and every suite built on it pressed its pill above the window. The helper now samples columns across the window and takes the row most of them agree is the first mark after at least 6px of ground: the pane card's top edge, `PANE_CARD_MARGIN` below the bar. A column under an open tab votes for nothing, because that tab's card runs unbroken through its bridge into the pane, and stray glyph rows are outvoted. Pixels are read through ImageMagick's `txt:` output because the E2E image carries no PIL. It returns the old detector's "last bar row" offset, unchanged on pre-tab-redesign captures.
 
 ### Titlebar paths stay compact
 
 `tests/e2e/visual/titlebar.sh` is the blocking smoke for both titlebar renderers: the window titlebar and a lower region's own bar must each paint a compact tab title, vertically centred in the bar.
 
-The title is located per bar rather than in a fixed crop, because the current chrome puts two other things in the same near-gray ink band. The focused tab's accent tick is a NEUTRAL muted gray whenever no project has named the workspace (see [[client#Client#Tab Bar]]), so it passes a "bright near-gray" filter and its full-width rule stretched the measured title box from 10px to 17px; rows spanning almost the whole scan are therefore dropped, since a title never does and a rule always does. A window holding more than one region also grows a workspace pill at each bar's left, whose label carries descenders a tab title does not, so a crop anchored at the bar's left edge measured the pill and read 4.5px low; the scan starts after the pill's filled card when one is present. The open tab's card now wears its pane's outline and a short keyboard mark in that same muted gray ([[client#Client#GPUI Titlebar#The open tab joins its pane]]): the side outlines are one-pixel columns lit down most of the band, so those columns are dropped, and every remaining pixel in the outline's own colour (its top edge, corner, and the mark) is dropped with them, which leaves the far brighter title. The pill and run-end probes sit 8px inside each window edge, past the `TAB_RUN_INSET` every bar keeps, so an inset run is still read as the pill or the card rather than the ground beside it. Captures retry until the client has actually painted, because a debug-profile client can still be blank at a fixed sleep and an empty capture fails the assertions as though the titlebar had regressed.
+The title is located per bar rather than in a fixed crop, because the current chrome puts two other things in the same near-gray ink band. The focused tab's accent tick is a NEUTRAL muted gray whenever no project has named the workspace (see [[client#Client#Tab Bar]]), so it passes a "bright near-gray" filter and its full-width rule stretched the measured title box from 10px to 17px; rows spanning almost the whole scan are therefore dropped, since a title never does and a rule always does. A window holding more than one region also grows a workspace pill at each bar's left, whose label carries descenders a tab title does not, so a crop anchored at the bar's left edge measured the pill and read 4.5px low. The pill heads a project group whose frame runs on into the open tab ([[client#Client#GPUI Client Spike#Project groups in one region]]), so it has an outline rule of its own and shares the tab's; the scan takes the first pair of rules enclosing the pane's dark fill and passes over the pair enclosing the pill's lifted one. The open tab's card now wears its pane's outline and a short keyboard mark in that same muted gray ([[client#Client#GPUI Titlebar#The open tab joins its pane]]): the side outlines are one-pixel columns lit down most of the band, so those columns are dropped, and every remaining pixel in the outline's own colour (its top edge, corner, and the mark) is dropped with them, which leaves the far brighter title. Captures retry until the client has actually painted, because a debug-profile client can still be blank at a fixed sleep and an empty capture fails the assertions as though the titlebar had regressed.
 
 ### Published columns fit one rendered row
 
 `tests/e2e/visual/pane-grid-width.sh` (`just e2e-visual-shared visual/pane-grid-width.sh`) is the app-level oracle for [[client#GPUI Client Spike#Pane Grid Sizing]]: the columns the client publishes must be the columns it paints.
 
-The client owns no PTY, so nothing local contradicts an over-reported width — the extra column is clipped by the pane's `overflow_hidden` box and the application wraps the line. Only pixels can tell. Phase 0 reads the published `cols` out of the client log and confirms the PTY runs at it. Phase 1 prints a line of exactly that many characters and asserts it paints the same number of ink rows as a line one character shorter. Phase 2 prints one character more and asserts the row count *rises* — the positive control, without which phase 1 would pass over a measurement that cannot see a wrap at all.
+The client owns no PTY, so nothing local contradicts an over-reported width — the extra column is clipped by the pane's `overflow_hidden` box and the application wraps the line. Only pixels can tell. Phase 0 reads the published `cols` out of the client log and confirms the PTY runs at it. Phase 1 prints a line of exactly that many characters and asserts it paints the same number of ink rows as a line one character shorter, and that its last character adds at least three quarters of a cell of ink: the PTY and the client's grid both widen with an over-published count, so nothing wraps and only that clipped cell gives it away. Phase 2 prints one character more and asserts the row count *rises* — the positive control, without which phase 1 would pass over a measurement that cannot see a wrap at all.
 
-The oracle is ink rows compared against themselves rather than a golden image or an absolute pixel budget, so it needs no per-font tuning. It measures only the probe's two-row band, hides the DECTCEM cursor, and paints from row 6 instead of row 0, keeping cursor blink and autowrap scroll out of the result. N-1 and N must have the same nonzero ink-row count; N+1 must add a row, making the positive control mandatory.
+The oracle is ink rows compared against themselves rather than a golden image or an absolute pixel budget, so it needs no per-font tuning. It measures only the probe's two-row band, cut from the grid rect logged beside the published size so the pane card's outline stays out, hides the DECTCEM cursor, and paints from row 6 instead of row 0, keeping cursor blink and autowrap scroll out of the result. N-1 and N must have the same nonzero ink-row count; N+1 must add a row, making the positive control mandatory.
 
 ## Sandbox limits
 
@@ -4422,6 +4776,30 @@ Two `CreateSession` frames leave two claims outstanding, a clone of the sink cla
 The clone matters because the reader holds one handle and the GPUI view another; the count is how a `SessionCreated` acknowledging an `AttachSessions` is told from the answer to a create.
 
 The count is what decides whether the reader adopts a session the server already attached or attaches it itself, so a claim that leaked or double-counted would either replay a fresh session or leave a reattached one unattached.
+
+### A batch that panics does not close the drain
+
+A panic in one pane's work costs that pane its grid; every other pane keeps its work, the pane is repainted within per-pane bounds, and the workers keep running.
+
+In [[crates/scribe-client/src/ipc_bridge.rs]], `a_batch_that_panics_costs_that_batch_not_the_drain` covers a panic that escapes the per-pane containment: the recovery hook is told the pane, one repair goes out, the queue stays open and the following event is applied by the same closure. Three tests drive a worker that reports contained panics. `a_pane_whose_repaint_always_panics_is_not_repainted_at_round_trip_speed` is the storm: every repaint panics and ordinary output applies between two of them, and twelve rounds must cost four requests, not twelve. `a_healthy_pane_sharing_batches_with_a_bad_one_is_never_struck` requires a pane coalesced with a panicking one to get its own first repaint at once. `a_pane_held_back_is_repaired_once_it_applies_cleanly_again` requires the owed repaint to go out with the pane's first clean batch, once, and a rebuild that applies to clear its history. `a_pane_that_used_its_repairs_is_retried_only_at_long_intervals` pins the time bound on the bookkeeping itself. `a_pane_is_repaired_by_attaching_again_so_its_images_come_back` pins the repair as an unsized `AttachSessions` followed by its `Subscribe`.
+
+In [[crates/scribe-client/src/main.rs]], `a_panic_in_one_pane_does_not_cost_the_others_their_batch` panics one pane's operation in a real batch and requires the other pane's operations on both sides of it to be applied and its grid kept. `a_batch_panic_leaves_no_lock_or_pane_unusable` poisons a real pane and the `attached` set the way a prompt-mark op would, shows that every later batch then resolves to nothing, and requires the recovery hook to restore both so output reaches a fresh grid. `a_presenting_pass_that_panics_replaces_the_pane_and_keeps_running` covers the pacer and expiry path: the task keeps going, the poisoned pane is replaced each time, a healthy pane's clean pass buys the bad one nothing, and its repaints stop at the per-pane bound. `a_panic_on_the_ipc_thread_marks_the_window_disconnected` covers the thread guard.
+
+### Named create answers take their own request
+
+A create answer or refusal that names its launch id is paired with the request that carried it; one that names nothing keeps the arrival-order pairing.
+
+In [[crates/scribe-client/src/ipc_bridge.rs]], `a_named_answer_claims_its_own_request_past_a_stale_one`, `a_named_refusal_retires_only_its_own_request` and `requests_sharing_a_launch_id_are_claimed_oldest_first` cover the queue itself: a named claim skips an unanswered older request and carries its own origin after the latch, a named refusal removes one request and leaves arrival order intact for the rest, and duplicates of one id are taken oldest first. `a_new_connection_trusts_arrival_order_again_once_nothing_is_unanswered` pins when the origin latch is lifted: at a new connection with no create still unanswered, and not while one is.
+
+In [[crates/scribe-client/src/main.rs]] the reader tests dispatch real frames. `a_refused_tab_create_does_not_turn_the_next_split_into_a_tab` and `a_refused_split_does_not_turn_the_next_tab_into_a_pane` are the reported failure in both directions, including the refused action reporting `Failed` and the next one completing with its own session. `an_unanswered_create_does_not_shift_a_named_answer` is the lost-acknowledgement case, and `a_named_answer_claims_its_request_after_a_list_named_the_session` the case where a `SessionList` names the session first. `an_answer_naming_nothing_still_claims_the_oldest_request` pins the older-server fallback, shift included. `an_unnamed_frame_from_a_naming_server_claims_no_request` and `arrival_order_returns_with_a_connection_that_has_named_nothing` pin the latch: once a connection has named an answer, an unnamed frame for a session the strip does not hold takes no request, and a new connection starts in arrival order again. `an_unnamed_error_is_parked_for_a_toast_and_only_an_unnaming_server_loses_its_origin` sends the server's discarded-input error on both kinds of connection: each parks one sanitized line for a toast, and only the connection that names nothing loses its origin fallback.
+
+The GPUI half runs the real view headlessly. `a_refused_create_does_not_hand_its_launch_binding_to_the_next_session` refuses a Pi tool tab and requires the next plain tab to keep its own shell binding, and `a_refused_split_closes_the_pane_that_was_waiting_for_it` requires the empty pane to go and focus to return to the surviving one. `a_session_with_no_reported_launch_id_takes_the_oldest_binding` and `a_refusal_naming_nothing_leaves_the_waiting_pane_alone` pin the same two paths against a server that names nothing. `a_peer_session_does_not_take_the_binding_of_a_create_in_flight` lists a peer's id-less session while the owner's Pi tab is in flight on a naming connection and requires each session to end with its own binding; `a_queued_pane_is_taken_by_name_and_by_order_only_from_a_server_that_names_nothing` in [[crates/scribe-client/src/pane_shell.rs]] pins the same rule for a waiting pane. The wire and server halves are in [[protocol#Server Messages#Session Events#Create answers name their request]].
+
+### A refused create retires what it queued
+
+A create the server refuses by name gives back its pane, its restored tab and its region, so no later session is paired with what the refused one left behind.
+
+All four run the real view headlessly in [[crates/scribe-client/src/main.rs]]; the first three replay a cold-restart snapshot against a naming server. `a_refused_replay_split_leaves_every_other_pane_in_its_own_tab` refuses a restored split and requires the next tab's session to fill its own tab's tree rather than the refused split's pane, and the replay to finish. `a_refused_replay_root_hands_its_tab_to_the_surviving_split` refuses a restored tab's root and requires the surviving split's session to own the tab and become a strip tab. `a_refused_replay_tab_with_no_other_pane_is_dropped` requires the next answer not to take the refused tab's tree. `a_refused_workspace_seed_takes_its_region_and_spares_the_next_split` refuses a workspace split's seed and requires the region to go, the minted workspace to be closed on the server, and the next pane split's session to fill its own pane. `a_replay_against_a_server_that_names_nothing_still_pairs_in_arrival_order` pins the fallback: unnamed answers fill the restored tabs and panes in the order they arrive.
 
 ### Refused create leaves nothing to claim
 
@@ -4624,6 +5002,10 @@ A selection spanning two rows separated by a hard line break (no `WRAPLINE`) is 
 ### Selection state copies on select
 
  returns the selected text after a cell/word/line gesture and `None` for an empty selection.
+
+### Extraction skips cells the grid no longer holds
+
+A range wider or taller than the grid extracts only the cells that exist, and a range starting past the last column contributes nothing on that row, instead of indexing past the grid.
 
 ### Word drag extends by whole words
 
@@ -4843,15 +5225,33 @@ The round trip is taken with `restore_rect` present on purpose: it serializes as
 
 ### Pinned boards round-trip
 
-A capture pins nothing itself, leaving the workspaces to the caller's [[crates/scribe-client/src/window_state.rs#WindowGeometry#with_pinned_boards]] exactly as it leaves the zoom level, and the filled-in record survives a TOML round trip.
+A capture pins nothing itself, leaving the workspaces to the caller's [[crates/scribe-client/src/window_state.rs#WindowGeometry#with_boards]] exactly as it leaves the zoom level, and the filled-in record survives a TOML round trip.
 
 The round trip is taken with `restore_rect` present for the same reason the zoom's is: the pinned list is an array, which TOML writes as a bare key, and one emitted after a table would be read back as part of it. A record written before the field existed restores with no board pinned.
 
 ### Pinned lanes round-trip
 
-A capture pins no lane itself, leaving the workspace/queue pairs to the caller's [[crates/scribe-client/src/window_state.rs#WindowGeometry#with_pinned_lanes]] exactly as it leaves the board pins, and the filled-in record survives a TOML round trip.
+A capture pins no lane itself, leaving the workspace/queue pairs to the caller's [[crates/scribe-client/src/window_state.rs#WindowGeometry#with_boards]] exactly as it leaves the board pins, and the filled-in record survives a TOML round trip.
 
 The round trip is taken with `restore_rect` present for the same reason the board pins' is: the array is a bare key, and one emitted after a table would be read back as part of it. Two distinct workspaces each carry their own queue, so a collapse into one entry would show up in the round trip. A record written before the field existed restores with no lane pinned.
+
+### Board furniture travels as one value
+
+Board pins, lane pins, non-default heights and the text scale move between the board store and the geometry record as one [[crates/scribe-client/src/window_state.rs#BoardFurniture]].
+
+`board_furniture_survives_the_geometry_record` in [[crates/scribe-client/src/beads_board.rs]] takes the furniture of a store with all four set, puts it in a record, sends the record through TOML, and restores a fresh store from what comes back: the same path the capture and both restore sites use. The restored store's furniture equals the original.
+
+### The record's keys are a file format
+
+A fully populated record is written under exactly the keys every earlier build reads, in the same order, with `restore_rect` as the one trailing table.
+
+The test pins the list by name, so grouping the board fields in memory, or any later regrouping, cannot change what is on disk without failing here.
+
+### A save replaces the record whole
+
+Saving a window's geometry goes through a temp file, fsync and rename, so the record is never rewritten in place.
+
+A second hard link to the record as first written still holds that complete record after a second save, the path holds the complete new one, and no temp file is left. Written in place, the first name would show the new bytes and, for a moment, none: a crash there left a record that does not parse, and the window came back at the default size without its zoom or board pins.
 
 ### Beads height and text scale round-trip
 
@@ -4995,13 +5395,29 @@ The one-shot relay parses an optional old-server PID plus start-time-qualified c
 
 ### A peer cannot quit or update the host
 
-`QuitAll`, `TriggerUpdate` and `DismissUpdate` are app lifecycle requests, which the dispatcher drops on a remote connection.
+`QuitAll`, `TriggerUpdate` and `DismissUpdate` are app lifecycle requests, which the remote-access table classes as local-only so the dispatcher drops them on a remote connection.
 
 A window request such as `ListWindows` is not one. `QuitAll` is also no longer a transient first frame, so quitting is reachable only from an established local window ([[server#Server#Updater#Updates stay on the owning machine]]).
+
+### A peer cannot answer the host's approval prompt
+
+A `LanApprovalDecision` dispatched on a remote connection leaves the pending approval unresolved; the same frame on a local connection resolves it.
+
+### A remote desktop's reach is a pinned table
+
+One sample of every `ClientMessage` variant is classified, and the local-only and peer sets must equal two literal name lists, so a change to what a remote desktop can have dispatched shows up as a diff to those lists.
 
 ### Agent requests are a transient local action
 
 An `AgentRequest` first frame uses the bounded local transient pool and never registers a fake window, while remote transports still reject non-`Hello` first frames.
+
+### The settings keystore probe registers no window
+
+An `EnvPreflight` first frame is a transient action: it is answered with one `EnvPreflightResult` and leaves `window_shares` empty.
+
+`a_first_frame_config_reload_re_reads_the_file_and_registers_no_window` holds a `ConfigReloaded` first frame to the same rule: the file is re-read, no window comes back and `window_shares` stays empty, so the connection is never detached from a window and its closing cannot quit the settings window.
+
+The settings window sends the probe on a fresh socket with no `Hello`. It used to fall through to the legacy no-`Hello` claim, which registered a single-controller window for as long as the keystore took to answer. The test stubs the keystore probe so it never touches the runner's real secret store.
 
 ### Deferred restart uses the installed bundle
 
@@ -5018,6 +5434,42 @@ The helper takes a per-install advisory lock and removes its own PID from the cl
 ### Zombie clients do not block relaunch
 
 Zombie process states count as exited because their tasks are already gone and cannot respond to signals, preventing an unreaped desktop child from blocking the replacement client.
+
+### Cold restart runs its steps in one order
+
+[[crates/scribe-client/src/server_lifecycle.rs#cold_restart]] against a fake [[crates/scribe-client/src/server_lifecycle.rs#ColdRestartHost]]: stop the service, terminate each server, look again, clear the runtime files, start, wait for readiness.
+
+Neither platform's real sequence can run in a test (no systemd or launchd in CI or in the E2E containers), so the order lives in one function a recording host can observe.
+
+### Cold restart keeps the sockets of a surviving server
+
+A server still listed after termination ends the restart with an error naming it, before the sockets are cleared or the service is started.
+
+A survivor still holds the singleton lock and its sessions. This was the macOS rule only; Linux removed both sockets regardless.
+
+### Cold restart stops at the first failed step
+
+A failure in stopping the service, terminating a server, clearing the runtime files or starting the service is returned as is, and no later step runs.
+
+### A signal names exactly one process
+
+[[crates/scribe-client/src/server_lifecycle.rs#signal_process]] refuses PID 0, which would address the caller's whole process group, and reports this process as alive.
+
+### Terminating a process ends it with SIGTERM
+
+[[crates/scribe-client/src/server_lifecycle.rs#terminate_pid]] on a real child: the child dies of SIGTERM without waiting out the escalation window, and terminating it again once it is gone is a success.
+
+### Servers are found by their executable
+
+The Linux cold restart lists servers by `/proc/PID/exe`, including the ` (deleted)` form an upgraded package leaves, and never a longer or shorter path such as `scribe-dev` beside `scribe-dev-server`.
+
+A live child is found by its own executable and by no other path, which is the property that keeps an editor or debugger opened on the binary from being signalled or from blocking the restart as a survivor.
+
+### Postinst gives a client the same time to exit
+
+Reads `CLIENT_STOP_WAIT_ATTEMPTS` out of `dist/debian/postinst` and requires that many 0.2 s polls to equal [[crates/scribe-client/src/server_lifecycle.rs#CLIENT_EXIT_TIMEOUT]].
+
+SIGTERM makes each window flush its restore state, so both stoppers must give that flush the same time; the shell copy gave one second until this pin existed (see [[server#Server#Updater#Update and restart policy by platform]]).
 
 ### Restart failure still relaunches the client
 
@@ -5042,6 +5494,16 @@ The test proves the takeover mechanism, not the absence of a gap: the rename is 
 ### Environment identity survives handoff
 
 Named serialization, restore, activation, and re-export preserve each session's environment window and envelope ids so the successor can delete the original envelope on clean close.
+
+### Golden payloads still decode
+
+Committed handoff payloads decode with the current types, pass the version gate, and lose no key or value when written back.
+
+[[crates/scribe-server/src/handoff_golden_tests.rs]] holds one fixture per handoff version under `crates/scribe-server/tests/fixtures/handoff/`, written once by an ignored generator from a deterministic state: fixed ids, six sessions with every optional field present and one with every optional field absent, every AI state and provider, each paused-framer state produced by driving real Kitty and Sixel bytes through the image ingress, every CI rollup, and every transfer and move outcome. The round-trip tests elsewhere encode and decode with one build, so a rename in a nested protocol, AI-state, CI or image type moves sender and receiver together; these bytes do not move.
+
+Decoding alone is not enough, because almost every handoff field is `#[serde(default)]` and a renamed one still decodes — as its default. The test therefore re-encodes what it decoded and compares the two as untyped MessagePack: a key the current types add is fine, a key or value they drop fails. Landmark tests then compare literals, restore the first session's replay into a fresh terminal, and stage each carried image state onto a fresh session.
+
+Fixtures are appended when the handoff version is bumped and never regenerated; the generator refuses to overwrite one. A failure is a wire break that needs a compat shim or a version bump. `v8.msgpack` was written by the tree that added the test rather than by the first v8 release, so it pins the encoding from that point on.
 
 ## macOS updater bundle swap
 
@@ -5176,6 +5638,40 @@ Only `update-*` directories are reaped. Any that exist at startup are orphaned b
 ### Sockets are never reaped
 
 The reaper leaves `server.sock`, `handoff.sock`, and lock files alone — deleting a live socket would strand every connected client.
+
+### The reaper leaves the updater's flag files alone
+
+[[crates/scribe-server/src/updater/post_upgrade.rs#reap_orphaned_stages]] removes an `update-*` directory and leaves `update-defer-cold-restart` and `update-restart-required` in place.
+
+Those two are the Linux updater's flag files and share the prefix and the directory. The reaper used to try each as a tree, which failed with a warning on every in-app upgrade.
+
+### The status file names the phase and the owning process
+
+[[crates/scribe-server/src/updater/post_upgrade.rs#write_upgrade_status]] writes exactly `<phase> <pid>` and a later phase replaces the earlier one.
+
+Debian `postinst` parses that line with `read -r phase pid`, so the words and the field order are a compatibility surface (see [[server#Server#Handoff#Installer status file]]).
+
+### The phases are published in the order the installer relies on
+
+An [[crates/scribe-server/src/updater/post_upgrade.rs#InstallerStatus]] on a scratch directory writes `committing`, `committed`, then `ready`, and writes nothing for a process that acknowledged no handoff.
+
+### An ACK is never on the wire without its marker
+
+[[crates/scribe-server/src/handoff.rs#acknowledge_handoff]] over a socket pair: a peer that reads the ACK and then the status file finds `committing` or `committed`, never nothing, and the file reads `committed` once the call returns.
+
+This is the pin for the half of the installer contract that lives in Rust. Without it, deleting the commit record made `postinst` fall back to the log grep and nothing failed.
+
+### A failed ACK never reads as committed
+
+With the peer gone the ACK fails, the file stays at `committing`, and a later readiness report writes nothing: nothing may retire an old server that never received an ACK.
+
+### A status update leaves nothing but the status file
+
+A leftover from a previous upgrade is replaced, the temp file is renamed away, and the `update-*` staging reaper never claims the status file.
+
+### An unwritable runtime dir is an error, not a panic
+
+The write returns the I/O error so the caller can log it and carry on: the status only informs the installer and must never fail the handoff it describes.
 
 ## GPUI OSC 52 Clipboard Bridge
 
@@ -5439,7 +5935,7 @@ The `#[gpui::test]` and golden suites in `scribe-client` are the primary correct
 
 **A headless suite does not satisfy a parity row.** It proves the module behaves correctly when constructed; it says nothing about whether the running client ever constructs it. The 016 reachability audit found 113 of 164 user-facing parity rows unreachable while their suites were green, so `parity-inventory.md` now carries a mandatory "Reachable from" column and retains `gpui-test` as the row-level method only for the nine removed-configuration-key rows. Read the map below as *logic coverage*; the row's own verification method and reachable-from symbol live in the inventory and are authoritative.
 
-**Nor does a reachable row set prove parity unless the rows are the requirements.** A requirement with no row is scored by no oracle at all, which is how nine spec requirements stayed invisible through both gates until 2026-07-27. The inventory's row set is now derived from `spec.md`'s requirement register and the derivation is enforced by `tools/check-parity-inventory.sh`; see .
+**Nor does a reachable row set prove parity unless the rows are the requirements.** A requirement with no row is scored by no oracle at all, which is how nine spec requirements stayed invisible through both gates until 2026-07-27. The inventory's row set was then derived from `spec.md`'s requirement register, and `tools/check-parity-inventory.sh` enforced the derivation until the gate passed and the check was retired; see [[architecture#Build Tooling#Parity Inventory Gate]].
 
 These suites run under `just test` (and the `Dockerfile.func` image's Rust toolchain). This section consolidates the headless coverage the `gpui-client-rebuild` epic (`scribe-38e`) accumulates, and the coverage frontier lists the parity rows whose suites unblock as their feature beads land.
 
@@ -5510,7 +6006,7 @@ Focused client/server tests cover atomic top↔lower tab-subtree moves without s
 
 `TabSessions` proves the authoritative root re-file uses the shared departure clamp while pane sessions stay out of the strip; `PaneShell` adopts the resulting two-region tree with exact tab order, pane split, active indices, and focused child session. The painted-tab store pins destination insertion at painted tab midpoints, so a pointer over the workspace pill lands at the front of its bar.
 
-Server manager tests move a split-bearing tab top→lower and lower→top, preserve inactive-region selection, collapse an emptied source only after commit, and serialize/restore the committed tree and workspace membership through handoff. IPC transaction tests prove live PTY routes and attached sets remain intact, the window receives one full `SessionList`, and typed/handoff refusals leave serialized manager/live state unchanged. The named MessagePack fixture freezes the additive `MoveTab` operation under the existing `workspace_move` capability.
+Server manager tests move a split-bearing tab top→lower and lower→top, preserve inactive-region selection, collapse an emptied source only after commit, and serialize/restore the committed tree and workspace membership through handoff. IPC transaction tests prove live PTY routes and attachments remain intact, the window receives one full `SessionList`, and typed/handoff refusals leave serialized manager/live state unchanged. The named MessagePack fixture freezes the additive `MoveTab` operation under the existing `workspace_move` capability.
 
 ### Lower regions reserve their tab bar
 
@@ -5853,7 +6349,10 @@ The lanes case is the one that matters most: the original defect looked itself
 up *before* testing whether the workspace was in Flow, so it blanked ordinary
 boards too. The invariant they encode is
 [[client#Client#Beads Flow Layout Engine#Flow mode entry, exit, and scrolling]]'s:
-nothing reachable from the paint path may lock the board store.
+nothing reachable from the paint path may lock the board store. Since the
+strip became a cached view the root releases the guard before the strip
+renders, so a paint-time lock would no longer hang; it would read past the
+cache diff instead, and the same rule forbids it.
 
 ### Cached view placement
 
@@ -5991,6 +6490,16 @@ exported A2 layout/paint and A3 paint geometry constant matches it.
 `beads_board.rs` and `beads_flow.rs` consume those exports, so a regenerated
 mock mismatch fails loudly instead of drifting.
 
+The seam is complete in both directions. Each geometry block is read as an
+open map, and the test fails unless its keys are exactly the ones checked
+against a constant plus the ones listed with a reason for having none
+(derived sums, CSS keywords, the mock's canvas width). Each typography role's
+font size is checked the same way against the per-role size constant paint
+uses. Weights, line heights and letter spacing in the typography block are
+not mirrored. One listed exception is a real mismatch rather than a
+non-number: A3 `band_pad_right` is 10 in the mock, and the band pads both
+sides with `band_pad_left`.
+
 The same checker parses the coverage table in
 [specs/028-beads-board-contract.md](../specs/028-beads-board-contract.md),
 the only ownership inventory: every normative row needs one owner bead and
@@ -6051,7 +6560,7 @@ fails if a generated state slug lacks a running-client image.
 
 Verifies one region's wire payload names every tab of that region, in strip order, with each tab's own split at that tab's index — the report the server persists as the window's layout.
 
-Reporting only the visible pane is what lost tab order and the active tab across a restart, so the assertions are about what is *left out*: another region's tabs are excluded, a lone pane carries no pane tree of its own (the reader rebuilds it from the tab's session id), a split round-trips back through `wire_tab_pane_tree` to the same shape, and a split's extra pane session stays inside `pane_trees` — `wire_tree_pane_sessions` finds it there, so a reconnect re-files it as a pane instead of promoting it into the strip.
+Reporting only the visible pane is what lost tab order and the active tab across a restart, so the assertions are about what is *left out*: another region's tabs are excluded, a lone pane carries no pane tree of its own (the reader rebuilds it from the tab's session id), a split round-trips back through `WireTab::display_tree` to the same shape, and a split's extra pane session stays inside `pane_trees` — `wire_tree_pane_sessions` finds it there, so a reconnect re-files it as a pane instead of promoting it into the strip.
 
 ### A pane split never adds a strip tab
 
@@ -6113,6 +6622,54 @@ Live DECCKM and DECPAM sequences set `app_cursor` and `app_keypad`; disabling `k
 
 A GPUI key-up emits the Kitty event-type release through the generic encoder and emits nothing in legacy mode. Root key-up wiring calls this seam directly rather than entering overlays, bindings, share routing, or Codex compatibility.
 
+#### Composed text follows the keyboard owner
+
+One session is driven through each keyboard owner with an IME commit.
+
+The terminal receives the text. Vi mode, a modal dialog and a pending share prompt send nothing to the PTY. The find field sends nothing to the PTY and takes the composed text as its query.
+
+#### A release follows its press
+
+A key release reaches the PTY only when the press of the same key did, whoever owns the keyboard when it comes up.
+
+##### A release with no forwarded press is dropped
+
+A release whose press never reached the encoder sends nothing: the case of a key typed into the Beads editor, of the Escape that closed the find field, and of a key held while the window lost the keyboard.
+
+##### A forwarded press gets its release whoever owns the keyboard
+
+Up is pressed in the terminal and a dialog opens before it comes up. The application still receives the release, exactly once.
+
+##### A release is owed to no other session
+
+A key goes down in one pane and the focus moves to another before it comes up. Neither pane receives the release.
+
+##### A shifted symbol released after Shift still pairs
+
+Shift+1 goes down named `!` and comes up named `1`. The release is sent, named as the key that went down. With a second key held as well, nothing is paired.
+
+##### A mirror pairs releases the same way
+
+Through the mirror's key path, a key the session saw go down gets one release, and neither a bound chord the mirror drops nor the guarded Ctrl+Z sends one.
+
+##### Vi mode pairs a release with its press, not with the modifiers at release
+
+Ctrl+C reaches the application in vi mode, and its release still does after Ctrl is let go first. A swallowed bare key sends no release even with Ctrl held at release, and neither does a bound chord.
+
+##### The owed set is bounded and per session
+
+[[crates/scribe-client/src/key_router.rs#ForwardedPresses]] is checked on its own, without a window.
+
+It pairs a renamed shifted symbol only when it is the one key owed and never across another layout's glyphs. It pairs by key name whatever its case, owes nothing in a mode that reports no releases, voids an earlier press when the key goes down again, owes one session nothing for another's presses, and drops the oldest key past its bound.
+
+#### A composition ends with the owner it started under
+
+A dead-key mark is cleared when the find field consumes the composed character's press, and a composition is retired by the first paint after a dialog takes the keyboard. The same owner keeps its composition across paints.
+
+#### Escape answers a modal before a Beads surface
+
+With a modal dialog up and a transient lane drawer open, Escape dismisses the dialog and leaves the drawer open.
+
 #### Codex Alt Enter fires once on press
 
 The compatibility mapping accepts only an initial Alt+Enter press in a Codex pane: legacy mode emits LF, negotiated Kitty mode emits Shift+Enter CSI-u, and repeat, release, non-Codex, Shift, or Control inputs are declined.
@@ -6125,6 +6682,50 @@ Enter, Tab, and Backspace each emit their Kitty CSI-u codepoint under report-all
 
 An associated-text payload containing printable Unicode plus C0/C1 controls retains only printable scalar values in the CSI-u text field.
 
+### Grid pointer gestures
+
+Headless regressions for [[crates/scribe-client/src/main.rs#TerminalView#end_grid_gesture]], driven through the grid's own press, move and release handlers.
+
+#### A selection released off the grid stops following the pointer
+
+A selection is dragged, the button comes up below the grid band, and the pointer moves on with no button held. The selection keeps the span it had at the release, and the next output drops it because the drag guard was cleared.
+
+#### A forwarded press released off the grid is paired
+
+With button-event tracking on, a press is forwarded and the button comes up off the grid. The application receives exactly the press and its release at the same cell, and no drag report for the bare move that follows.
+
+#### A release off the grid ends every chrome gesture
+
+A pane-divider, workspace-divider, scrollbar-thumb, jump-control and link gesture each end on a release off the grid, and none sends anything to the PTY.
+
+#### A release a child swallows still ends the gesture
+
+A real mouse-up is dispatched over a child that stops the left press and release, as the find box does. The selection drag ends and the application gets exactly the release of its forwarded press.
+
+This is the only test here that goes through GPUI's dispatch; with the listener in the bubble phase it fails with the drag still armed.
+
+#### Each forwarded button gets its own release
+
+A forwarded right press comes up off the grid and is released; a left release in between is not reported. A middle click during a left hold leaves the left button held, so the drag that follows is a left drag and ends with a left release.
+
+#### A forwarded release goes to the pane that got the press
+
+A press is forwarded in one pane, the focus moves to another, and the button comes up there. The first pane gets its release at the last cell it heard of; the other sees neither a drag nor a release.
+
+When the other pane reports every motion, its own motion report does not move that cell: the release still names a cell of the first pane's grid.
+
+#### A lost release ends the gesture on the next bare move
+
+A forwarded press whose button-up never arrives is released by the next motion with no button down, and by a window deactivation. A selection drag in the same situation stops following the pointer.
+
+#### A second button clicked during a hold does not end it
+
+Left is forwarded and held, Middle is clicked, and the next motion reports no pressed button, as Wayland does. The drag goes on as a left drag and ends with the real release. A selection drag survives a right click the same way.
+
+#### A release with no forwarded press is not reported
+
+With mouse tracking on, the release of a click that forwarded nothing sends nothing, and neither does the release of a Shift-press selection once Shift is let go.
+
 ### GPUI keybindings dispatch
 
 Verifies the ported  parser and  dispatch so no configured shortcut regresses across the GPUI cutover.
@@ -6134,6 +6735,14 @@ Driving each action from its default binding, the suite asserts every one of the
 One case guards the `equalize` default in particular, because it is the action the GPUI rebuild shipped without a binding at all: its `ctrl+shift+e` chord must still resolve to `LayoutAction::Equalize` through the full dispatch order, which only holds while no other configured action claims those keys.
 
 Four cases lock , the rule that kept `close_tab` and `new_window` unreachable until it existed. Every entry in  must resolve to its overlay *and* match no default binding, so a future overlay chord cannot quietly land on a user action; the `close_tab` and `new_window` defaults must resolve to their `LayoutAction` and be declined by ; a config that rebinds `close_tab` onto an overlay's own chord must still reach the action; and a key release matches no overlay chord.
+
+#### Dispatch precedence is pinned
+
+Which action fires when a config binds one chord to several is decided by position in the dispatch table, so the whole order is written out in `a_shared_chord_goes_to_the_same_action_it_always_did`.
+
+The test reads the order from the dispatcher: every remaining action is bound to one chord through the config's own key names, the one that fires is recorded and unbound, and so on. Panes come first, then workspaces, then tabs with `new_window` and the AI tabs ahead of `new_tab`, then clipboard, scrollback and zoom, then the palette, settings and find, and last the fixed escape sequences. Because it starts from the keys of `[keybindings]`, it also fails if a key fires nothing or two keys fire the same thing. `the_action_table_is_the_dispatch_order_and_covers_the_config` then requires that observed order to be the action table's own, `Bindings::NAMES` in [[crates/scribe-client/src/keybindings.rs]].
+
+In [[crates/scribe-common/src/config.rs]], `keybindings_keep_their_key_names_and_defaults` pins the other half of the format: the 56 key names in order, and off macOS every default chord.
 
 ### GPUI tab session strip
 
@@ -6215,6 +6824,20 @@ Confirms a config carrying every removed appearance key deserializes without err
 
 The test parses the removed-keys TOML into , asserts the live appearance fields (font, font size, theme) parsed correctly, then resolves the full  snapshot and checks the theme, derived chrome colors, and parsed bindings all populate — proving the removed keys are inert and never reach the paint path.
 
+### AI hook setup runs once per installed version
+
+On macOS the client's startup is the only thing that runs the Claude and Codex setup scripts, and it now runs each once for every installed version as well as when the registration has gone missing.
+
+The decision and the stamp that records a successful run are platform-neutral ([[crates/scribe-client/src/hook_setup.rs#setup_is_due]], [[crates/scribe-client/src/hook_setup.rs#repair_if_due]]) so they are tested on every platform. A new version, or the same version from a moved bundle, makes setup due with the registration intact, which is the case the hand-kept check could not see; the same build with its registration intact does not. A run is recorded only when it succeeded, so one version runs once and a failed run is tried again at the next launch; with no state directory to keep a stamp in, only a missing registration runs the setup.
+
+### A config that cannot be read fails closed
+
+A client given a load error starts on its fail-closed settings, says so once, and returns to the user's settings at the first good load.
+
+Paste confirmation and the clipboard focus gate are on, both clipboard modes deny, every Smart Selection rule is kept with no action, and appearance and keybindings are the defaults. The recorded reason is the error's first line with nothing the file quoted. A missing file is not a failure and keeps the permissive defaults. A further failed reload changes no setting, updates the recorded reason to the current error and is announced; a failed reload of a good config keeps that config, is not a fallback, and is announced each time it happens.
+
+A reload treats a file that exists with nothing in it as one it could not read (a missing file and a directory are not that), keeps the config in force with its strict settings, and marks the plan as rejected.
+
 ### Config live reload
 
 A scripted reload confirms that edits to theme, font, tab/status geometry, and keybindings reapply live without a restart, backing the `ConfigReloaded` parity row.
@@ -6247,6 +6870,12 @@ Backs the `ConfigReloaded` parity row at the protocol boundary: the reload path 
 
 Driving  followed by a `KeyInput` on the same ordered writer channel, the test asserts a `ClientMessage::ConfigReloaded` is dequeued first. Ordering is the point: the server must have re-read the config before it interprets the next keystroke, otherwise a policy edit applies a keypress late.
 
+#### A remote window keeps its reload to itself
+
+A local window's reload announces `ConfigReloaded`; the same reload in a remote window puts nothing on the wire.
+
+The file that changed is on the window's own machine, so the frame could only ask the host to re-read its unchanged file, and a host drops it from a peer ([[server#Server#Updater#Updates stay on the owning machine]]). The test calls the one announcing function with and without a remote target and reads the outbound queue.
+
 ### Find overlay
 
 Covers the pure halves of : the query/reply state machine, the viewport projection of the server's absolute grid rows, and the recolouring that turns a match into painted cells.
@@ -6263,7 +6892,7 @@ highlights after Escape.
 A split-pane phase proves the overlay's mount point rather than just its wire
 round trip: the overlay searches only the focused pane
 ([[crates/scribe-client/src/main.rs#TerminalView#send_search_request]] targets
-`shared.active_session`), so it must paint inside that pane and nowhere else.
+`shared.focus`), so it must paint inside that pane and nowhere else.
 With the pane split and the LEFT pane focused, opening find must add lit
 pixels to the LEFT half of the grid and leave the RIGHT half flat within
 noise. `half_ink`, ported from `tests/e2e/visual/pane-workspace-layout.sh`,
@@ -6344,7 +6973,7 @@ Reusing the [[test#GPUI Client Headless Suites#Find overlay#Pointer controls dri
 
 The overlay's mouse-down stop kept a click from reaching the grid's press handler; nothing kept the matching mouse-up from bubbling there instead (scribe-uu2y), leaking a release to a mouse-tracking application that never saw the press.
 
-The overlay paints inside the pane's own `grid_slot`, so the leaked release still resolves to a real cell and reaches [[crates/scribe-client/src/main.rs#TerminalView#forward_mouse_release]], which cannot tell a leaked release from one whose press it actually forwarded — a mouse-tracking application (vim, htop, tmux) would see a button go up it was never told went down.
+The overlay paints inside the pane's own `grid_slot`, so the leaked release still resolves to a real cell and reached [[crates/scribe-client/src/main.rs#TerminalView#forward_mouse_release]], which at the time could not tell a leaked release from one whose press it actually forwarded — a mouse-tracking application (vim, htop, tmux) would see a button go up it was never told went down. The reporter now sends a release only for a press it forwarded, so the overlay's stop is a second guard rather than the only one.
 
 The test wraps the same `grid_slot`-shaped probe [[test#GPUI Client Headless Suites#Find overlay#Pointer controls drive the same transitions as the key table]] uses in an outer container standing in for the workspace's own press/release gate, recording every press and release that reaches it. A click on the box's plain chrome and on each of the three controls reaches neither handler, while a press-move-release gesture that starts and ends clear of the overlay still records both — proving the fix does not swallow a real in-grid drag. The box's own stop covers the whole row, so it alone is enough to pass this assertion; the control-level stop added alongside it (search.rs's `find_control`) only becomes load-bearing if the box's is ever scoped down, which is why the fix keeps both rather than relying on either alone.
 
@@ -6359,6 +6988,14 @@ The headless regression cycles a negative row, asserts its `Scroll::Delta(5)`, t
 The server reports absolute grid rows including negative scrollback rows, while this client paints the active viewport only; clamping an off-screen match onto a visible row would highlight text that does not match.
 
  drops matches above and below the viewport, clamps a span to the last painted column, marks exactly the current index, and yields nothing for a degenerate grid.
+
+#### Matches inside the split-scroll pin are painted on their own rows
+
+Three matches are projected through a pinned viewport: one on a scrolled row, one behind the pin, one on a pinned row. Only the two on screen are painted, each on the row that shows its line.
+
+#### A match behind the split-scroll pin is scrolled into view
+
+With the pin up, a current match on a line behind the pinned rows is not on screen although the plain offset range covers it. Cycling to it scrolls it onto the middle scrolled row; matches on a scrolled or pinned row scroll nothing.
 
 #### Matches recolour the cells they cover
 
@@ -6489,6 +7126,9 @@ Both Docker images deliberately omit host JetBrains Mono.
 `tests/e2e/visual/config-reload.sh` rejects contaminated fontconfig state, paints
 regular/bold/italic fixture rows, requires visible text, then live-reloads an
 unavailable family and requires identical grid pixels with the same client PID.
+The first picture is taken once the fixture's third row has ink and the rows
+have stopped changing, not after a fixed delay: taken early it showed the
+prompt with the command half typed and failed the comparison.
 The native workstation A/B run is recorded in
 [the fresh-install report](../docs/solutions/runtime-errors/fresh-install-missing-font-and-wayland-controls.md).
 
@@ -6498,12 +7138,21 @@ Pins the substitution that makes the overlay authoritative: a box-drawing codepo
 
 The test asserts box-drawing and block codepoints become spaces before shaping while ordinary and Nerd Font codepoints pass through, that a control character is blanked so `shape_line` can never see a newline, and that a row's blank tail is trimmed except where an underline or strikeout must still be drawn.
 
+### Client process modes
+
+The `client_mode::tests` suite pins that one read of the arguments decides what a `scribe-client` process does.
+
+Each argument selects its own [[crates/scribe-client/src/client_mode.rs#ClientMode]], with the launchd slot and the relay's tracked clients parsed into it. Help, version and the first unknown argument win over every mode, and a mode argument whose payload does not parse is an unknown argument. Beside one another the modes keep the order `main` always ran them in: helpers, probes, settings, then the terminal. Only the terminal mode reports that it opens a terminal window.
+
 ### Native window backend selection
 
 The `native_window::tests` suite checks backend selection before GPUI or session
 IPC exists, preserving OS-owned controls without launcher overrides.
 
-Only interactive Wayland terminal launches probe; native Wayland wins
+Only interactive Wayland terminal launches probe, and
+`windowless_helper_modes_never_probe_decorations` pins that the update-restart
+helper and the three launchd and relay one-shots do not, alone or beside a
+terminal flag; native Wayland wins
 without consulting X11; GNOME's missing decoration protocol uses a verified X11
 window manager; neither path available produces an explicit refusal, not missing
 controls. Re-exec preserves the executable and all arguments, removing
@@ -6654,7 +7303,7 @@ The picker must paint the same selection it opens. The test moves through named 
 
 The same suite checks that pointer activation selects the clicked window, an incompatible LAN peer cannot be opened, and Tab preserves a typed address when no peers are listed. A manual target suppresses the row highlight while it has priority over the device list.
 
-The suite drives  and  to assert the tailnet/LAN merge: a dual-reachable machine collapses to one LAN-preferred row with an "also Tailscale" hint, an incompatible-version LAN peer remains as one dimmed row, and online peers sort before offline. It then walks the step transitions through  — a manual `host:port` entry winning over the highlighted peer, a probe dialing over the row's transport, and the window step producing `Attach`/`NewWindow`  intents with feature-015 share occupancy. Finally it checks the typed failure copy for refusals and for a peer nothing answered on, which is described by the route dialed, the awaiting-approval overlay swap, and the  key/click actions, all read back through the flattened .
+The suite drives  and  to assert the tailnet/LAN merge: a dual-reachable machine collapses to one LAN-preferred row with an "also Tailscale" hint, an incompatible-version LAN peer remains as one dimmed row, and online peers sort before offline. It then walks the step transitions through  — a manual `host:port` entry winning over the highlighted peer, a probe dialing over the row's transport, and the window step producing `Attach`/`NewWindow`  intents with feature-015 share occupancy. Finally it checks the typed failure copy for refusals, for a peer nothing answered on, which is described by the route dialed, and for a dial that never left this machine, which must not say the peer is offline, the awaiting-approval overlay swap, and the  key actions, all read back through the flattened .
 
 ### GPUI remote handshake
 
@@ -6666,13 +7315,13 @@ Locks the grammar of the dial hooks a remote-control process is launched with, w
 
 Covers the record an update leaves for each remote window it closes ([[server#Server#Updater#macOS Hot-Reload#Remote windows reopen after an update]]).
 
-[[crates/scribe-client/src/remote_dial.rs#reopen_env]] keeps a remote window's dial variables, drops unrelated ones such as `LD_PRELOAD` and the takeover marker, and returns nothing for a client with no dial target. Saved records are claimed once: a second claim reopens nothing, and a `postinst`-style record for a local client is ignored.
+[[crates/scribe-client/src/remote_dial.rs#reopen_env]] keeps a remote window's dial variables, drops unrelated ones such as `LD_PRELOAD` and the takeover marker, and returns nothing for a client with no dial target. Saved records are claimed once: a second claim reopens nothing, and a `postinst`-style record for a local client is ignored. The record `postinst` writes is `tests/install/fixtures/remote-reopen-record`: the install harness requires the shell to produce those lines and this suite requires the client to reopen a window from them.
 
 ### GPUI lost control banner
 
 Confirms the ported  — the transport-agnostic displaced-client state from the winit  — names the new controller and gates reclaim to Enter only.
 
-The suite asserts the headline renders `Controlled by <device>` and that reclaim fires on `Enter` while every other key stays suppressed, matching the FR-009b banner copy and one-action reclaim obligation.
+The suite asserts the headline renders `Controlled by <device>` and that reclaim fires on `Enter` while every other key stays suppressed, matching the FR-009b banner copy and one-action reclaim obligation. A window lost with its share gets the reason for a headline and a hint that says what Enter does ([[client#Remote Control#Displaced and Lost Control#A share that ended]]).
 
 ### GPUI LAN device approval
 
@@ -6712,6 +7361,10 @@ Both routes run one dial, so its copy has to say which was taken: a failed Tails
 
 A remote window shows Tailscale or Local network once the chosen route is accepted. A failed or unnamed dial has no transport label.
 
+#### A new dial forgets the last outcome
+
+Starting a dial returns its status to idle, so neither an accepted route nor an old refusal describes an attempt that has not reached its handshake.
+
 ### GPUI remote chrome
 
 Confirms  — the state the IPC reader folds every feature-013 answer into and the window renders from — derives actionable feedback, freezes and reclaims exactly once, and bounds its automation queue.
@@ -6734,6 +7387,10 @@ A `WindowTakenOver` stores its own banner headline without duplicating it in the
 
 Queued `RunAction`s drain in arrival order, and an overflow drops the oldest rather than the newest.
 
+#### A retired link keeps what is the window's
+
+Retiring a link clears the displaced state and the severance reason and nothing else: the peers and the environment survive. Retiring the actions of an ended remote link empties the automation queue, reserved correlated slots included.
+
 ### GPUI LAN dial
 
 Confirms  — the connecting side's `LanHello` preamble and approval gate — settles on the right  and fails closed on every malformed answer.
@@ -6752,13 +7409,23 @@ A peer that answers `LanApprovalPending` first reports the waiting state exactly
 
 A refusal with no reason, a frame that is not the gate at all, and a peer that hangs up before answering all collapse to `ConnectionFailure`, so no window data is ever trusted from a connection that skipped the gate.
 
+### A redial starts from a clean connection
+
+One connection is told everything connection-scoped, then the window redials. The next handshake must find none of it.
+
+The test reads a `Welcome` granting all four send-gating capabilities, an agent-activity edge, a `WindowTakenOver` and a correlated action through the real reader. It then runs `serve_connection` up to its `Hello`. The capabilities are all off, the activity set is empty, input waits for the new `Welcome`, and the lost-control banner is gone. The queued action is still there, because the queue is the window's. See [[client#GPUI Client Spike#Session Lifecycle#Connection-scoped state]].
+
+`a_replayed_activity_edge_relights_only_the_tab_still_working` covers what the next connection then says. Two tabs are lit when the stream is lost; after the redial neither is; a `Welcome`, a `SessionList` and one replayed `AgentActivity` edge relight that session's tab alone, so a lease that ended while the window was away is not shown.
+
 ### Reclaim redials with takeover
 
 A displaced window is taken back by one handshake that says so. Every other handshake claims its window plainly and displaces no one.
 
-The test drives the real `serve_connection` against a duplex peer and reads the `Hello` it opens with: an ordinary dial names the window without `takeover`, the dial a reclaim asked for names it with `takeover`, and the one after that is plain again. `redial_for_reclaim` owes a pending reclaim exactly one immediate dial, owes an ordinary ending none, and drops a reclaim whose dial never reached its handshake instead of spinning on it. This verifies explicit reclaim. [[crates/scribe-client/src/remote/tests.rs#reconnect_overlay_key_and_click_actions]] covers the cancel, retry and close actions.
+The test drives the real `serve_connection` against a duplex peer and reads the `Hello` it opens with: an ordinary dial names the window without `takeover`, the dial a reclaim asked for names it with `takeover`, and the one after that is plain again. `redial_for_reclaim` owes a pending reclaim exactly one immediate dial, owes an ordinary ending none, and drops a reclaim whose dial never reached its handshake instead of spinning on it. This verifies explicit reclaim. [[crates/scribe-client/src/remote/tests.rs#reconnect_overlay_key_actions]] covers the cancel, retry and close actions.
 
 [[crates/scribe-client/src/remote_connection/tests.rs#a_dropped_stream_rejoins_the_assigned_window_and_a_sever_stops_retries]] drives the remote supervisor over three duplex streams. After a drop the host still lists the old connection as occupying the window, then reports its release. Both redials must name the assigned window without takeover. The old terminal is attached before the round trip completes. Offline input is refused, stale clipboard jobs disappear, new input reaches the replacement stream and a policy sever stops retries.
+
+[[crates/scribe-client/src/remote_connection/tests.rs#the_next_step_follows_from_how_the_attempt_ended]] is the table for the supervisor's decision: every ending, with and without a pending reclaim, before and after the window was usable, and at the retry cap. [[crates/scribe-client/src/remote_connection/tests.rs#a_window_released_before_the_link_was_usable_is_rejoined_without_a_second_prompt]] drives the case that table changed: a first link that dies before its probe reply, then a manual retry that is displaced and released at once, which must dial again without another prompt. The admission gate has its own tables: [[crates/scribe-client/src/remote_connection/tests.rs#nothing_reaches_the_dispatcher_before_one_matching_welcome]], [[crates/scribe-client/src/remote_connection/tests.rs#only_the_first_probe_reply_of_an_owned_window_waits_for_the_drain]], [[crates/scribe-client/src/remote_connection/tests.rs#an_empty_first_inventory_on_a_redial_ends_or_restarts_the_window]], [[crates/scribe-client/src/remote_connection/tests.rs#a_displaced_connection_passes_only_what_lets_the_window_leave]] and [[crates/scribe-client/src/remote_connection/tests.rs#a_displaced_redial_ends_when_its_window_is_released]]. In `main.rs`, `the_local_supervisor_decides_from_how_the_connection_ended` is the local table and `the_reader_reports_an_acknowledged_close_as_the_end_of_the_window` checks the reader gives the typed ending the supervisors stop on.
 
 The companion tests check a silent stream, cancellation during backoff and the retry cap. [[crates/scribe-client/src/remote_connection/tests.rs#retry_of_an_unacknowledged_first_shell_uses_the_new_inventory]] checks a retry with no acknowledged shell asks for a terminal only after the host confirms the window is still empty. The regression for [[crates/scribe-client/src/ipc_bridge.rs#IpcSink#reset_remote_outbox]] checks that queued commands and pending create acknowledgements cannot cross connections. [[crates/scribe-client/src/lan_dial/tests.rs#check_peer_identity_rejects_a_changed_expected_device]] checks host continuity. [[crates/scribe-server/src/ipc_server/tests/session_observer.rs#silent_tcp_peer_cannot_hold_a_tls_handshake_slot]] bounds a stalled TLS handshake over loopback with a paused clock.
 
@@ -6789,6 +7456,10 @@ The seat `Welcome` named is a guest when another desktop owns the window. A remo
 #### Ended notice
 
 `ShareEnded` clears the roster and leaves a transient notice that has not yet aged out.
+
+#### Owner's view closing is announced
+
+A roster that loses the owning machine's seat while this guest stays raises a transient notice; the owning machine's own client gets none for its guest leaving.
 
 ### GPUI local share join
 
@@ -6828,7 +7499,7 @@ They pin every corner's normalized nearest-edge result with horizontal tie prece
 
 [[crates/scribe-client/src/workspace_transfer.rs]] tests cover sole-workspace and absent-capability no-send decisions, every typed refusal including `EnvironmentRebindFailed`, same-id timeout/disconnect retry gated by one `can_retry` predicate, first-send and retry-send failure recovery, and one-open idempotency while late or duplicate results share the ignored path. [[crates/scribe-client/src/workspace_transfer.rs#WorkspaceMoves]] adds the existing-window half: an absent capability and a stale target each refuse before anything reaches the wire, a second request cannot claim the in-flight slot, every typed `WorkspaceMoveRefusal` settles with its own message, a commit is deliberately silent because the post-move session list is what both windows adopt, and late or foreign results are ignored. Its recovery split is asymmetric on purpose — a request that never reached the writer reports a plain send failure, an admitted one reports an interrupted move and defers to the server's ledger. [[crates/scribe-client/src/workspace_drag.rs#swap_hint]] pins wording to centre targets only, with blank names falling back to the same generic sentence, and [[crates/scribe-client/src/workspace_drag.rs#move_operation_for]] pins each zone to its own insert edge or the swap. [[crates/scribe-client/src/command_palette.rs#workspace_move_entries]] pins the two deterministic rows per eligible window, the byte-identical swap explanation on the swap row alone, and the empty list a single-window desktop produces. [[crates/scribe-client/src/window_lifecycle.rs#WindowLifecycle#on_window_closed]] pins the server-initiated close: a frame naming this window exits it with no close pending, while an unnamed window and another window's id both stay ignored. Binary tests pin the claimed target's `initial_session: false`, `open_restored_window` status return, inherited target size, cursor anchoring, compositor placement, and open-failure recovery copy. [[crates/scribe-client/src/ipc_bridge.rs#IpcSink#transfer_workspace]] verifies all three correlated ids reach the ordered writer queue unchanged.
 
-[[crates/scribe-client/src/workspace_layout.rs#WindowLayout#rearrange_workspace]] tests pin client-side lowering over the shared tree operations: edge extraction/insertion re-equalizes all region ratios; center swap preserves nested ratios and shape. Interactive split re-equalizes the same way; interactive close instead promotes the sibling and preserves unaffected ratios. Slot metadata, active tab, pane-owned payload, and source focus stay attached. Directional palette-move tests pin non-wrapping nearest-neighbor selection, no-neighbor feedback/no-op, focused-source movement, and equality with the matching drag edge. [[crates/scribe-client/src/workspace_tree.rs#WorkspaceTree#rearrange_workspace]] adds the entity boundary assertion that one successful rearrangement emits one report; [[crates/scribe-client/src/workspace_tree.rs#WorkspaceTree#move_focused_workspace_in_direction]] covers the equivalent palette path. [[crates/scribe-client/src/command_palette.rs#base_entries]] pins all five workspace rows as visible client-local actions. Existing titlebar drag-reorder suites remain the regression oracle for tab marker isolation and window-move behavior.
+[[crates/scribe-client/src/workspace_layout.rs#WindowLayout#rearrange_workspace]] tests pin client-side lowering over the shared tree operations: edge extraction/insertion re-equalizes all region ratios; center swap preserves nested ratios and shape. Interactive split re-equalizes the same way; interactive close instead promotes the sibling and preserves unaffected ratios. Slot metadata, active tab, pane-owned payload, and source focus stay attached. Directional palette-move tests pin non-wrapping nearest-neighbor selection, no-neighbor feedback/no-op, focused-source movement, and equality with the matching drag edge. [[crates/scribe-client/src/workspace_tree.rs#WorkspaceTree#rearrange_workspace]] adds the entity boundary assertion that one successful rearrangement notifies observers once; [[crates/scribe-client/src/workspace_tree.rs#WorkspaceTree#move_focused_workspace_in_direction]] covers the equivalent palette path. [[crates/scribe-client/src/command_palette.rs#base_entries]] pins all five workspace rows as visible client-local actions. Existing titlebar drag-reorder suites remain the regression oracle for tab marker isolation and window-move behavior.
 
 `tests/e2e/visual/workspace-drag-tearout.sh` drives workspace-pill drags under
 X11/Xvfb from measured chrome and grid bounds, not a fixed window offset.
@@ -6840,8 +7511,8 @@ production-local `(516,15)`: `left=12/504=0.0238` versus `top=15/681=0.0220`,
 so Top wins outright. The 38136 changed pixels are `168x227`, the intersection
 of the expected left third and actual top third; `zone_at` at
 `crates/scribe-client/src/workspace_drag.rs:289-317` is correct and unchanged.
-After capturing the standalone-pill composed frame, the script measures its
-top and status bands, derives grid top/bottom/height, and routes every pointer
+The script measures its top band before the split and its status band on the
+standalone-pill frame, derives grid top/bottom/height, and routes every pointer
 target and overlay crop through those bounds. The shared
 `measure_bar_height` reports the bar's height, the first row below the bar,
 so the measured grid top is the row the overlays start on. Each of the five
@@ -6851,7 +7522,9 @@ and so cannot change the fully covered pixels of the prompt under it, and that
 number varied between runs. Before its delayed standalone
 pill receives a tab, it uses that pill's measured span to guard an ink-free
 post-pill titlebar patch, and crosses the native move threshold while asserting
-and restoring the X11 window position. Wire/tree oracles cover swap, all edge
+and restoring the X11 window position. The wire tap holds that tab back for 3s,
+nothing slow runs before the press, and the tree must still show the region
+without a tab once the gesture ends. Wire/tree oracles cover swap, all edge
 inserts, horizontal corner ties, Escape and disappearance cleanup, PTY
 isolation, standalone-pill rendering, and exact tear-out preservation. The matching
 `tests/e2e/visual/workspace-drag-palette.sh` drives every directional action
@@ -6905,6 +7578,12 @@ Covers pure divider geometry in , live overlay wiring, and drag-resize math. `te
 ### Horizontal split divider is a centered vertical line
 
 A side-by-side (`SplitDirection::Horizontal`) split produces one 1px-wide vertical divider centered on the boundary between the two child rects, carrying the first subtree's leaf as its `first_pane`.
+
+### An outer divider resizes its own split
+
+When a split's first child is itself a split, dragging the outer divider changes the outer ratio and leaves the inner one alone, and the inner divider still resizes only the inner split.
+
+Both dividers share the same `first_pane`, so each also carries a `second_pane` from its other side and [[crates/scribe-client/src/layout.rs#LayoutTree#set_ratio_between]] matches the one split that has the pair on opposite sides.
 
 ### Vertical split divider is a centered horizontal line
 
@@ -6997,6 +7676,44 @@ These are the reachability tests for : the pure modules already had unit tests, 
 
 The surviving top row is the one after the cut rather than a renumbered original, anchors below the cut shift down, anchors inside it are retired, and a trim that keeps everything the grid already holds is a no-op.
 
+### A full ring counts the rows it evicts
+
+A grid with eight rows of scrollback is fed past its capacity. It still holds eight rows, and [[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#evictions]] reports exactly how many left the top.
+
+That holds for one frame far larger than the ring's headroom, because the frame is parsed in steps. An explicit trim is not counted, and two grids never share an id.
+
+### Marks follow their rows after the ring saturates
+
+A prompt is marked, more output fills the ring, and the stored row is shown to have drifted onto a later line. Settling the marks against the grid puts it back on the prompt's row.
+
+A second prompt lands in the same space as the first, and the first mark is retired once its row leaves the ring.
+
+### An uncountable eviction retires every mark
+
+A run of whole-screen scroll sequences fills the ring inside one parse step, so rows leave before they can be counted. The marks recorded before it are all retired.
+
+### A synchronized update is counted through a full ring
+
+A 600-line synchronized update is replayed through a full 2000-row ring in the one step that ends it. The count is exact and a mark recorded before it is still on its row.
+
+The same holds for a short frame that leaves the alternate screen and then scrolls 600 rows. An update larger than the whole ring retires the marks it evicted, which pins the fallback: marks are dropped, never misplaced.
+
+The widening is capped. A 2,500-row replay through a full 6,000-row ring is counted exactly; a 3,000-row one fills the ring and retires the mark although its row is still held.
+
+### A timed-out synchronized update is trimmed and counted
+
+An update that never ends is replayed when it times out. The history is back at the configured size afterwards, with or without scrollback, and the rows it pushed out are counted.
+
+### The viewport and the vi cursor stay inside the history
+
+With the viewport scrolled to the oldest row and the vi cursor on it, output through a full ring leaves both on the oldest surviving row, and the cursor can still move.
+
+A scroll inside a region below the top row does not push the display offset past the history.
+
+### A live drag survives output through a full ring
+
+A selection being dragged while output streams through a full ring keeps its range: the counted trim does not clear it the way an explicit trim does.
+
 ### Link lookup follows the scrolled viewport
 
 [[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#link_at]] resolves a viewport cell onto the URL, path, or OSC 8 span painted there, and keeps answering for what is painted there *now* after the grid moves.
@@ -7006,6 +7723,24 @@ A URL and a relative path on adjacent rows come back as different [[crates/scrib
 ### Split-scroll pins the live rows under the scrollback
 
 With the eligibility gate open,  makes the snapshot's trailing rows read the live screen anchored on the shell cursor while the rows above stay at the scrolled offset; closing the gate restores one contiguous region.
+
+### A selection inside the pin highlights the row it copies
+
+With the pin up, a word selected on a pinned row is highlighted on that row, and a drag from the last scrolled row into the pin paints only the two rows that show a selected line.
+
+The plain `row + display_offset` projection painted a pinned selection four rows lower, over text it did not copy, and painted nothing for the last pinned row.
+
+### The pin keeps the live cursor a composition target
+
+[[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#cursor_placement]] reports the live rows: the whole viewport at the live bottom, none while plainly scrolled, and the pinned rows while split-scroll is up.
+
+The pinned cursor resolves to the last painted row, so the IME overlay and the candidate window have a target there. A pin that would start above the oldest line starts below the rows that show no line of their own.
+
+### Viewport rows map to grid lines and back
+
+[[crates/scribe-client/src/viewport.rs#ViewportMap]] is checked for a plain scrolled viewport, a pinned one, and a pinned one whose two halves show the same line.
+
+A line behind the pin is on no row, a pinned line is on its pinned row whatever the offset, and a line both halves show is on two rows.
 
 ### Vi mode publishes a cursor the paint path can draw
 
@@ -7026,6 +7761,24 @@ A line selection survives output that lands while a drag is still building it, t
 A selection anchored on the oldest surviving scrollback line is dropped outright when a trim actually removes rows, rather than being shifted to track them.
 
 [[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#trim_history]] clears it because alacritty's `Line` addressing has no notion of a row that no longer exists — a selection left anchored above the new history floor would index past the ring buffer's surviving length on the next read.
+
+### The display ring follows the configured scrollback
+
+A display grid built with a scrollback capacity keeps exactly that many rows of history, below or above the grid library's default, and a trim regrows the ring to that capacity.
+
+[[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#set_scrollback_lines]] changes it live: a shrink drops the oldest rows, reports the count and clears the selection, and a grow drops nothing. At the window level the configured `terminal.scrollback_lines`, clamped to the shared maximum, reaches panes minted afterwards and panes already live, and a shrink shifts a live pane's prompt marks by the rows it dropped.
+
+### A resize drops a selection it can no longer address
+
+A line selection ending on the last column is dropped outright when the pane loses columns, and a live drag is dropped with it, both on a local resize and on the reshape an authoritative rebuild performs.
+
+[[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#resize]] clears it because the range is in the old geometry: narrower rows no longer have the cell it ends on, and the grid's indexing panics past a row's length.
+
+### A parser sync timeout clears a selection
+
+A selection made over a row while a synchronized update is held back is dropped when the update's timeout flushes the held bytes over it.
+
+[[crates/scribe-client/src/terminal.rs#DisplayOnlyTerminal#flush_parser_sync_timeout]] repaints the grid without a committed frame, so it applies the same rule as a repaint.
 
 ### A parse in flight blocks neither the registry nor a paint
 
@@ -7428,6 +8181,12 @@ that nothing committed.
 
 Unit tests for , the ported window-status-bar segment model, proving connection/pane feedback and every parity segment (command/env glyphs, sparklines, labels, remote/share surfaces, update CTA) builds correctly without a live window.
 
+### The config-fallback mark covers the window's own fallback
+
+The status bar shows one warning mark while this window is on the client's fail-closed settings, the same mark the server's fallback notice uses.
+
+With only the window on its fallback the tooltip is one line carrying the window's reason and what is restricted; with both active there is still one mark and the tooltip lists each notice on its own line. The accessibility label names each side that is active.
+
 ### OSC 8 hover replaces and restores the live left group
 
 [[crates/scribe-client/src/status_bar.rs#build_model]] is covered by `osc8_hover_replaces_and_restores_the_live_left_group`, proving OSC 8 hover replaces the complete left model and unhover rebuilds it from current live inputs rather than a snapshot.
@@ -7502,6 +8261,28 @@ All but the last two bars are idle stubs at level zero in the dim label colour, 
 
 The full width leaves the group untouched. Three bars short, CPU and GPU each lose bars while the shorter network graphs keep theirs and nothing drops. Thirty-two bars short every graph sits at the four-bar `MIN_SPARK_WIDTH` floor with every section still present; one pixel past that the GPU chip drops while the surviving graphs stay at the floor. A width that only holds the branch keeps exactly the branch, and zero width empties the group. Every fitted group measures within half a pixel of the width it was given.
 
+## Config bounds
+
+Tests that a config read from a file is inside every enforced bound, and that loading does not narrow what the runtime honours as given.
+
+### A loaded config is inside every bound
+
+A file with every bounded value far above its range loads with each at its maximum, and one with each far below loads at its minimum.
+
+The values the runtime acts on as given come through unchanged: a 60 s pulse, a 9000 s timeout, a year-long update interval, ports 80 and 443, a participant limit of 500. The two runtime floors apply: a 1 s update interval loads as 300 s and a negative state timeout as zero. A default config is unchanged by the clamp, and an unset prompt-bar size stays unset.
+
+### A stored profile is clamped when it is applied
+
+Switching to a stored profile applies it through the same bounds a config read from `config.toml` gets, so a hand-edited or older `profiles.toml` cannot put an out-of-range value into the running window.
+
+The store keeps what its file said; the config the switch writes and returns has an oversized font and status bar at their maximums, and a chosen port is left as written.
+
+### An empty table equals the default
+
+Every config struct parsed from an empty table equals its `Default`, and a bare table header in the file changes nothing.
+
+A missing table takes a struct's `Default`; a present table with a key missing takes that key's serde default. The first test parses each of the 29 structs from nothing and compares it, field for field through `Debug`, with `Default::default()`; it then drops each key in turn from the struct's complete table and checks the result is still the default. The second parses a whole config from each table header alone, nested ones included, and compares it with the default config. Together they prove the two sources of a default agree for every field.
+
 ## GPUI Settings Window
 
 Unit tests for the GPUI settings window that replaces the deleted `scribe-settings` GTK/wry app, proving the current page model routes controls correctly and that a second launch hands off focus rather than opening a duplicate. See .
@@ -7509,6 +8290,8 @@ Unit tests for the GPUI settings window that replaces the deleted `scribe-settin
 ### Per-page parity checklist
 
 Every settings page exposes controls, and each config-backed control routes through the apply path with the value the window reads for it.
+
+[[crates/scribe-client/src/settings/apply.rs#apply_config_key]] returns an error for a key no applier routes, so a control whose top-level prefix was never wired fails this check instead of passing it silently and reporting a no-op edit as saved.
 
 Window-placement coverage converts the live terminal bounds into a launcher anchor and proves the settings rectangle is centered over that anchor before display clamping. Updates additionally proves release navigation stops at both ends, HTTP(S) link targets survive parsing, sanitized HTML becomes readable typed note blocks without duplicate version chrome, and the persistent nested scrollbar tracks scroll progress only when notes overflow.
 
@@ -7646,9 +8429,127 @@ A track press at the top resolves to the full display offset and a press at the 
 
 ### Singleton focus handoff
 
- makes the first launch the primary; a second launch against the same paths sends a `focus` command with the anchor and returns `AlreadyRunning`.
+The first launch becomes the primary; a second launch against the same paths sends a `focus` command with the anchor and returns `AlreadyRunning`.
 
-The primary then accepts the handoff connection, verifies the peer UID, and reads back that exact focus command — proving the second launch focuses the running window instead of opening a duplicate.
+The primary's own listener thread, the one the standalone window starts, then accepts the connection, verifies the peer UID and delivers that exact focus request. A frame naming an unknown command is dropped, and the server's `{"cmd":"quit"}` frame behind it is delivered as a quit.
+
+A failed `accept` does not end that thread: descriptor exhaustion, an aborted connection and an interrupted call are waited out with a delay that doubles up to two seconds, and only an error that says the descriptor is no longer a listening socket stops it.
+
+### Saved geometry round trips
+
+A geometry record written by the settings window reads back unchanged, with or without a position, and a file the retired app wrote still loads.
+
+The record a close produces from a resized window is whole logical pixels and passes the same fit check the next open applies. A window whose platform hides its origin records the size alone. A legacy file carrying `open = true` and both coordinates parses to the same geometry.
+
+### Writes are observable
+
+The parity checklist re-applies each control's current value, so it cannot see a write that lands in the wrong field or one that succeeds and changes nothing. These tests write a value the key does not already hold and read it back.
+
+#### Every control
+
+For each value-holding control on every page, and each badge color, a different value is written (the other toggle state, another option, a step inside the bounds, `#123456`, new text) and the reader returns it.
+
+Every other control reads as it did before the write. Two couplings are declared: the prompt-bar font size follows the terminal font size while unset, and a theme color edit selects the custom preset.
+
+#### Every keybinding action
+
+Each of the 56 actions is written alone: the combo list it was given reads back and no other action's list moves.
+
+The bare-string form stores one combo, an empty list unbinds, a list past the per-action limit is cut to it, and a non-string value is refused.
+
+#### Keys without a control
+
+Keys the apply path accepts but no row renders still write what they name.
+
+Covered: the update channel, the older spellings of the prompt-bar and AI-state keys, the workspace root and badge commands, the whole-table Smart Selection write and reset, and the preset write that drops an inline theme.
+
+#### Out-of-range writes
+
+One table states where an out-of-range value lands for each key the write path bounds.
+
+#### Refused writes
+
+An unknown key under each prefix, a value of the wrong shape, and a keybinding action the config has no field for are refused and leave the config byte-identical.
+
+An edit refused because `config.toml` does not load is reported with the one-line summary of the error: its first line, with nothing the file quoted and no line breaks.
+
+### The keybindings page lists every action under its section
+
+The keybindings page shows each action under a section heading in a fixed order, and that layout is written out in `the_keybindings_page_keeps_its_sections_and_order`.
+
+Tabs, Panes, Workspaces, Clipboard, Navigation, Application and Terminal editing, each with its actions in the order shown. The same test requires the page to offer exactly the keys `[keybindings]` holds, so an action added to the config and not to the page fails here.
+
+### An edit against the fallback is never written
+
+A settings window that opened while `config.toml` did not load shows the fail-closed settings, and no edit made against that copy reaches the file.
+
+While the file is still broken an edit is refused with one line of the error. Once the file loads, the first edit is still not written: the window adopts the user's table (their own Smart Selection rules, not the fallback's stripped defaults) and asks for the edit again; after that edits proceed. A second test drives `commit` itself and checks the guard answers before the write path does.
+
+### Leaving a page
+
+Tests that build a real settings window on GPUI's headless test platform and drive the page-change and Escape paths. They stay off every path that writes the config or starts a server action.
+
+#### Every way off a page clears the same things
+
+A window littered with one of each transient ends in the same clean state whether the page changes by a contents-list selection or by a search that stops matching it.
+
+The litter is a status line, an open menu with filter, highlight and preview, an open palette, a listening shortcut row and a scroll offset.
+
+#### Escape closes the menu's preview with it
+
+With the preset menu open and a preset previewed under the pointer, Escape closes the menu and drops the preview and the keyboard highlight. Before the fix the preview stayed painted over the page.
+
+### A choice menu closes as a whole
+
+Closing the open choice menu leaves nothing of it: no open key, highlight, filter text, composition or hovered preview.
+
+Successive Escape presses against a menu with filter text unwind one layer each: the filter text and its composition, then the whole menu with its preview and highlight, then the page search behind it, then nothing.
+
+### Text inputs keep their parts together
+
+A settings text input's text, in-flight composition and rejection are one value, so replacing the text cannot leave a composition range or an error that belonged to the old text.
+
+Replacing drops both; a bare text write is the one operation that leaves them alone, used where an open field is re-seeded. Reverting to the opening value and clearing leave nothing of the edit behind.
+
+### Shared numeric ranges
+
+A stepper's range and the range its write path clamps to are one constant, and a step never moves a value against the pressed direction.
+
+#### A stepper and its write path share one range
+
+For every declared stepper, a write beyond either end of the range it shows is stored at that end, or refused when the field's type cannot hold the number, and both ends themselves are writable.
+
+#### A step never moves against its direction
+
+Inside the range a press is a clamped step. From a value above the range, `+` leaves it where it is and `−` steps it down; below the range the mirror image holds.
+
+### Server actions run off the UI thread
+
+The pieces of a settings server action that decide what may start and what a reply means are plain values, tested without a window.
+
+#### One action of a kind at a time
+
+While a trust refresh is in flight, a second refresh, Trust it, Remove and Revoke are each refused and handed the running action's pending line.
+
+The update check and the keystore probe still start, being different kinds, and the manual keystore check is refused while the gated toggle's probe runs. Finishing a kind frees it. Action keys that complete locally claim nothing.
+
+#### A result does not replace a newer message
+
+A finished action writes the status line only while the line is still its own: its pending line, the answer a refused click got on its account, or nothing. A line written since by anything else stays.
+
+A page change keeps the pending line of an action that is still running and clears it like any other once the action has finished. A click refused because one of its kind is running is told to try again, naming what it waits behind. The env-persistence toggle flipped on while a keystore probe is in flight is not refused: it waits for that probe, and the probe's answer reports on the toggle rather than on the manual check.
+
+#### A worker that cannot start is a request that did not complete
+
+When the OS refuses a worker thread, the job is dropped unrun and its result channel closes, which callers already show as "the request did not complete". Nothing panics.
+
+A worker that starts delivers what its work returned, and one whose job is dropped before finishing closes the channel the same way.
+
+#### A failed trust read is no state at all
+
+A trust refresh that loses either the LAN-environment reply or the trusted-network reply produces no state, rather than one that reads "addable and not trusted".
+
+With both replies it is loaded and offers Trust it only while the network is addable and not yet trusted; a never-loaded state offers nothing.
 
 ## Terminal Image Release Gate
 

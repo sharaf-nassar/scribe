@@ -40,7 +40,8 @@ pub enum ResumeWord {
 /// a session context, and a branch only exists inside a git worktree.
 #[derive(Debug, Clone, Default)]
 pub struct SessionChrome {
-    /// Stable local launch/environment-envelope identity from `SessionList`.
+    /// Stable local launch/environment-envelope identity, from `SessionList`
+    /// or from the `SessionCreated` that names the create it answers.
     pub launch_id: Option<String>,
     /// Launch-only tool identity retained for warm restore reconstruction.
     pub shell_tool: Option<ShellTool>,
@@ -157,6 +158,13 @@ impl ChromeMetadata {
     /// Record the shell a session is running (`SessionCreated`).
     pub fn set_shell_name(&mut self, session_id: SessionId, shell_name: String) {
         self.sessions.entry(session_id).or_default().shell_name = Some(shell_name);
+    }
+
+    /// Record the launch id a freshly created session was requested under
+    /// (`SessionCreated.create_launch_id`), ahead of the `SessionList` that
+    /// would report the same id later.
+    pub fn set_launch_id(&mut self, session_id: SessionId, launch_id: String) {
+        self.sessions.entry(session_id).or_default().launch_id = Some(launch_id);
     }
 
     /// The shell a session runs, as last reported by the server.

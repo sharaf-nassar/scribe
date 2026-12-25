@@ -18,8 +18,8 @@
 //! `scribe-client::restore_state` writes. Only `launch_id` is read out of
 //! them, and a snapshot the server cannot parse suppresses the whole sweep:
 //! deleting on an incomplete reference set is worse than deleting nothing. The
-//! client drops unreadable snapshots on its next cold start, so that state
-//! resolves itself.
+//! client renames an unparsable snapshot out of the `*.toml` set on its next
+//! cold start, so that state resolves itself.
 
 use std::collections::HashSet;
 use std::path::Path;

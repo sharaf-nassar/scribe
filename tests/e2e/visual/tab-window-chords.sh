@@ -48,6 +48,8 @@
 # SESSION, SCRIBE_CLIENT_PID and SCRIBE_CLIENT_LOG.
 set -e
 
+. /tests/visual/lib.bash
+
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 SERVER_LOG="${SCRIBE_SERVER_LOG:-/output/server.log}"
 
@@ -105,12 +107,6 @@ focus() {
     GRID_Y="$Y"
     GRID_W="$WIDTH"
     GRID_H="$HEIGHT"
-}
-
-shot() {
-    sleep 0.3
-    scrot -o "$1"
-    echo "captured $1"
 }
 
 # Count lit pixels in the client window of a full-screen capture. Rendered text

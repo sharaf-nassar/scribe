@@ -66,6 +66,16 @@ pub struct RemoteChrome {
     peers: Vec<RemotePeerInfo>,
     /// This machine's own tailnet environment, once probed.
     env: Option<RemoteEnvSummary>,
+    /// What the current connection said about itself; see [`LinkState`].
+    link: LinkState,
+    /// Automation actions taken off the wire and not yet run by the foreground.
+    actions: VecDeque<QueuedAction>,
+}
+
+/// What one connection said about its own standing. It is true of that
+/// connection only, so [`RemoteChrome::retire_link`] drops it whole.
+#[derive(Debug, Default)]
+struct LinkState {
     /// The displaced-client state a `WindowTakenOver` raised. `Some` freezes the
     /// window: the render pass draws the banner and the key path drops every
     /// keystroke but the reclaim.
@@ -73,8 +83,6 @@ pub struct RemoteChrome {
     /// The typed reason the peer severed this connection, from the last
     /// `RemoteDisconnect`.
     severed: Option<LanRefusal>,
-    /// Automation actions taken off the wire and not yet run by the foreground.
-    actions: VecDeque<QueuedAction>,
 }
 
 impl RemoteChrome {
@@ -107,21 +115,15 @@ impl RemoteChrome {
         self.env = Some(env);
     }
 
-    /// This machine's own tailnet environment, once probed.
-    #[must_use]
-    pub fn env(&self) -> Option<&RemoteEnvSummary> {
-        self.env.as_ref()
-    }
-
     /// Freeze the window under a displaced banner naming the new controller.
     pub fn displace(&mut self, state: LostControlState) {
-        self.displaced = Some(state);
+        self.link.displaced = Some(state);
     }
 
     /// The displaced state, when this window has lost control.
     #[must_use]
     pub fn displaced(&self) -> Option<&LostControlState> {
-        self.displaced.as_ref()
+        self.link.displaced.as_ref()
     }
 
     /// Clear the displaced state for a user-initiated reclaim.
@@ -129,18 +131,47 @@ impl RemoteChrome {
     /// Returns whether the window was actually displaced, so the caller only
     /// puts a reclaim on the wire for a banner that was really up.
     pub fn reclaim(&mut self) -> bool {
-        self.displaced.take().is_some()
+        self.link.displaced.take().is_some()
     }
 
     /// Record the typed reason the peer severed this connection.
     pub fn sever(&mut self, reason: LanRefusal) {
-        self.severed = Some(reason);
+        self.link.severed = Some(reason);
     }
 
     /// The typed reason the peer severed this connection, if it did.
     #[must_use]
     pub fn severed(&self) -> Option<LanRefusal> {
-        self.severed
+        self.link.severed
+    }
+
+    /// Forget what the previous connection said about itself: the lost-control
+    /// banner and the sever reason.
+    ///
+    /// The peers and the environment are the machine's and are kept. The
+    /// automation queue is not touched here either, because this runs before
+    /// every `Hello` on both transports; a remote link that ended drops its
+    /// queue through [`Self::retire_actions`].
+    pub fn retire_link(&mut self) {
+        self.link = LinkState::default();
+    }
+
+    /// Drop every automation action the ended remote link delivered and the
+    /// foreground has not run yet.
+    ///
+    /// The host fails each outstanding action when the connection that carried
+    /// it goes away, so its caller has already been told the action did not
+    /// happen and may retry it. The foreground does not drain the queue while
+    /// the recovery overlay is up, so an action left here would run after the
+    /// redial, possibly hours later, on whatever tab is focused by then, and
+    /// its completion would be dropped as stale. A reserved slot is a promise
+    /// to the connection that reserved it, not to the next one.
+    pub fn retire_actions(&mut self) {
+        let dropped = self.actions.len();
+        self.actions.clear();
+        if dropped > 0 {
+            tracing::warn!(dropped, "dropped automation actions queued on an ended remote link");
+        }
     }
 
     /// Queue one legacy action for the foreground to execute.
@@ -190,7 +221,7 @@ impl RemoteChrome {
     /// state. Displacement has its own modal banner and is not duplicated here.
     #[must_use]
     pub fn status_line(&self) -> Option<String> {
-        if let Some(reason) = self.severed {
+        if let Some(reason) = self.link.severed {
             return Some(format!("Remote connection closed: {}", crate::lan::refusal_text(reason)));
         }
         let env = self.env.as_ref()?;

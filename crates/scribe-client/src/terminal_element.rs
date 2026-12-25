@@ -55,7 +55,7 @@ use crate::terminal::{Cell, Content, CursorPlacement, Flags, ShellCursorShape, V
 
 /// Smallest font size the grid will paint at, so a bad `appearance.font_size`
 /// edit (0, negative) can never collapse the grid to nothing.
-const MIN_FONT_SIZE: f32 = 6.0;
+const MIN_FONT_SIZE: f32 = scribe_common::config::FONT_SIZE_BOUND.min;
 
 /// Row height as a multiple of the font size, before `appearance.line_padding`
 /// is added. Matches the ~1.35 leading the legacy atlas used for its cell box.
@@ -1185,13 +1185,20 @@ impl TerminalElement {
         let (Some(state), Some(placement)) = (ime.preedit.as_ref(), ime.placement) else {
             return;
         };
+        // The composition is drawn over live rows only. They are handed to the
+        // geometry as a grid of their own: the whole viewport at the live
+        // bottom, the pinned rows while split-scroll is up.
+        let Some(live) = placement.live else {
+            return;
+        };
+        let live_top = overlay.bounds.top() + overlay.line_height * grid_f32(live.first_row);
         let geometry = PreeditGeometry {
-            grid_origin_px: [f32::from(overlay.bounds.left()), f32::from(overlay.bounds.top())],
+            grid_origin_px: [f32::from(overlay.bounds.left()), f32::from(live_top)],
             cell_px: [overlay.cell_width, f32::from(overlay.line_height)],
             columns: placement.columns,
-            screen_lines: placement.screen_lines,
-            display_offset: placement.display_offset,
-            viewport_top_abs_row: placement.viewport_top_abs_row,
+            screen_lines: live.rows,
+            display_offset: 0,
+            viewport_top_abs_row: live.top_abs_row,
         };
         let Some(preedit) = compute_overlay(state, geometry) else {
             return;
@@ -1730,13 +1737,7 @@ fn cursor_cell_bounds(
     overlay: OverlayGeometry,
     placement: CursorPlacement,
 ) -> Option<Bounds<Pixels>> {
-    if placement.display_offset > 0 {
-        return None;
-    }
-    let visible_line = placement.abs_row.checked_sub(placement.viewport_top_abs_row)?;
-    if visible_line >= placement.screen_lines {
-        return None;
-    }
+    let visible_line = placement.live?.row_of(placement.abs_row)?;
     let left = overlay.bounds.left() + px(overlay.cell_width * grid_f32(placement.col));
     let top = overlay.bounds.top() + overlay.line_height * grid_f32(visible_line);
     if top >= overlay.bounds.bottom() {

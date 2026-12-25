@@ -1,0 +1,104 @@
+model = "gpt-5"
+
+[features]
+hooks = true  # I turned this on myself
+
+# Say something when a turn ends.
+[[hooks.Stop]]
+
+[[hooks.Stop.hooks]]
+type = "command"
+command = "say done"
+
+[tui]
+notifications = true
+
+[[hooks.PostToolUse]]
+matcher = "Bash"
+
+[[hooks.PostToolUse.hooks]]
+type = "command"
+command = "/opt/tools/lint.sh"
+timeout = 20
+
+[[hooks.PreToolUse]]
+
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "\"@PREFIX@/ai-hook-codex.sh\" pre_tool_use"
+
+[[hooks.PermissionRequest]]
+
+[[hooks.PermissionRequest.hooks]]
+type = "command"
+command = "\"@PREFIX@/ai-hook-codex.sh\" permission_request"
+
+[[hooks.PostToolUse]]
+
+[[hooks.PostToolUse.hooks]]
+type = "command"
+command = "\"@PREFIX@/ai-hook-codex.sh\" post_tool_use"
+timeout = 10
+
+[[hooks.SessionStart]]
+matcher = "startup|resume|clear"
+
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = "\"@PREFIX@/ai-hook-codex.sh\" session_start"
+
+[[hooks.SessionEnd]]
+
+[[hooks.SessionEnd.hooks]]
+type = "command"
+command = "\"@PREFIX@/ai-hook-codex.sh\" session_end"
+timeout = 3
+
+[[hooks.UserPromptSubmit]]
+
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = "\"@PREFIX@/ai-hook-codex.sh\" user_prompt_submit"
+
+[[hooks.Stop]]
+
+[[hooks.Stop.hooks]]
+type = "command"
+command = "\"@PREFIX@/ai-hook-codex.sh\" stop"
+timeout = 30
+
+[hooks.state."@HOME@/.codex/config.toml:post_tool_use:0:0"]
+enabled = false
+trusted_hash = "sha256:493dba9c08dfd690b84e6a47b3f935ec657b01cb96bf0b62ea3a9dbd09191858"
+
+[hooks.state."@HOME@/.codex/config.toml:stop:0:0"]
+enabled = true
+trusted_hash = "sha256:db6d1036b16c90c1bf11c92a851449cc3aa08ead98a7a29a5667e36c0b8f8d6b"
+
+[hooks.state."@HOME@/.codex/config.toml:pre_tool_use:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/config.toml:permission_request:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/config.toml:post_tool_use:1:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/config.toml:session_start:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/config.toml:session_end:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/config.toml:user_prompt_submit:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/config.toml:stop:1:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"

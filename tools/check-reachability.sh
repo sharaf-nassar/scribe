@@ -8,16 +8,22 @@ Usage:
   tools/check-reachability.sh --working-tree
   tools/check-reachability.sh --range <base> <head>
 
-Ratchet the GPUI client's reachability surface against a committed baseline.
+Fail when the GPUI client crate carries a library module its binary cannot
+reach.
 
-Reports how much of the crate the running binary can actually reach:
-  * library modules imported on the live path of `scribe-client`
-  * `ServerMessage` variants the live IPC reader acts on
-  * `LayoutAction` variants the key path executes
+A `pub mod` in crates/scribe-client/src/lib.rs compiles, passes its unit tests
+and is never flagged as dead code, whether or not `scribe-client` ever uses
+it. This walks the binary's import closure (main.rs, its submodules, and every
+library module those reach) and reports the modules outside it.
 
-Anything unreachable must be listed in tools/reachability-baseline.txt. The
-check fails when the unreachable set grows, and also when a baseline entry has
-become reachable, so the baseline can only ever shrink.
+A module that is deliberately not wired yet is listed in
+tools/reachability-baseline.txt as `unwired-module <name>`. The check fails
+when an unwired module is missing from that file, and also when a listed
+module has become reachable, so the list can only shrink.
+
+Inbound protocol messages and layout actions are not checked here: their
+dispatchers in main.rs have no wildcard arm, so rustc already refuses a
+variant nobody has decided about.
 EOF
 }
 
@@ -147,35 +153,6 @@ sub strip_noise {
     return $text;
 }
 
-# Body of the first `fn <name>` in $text, without its enclosing braces.
-sub fn_body {
-    my ($text, $name) = @_;
-    my $start = $text =~ /\bfn \Q$name\E\b/g ? pos($text) : undef;
-    die "reachability: could not find fn $name\n" unless defined $start;
-    my $open = index($text, '{', $start);
-    die "reachability: could not find the body of fn $name\n" if $open < 0;
-    my $depth = 0;
-    for my $i ($open .. length($text) - 1) {
-        my $ch = substr($text, $i, 1);
-        $depth++ if $ch eq '{';
-        if ($ch eq '}') {
-            $depth--;
-            return substr($text, $open + 1, $i - $open - 1) if $depth == 0;
-        }
-    }
-    die "reachability: unbalanced body for fn $name\n";
-}
-
-# Variant names of `pub enum <name>`, in declaration order.
-sub enum_variants {
-    my ($text, $name) = @_;
-    my ($body) = $text =~ /\bpub enum \Q$name\E\s*\{(.*?)\n\}/s;
-    die "reachability: could not find pub enum $name\n" unless defined $body;
-    my @variants = $body =~ /^    ([A-Z][A-Za-z0-9]*)\s*(?:\{|\(|,)/gm;
-    die "reachability: no variants parsed from enum $name\n" unless @variants;
-    return @variants;
-}
-
 # ── Library modules vs the binary's import closure ──────────────────────
 my $lib = slurp("$gpui/lib.rs");
 my @modules = $lib =~ /^pub mod (\w+);/gm;
@@ -242,138 +219,58 @@ while (defined(my $module = shift @pending)) {
 for my $module (@modules) {
     printf "module\t%s\t%s\n", $module, ($wired{$module} ? 'wired' : 'unwired');
 }
-
-# ── ServerMessage variants vs the live reader ───────────────────────────
-my $protocol = strip_noise(slurp("$root/crates/scribe-common/src/protocol.rs"));
-my @server_messages = enum_variants($protocol, 'ServerMessage');
-
-my $main_code = strip_noise($main_src);
-my $variant_table = fn_body($main_code, 'server_message_variant');
-my %named_in_table = map { $_ => 1 } ($variant_table =~ /ServerMessage::(\w+)/g);
-my @unnamed = grep { !$named_in_table{$_} } @server_messages;
-die "reachability: server_message_variant does not name: @unnamed\n" if @unnamed;
-
-my $reader = fn_body($main_code, 'dispatch_server_message');
-my %handled_message = map { $_ => 1 } ($reader =~ /ServerMessage::(\w+)/g);
-for my $variant (@server_messages) {
-    printf "server-message\t%s\t%s\n", $variant,
-        ($handled_message{$variant} ? 'handled' : 'unhandled');
-}
-
-# ── LayoutAction variants vs the key-path dispatcher ────────────────────
-my $keybindings = strip_noise(slurp("$gpui/keybindings.rs"));
-my @layout_actions = enum_variants($keybindings, 'LayoutAction');
-
-my $dispatch = fn_body($main_code, 'handle_layout_action');
-my %named_in_dispatch = map { $_ => 1 } ($dispatch =~ /LayoutAction::(\w+)/g);
-my @unmatched = grep { !$named_in_dispatch{$_} } @layout_actions;
-die "reachability: handle_layout_action does not name: @unmatched\n" if @unmatched;
-
-# The swallow arm's body is a bare call when the pattern chain is long enough
-# that rustfmt splits it, and a braced block once the chain shrinks enough for
-# the one-line form to be tried and rejected on width. Accept either shape, so
-# wiring a variant up cannot break the gate on formatting alone.
-#
-# Its absence is the goal state, not an error: once every LayoutAction has a
-# real handler there is nothing left to swallow and the arm is deleted along
-# with its counter, so a missing arm means the unhandled set is empty.
-my %unhandled_action;
-if (my ($before) = $dispatch =~ /(.*?)=>\s*\{?\s*unhandled_layout_action/s) {
-    my ($chain) = $before =~ /((?:LayoutAction::\w+\s*\|\s*)*LayoutAction::\w+\s*)\z/s;
-    die "reachability: could not read the unhandled LayoutAction arm\n" unless defined $chain;
-    %unhandled_action = map { $_ => 1 } ($chain =~ /LayoutAction::(\w+)/g);
-}
-for my $variant (@layout_actions) {
-    printf "layout-action\t%s\t%s\n", $variant,
-        ($unhandled_action{$variant} ? 'unhandled' : 'handled');
-}
 PERL
 
 count_rows() {
-    grep -cE "^$1	[^	]+	$2\$" "$rows_file" || true
+    grep -cE "^module	[^	]+	$1\$" "$rows_file" || true
 }
 
-modules_total="$(count_rows module '(wired|unwired)')"
-modules_wired="$(count_rows module wired)"
-messages_total="$(count_rows server-message '(handled|unhandled)')"
-messages_handled="$(count_rows server-message handled)"
-actions_total="$(count_rows layout-action '(handled|unhandled)')"
-actions_handled="$(count_rows layout-action handled)"
+echo "reachability: $(count_rows wired)/$(count_rows '(wired|unwired)') modules wired"
 
-echo "reachability: ${modules_wired}/${modules_total} modules wired, ${messages_handled}/${messages_total} server messages handled, ${actions_handled}/${actions_total} layout actions handled"
+awk -F '\t' '$3 == "unwired" { print "unwired-module " $2 }' "$rows_file" | sort >"$found_file"
 
-{
-    awk -F '\t' '$1 == "module" && $3 == "unwired" { print "unwired-module " $2 }' "$rows_file"
-    awk -F '\t' '$1 == "server-message" && $3 == "unhandled" { print "unhandled-server-message " $2 }' "$rows_file"
-    awk -F '\t' '$1 == "layout-action" && $3 == "unhandled" { print "unhandled-layout-action " $2 }' "$rows_file"
-} | sort >"$found_file"
+# The baseline holds `unwired-module <name>` lines and comments, nothing else.
+# Anything else is a leftover of the retired count and message entries (most
+# likely from a merge), and silently ignoring it would hide that.
+unknown_lines="$(grep -vE '^(#.*|[[:space:]]*|unwired-module [a-z][a-z0-9_]*)$' "$baseline_file" || true)"
+if [[ -n "$unknown_lines" ]]; then
+    {
+        echo "tools/reachability-baseline.txt has lines this check does not read:"
+        printf '%s\n' "$unknown_lines" | sed 's/^/  /'
+        echo
+        echo "Only \`unwired-module <name>\` lines belong there. The \`counts\` lines and"
+        echo "the unhandled-server-message / unhandled-layout-action entries were"
+        echo "retired when rustc took over those checks: delete them."
+    } >&2
+    exit 1
+fi
 
-grep -E '^(unwired-module|unhandled-server-message|unhandled-layout-action) ' "$baseline_file" \
-    | sort >"$expected_file" || true
+grep -E '^unwired-module ' "$baseline_file" | sort >"$expected_file" || true
 
 comm -23 "$found_file" "$expected_file" >"$unexpected_file" || true
 comm -13 "$found_file" "$expected_file" >"$stale_file" || true
 
-baseline_count() {
-    awk -v key="$1" '$1 == "counts" && $2 == key { print $3 }' "$baseline_file"
-}
-
-count_errors=""
-compare_count() {
-    local key="$1" actual="$2" direction="$3"
-    local expected
-    expected="$(baseline_count "$key")"
-    if [[ -z "$expected" ]]; then
-        count_errors+="  missing baseline count: counts $key"$'\n'
-        return
-    fi
-    if [[ "$expected" == "$actual" ]]; then
-        return
-    fi
-    local verdict="changed"
-    if [[ "$direction" == "up-is-progress" ]]; then
-        verdict=$([[ "$actual" -lt "$expected" ]] && echo "REGRESSED" || echo "improved")
-    else
-        verdict=$([[ "$actual" -gt "$expected" ]] && echo "grew" || echo "shrank")
-    fi
-    count_errors+="  counts $key: baseline $expected, found $actual ($verdict)"$'\n'
-}
-
-compare_count modules-total "$modules_total" neutral
-compare_count modules-wired "$modules_wired" up-is-progress
-compare_count server-messages-total "$messages_total" neutral
-compare_count server-messages-handled "$messages_handled" up-is-progress
-compare_count layout-actions-total "$actions_total" neutral
-compare_count layout-actions-handled "$actions_handled" up-is-progress
-
-if [[ ! -s "$unexpected_file" && ! -s "$stale_file" && -z "$count_errors" ]]; then
+if [[ ! -s "$unexpected_file" && ! -s "$stale_file" ]]; then
     exit 0
 fi
 
 {
-    echo "GPUI client reachability drifted from the baseline in $context."
-    echo
-    echo "The baseline records what the shipped binary cannot reach today."
-    echo "It may only shrink: wire the surface up, or, if a new unreachable"
-    echo "surface is genuinely intended, add it to tools/reachability-baseline.txt"
-    echo "deliberately and say which bead will wire it."
+    echo "GPUI client module reachability drifted from the baseline in $context."
     echo
 
     if [[ -s "$unexpected_file" ]]; then
-        echo "Newly unreachable (not in the baseline):"
+        echo "Library modules the scribe-client binary never imports:"
         sed 's/^/  /' "$unexpected_file"
+        echo
+        echo "Import the module from the live path. If it is deliberately not wired"
+        echo "yet, add the line to tools/reachability-baseline.txt and say there"
+        echo "which bead will wire it."
         echo
     fi
 
     if [[ -s "$stale_file" ]]; then
         echo "Now reachable, so the baseline is stale — delete these lines:"
         sed 's/^/  /' "$stale_file"
-        echo
-    fi
-
-    if [[ -n "$count_errors" ]]; then
-        echo "Recorded counts are out of date:"
-        printf '%s' "$count_errors"
     fi
 } >&2
 

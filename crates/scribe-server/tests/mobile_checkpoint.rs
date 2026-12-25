@@ -58,17 +58,10 @@ async fn server_replay_gaps_require_authoritative_frames() {
         let mut processor: Processor = Processor::new();
         processor.advance(&mut source, before.as_bytes());
         let term = Arc::new(Mutex::new(source));
-        let registry = scribe_server::ipc_server::new_live_session_registry();
         let commit = scribe_server::ipc_server::TermCommit::default();
         // Exercise production attach capture, not the probe's fixture projection.
-        let (replay, _) = scribe_server::attach_flow::take_session_replay(
-            SessionId::new(),
-            &term,
-            &commit,
-            &registry,
-        )
-        .await
-        .unwrap();
+        let (replay, _) =
+            scribe_server::attach_flow::take_session_replay(&term, &commit).await.unwrap();
         let mut resumed = new_term();
         let mut resumed_processor: Processor = Processor::new();
         resumed_processor.advance(&mut resumed, &decompress_session_replay(&replay).unwrap());

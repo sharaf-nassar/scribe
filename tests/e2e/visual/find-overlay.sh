@@ -1,5 +1,9 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 180
+# e2e-env: SCRIBE_SHARED_PANE=1
+# e2e-env: SCRIBE_SHARE_TAP=1
+# e2e-config: find-overlay-config.toml
 # Scripted + visual E2E: the GPUI client's find overlay, end to end on the wire.
 #
 # Find is the one client surface whose whole value is a server round trip. This
@@ -49,6 +53,8 @@
 # and find-overlay-config.toml (`just e2e-visual-find`); xdotool, xclip, scrot,
 # python3, ImageMagick.
 set -e
+
+. /tests/visual/lib.bash
 
 RECORD="${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
@@ -152,47 +158,10 @@ largest_reported_match_count() {
 
 count_log() { grep -c "$1" "$CLIENT_LOG" 2>/dev/null || true; }
 
-wait_for_log_growth() {
-    local pattern="$1" baseline="$2" timeout_secs="${3:-15}" started now
-    started=$(date +%s)
-    while true; do
-        now=$(count_log "$pattern")
-        if [ "$now" -gt "$baseline" ]; then
-            return 0
-        fi
-        if [ $(( "$(date +%s)" - started )) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
-}
-
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
-
-focus() {
-    local wid
-    wid=$(find_window)
-    [ -n "$wid" ] || fail "no Scribe window found"
-    xdotool windowactivate --sync "$wid" 2>/dev/null \
-        || xdotool windowfocus --sync "$wid" 2>/dev/null || true
-    # Past the X11 focus guard's 300 ms reactivation debounce.
-    sleep 0.8
-}
-
 shot() {
     sleep 0.4
     scrot -o "$1"
     echo "captured $1"
-}
-
-send_keys() {
-    xdotool key --clearmodifiers "$@"
-    sleep 0.5
 }
 
 # Fast repeated match cycling. Each XTEST key gets enough time to reach GPUI,

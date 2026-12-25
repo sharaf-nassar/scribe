@@ -1,4 +1,7 @@
-use serde::de::{SeqAccess, Visitor, value::SeqAccessDeserializer};
+use serde::de::{
+    SeqAccess, Visitor,
+    value::{MapDeserializer, SeqAccessDeserializer},
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -15,19 +18,47 @@ use crate::screen_replay::SessionReplay;
 /// upper bound.
 pub const MAX_MESSAGE_SIZE: u32 = 64 * 1024 * 1024;
 
-/// Read a single length-prefixed msgpack frame from an async reader.
+/// One frame read off an aligned stream by [`read_frame`].
+#[derive(Debug)]
+pub enum Frame<T> {
+    /// The payload decoded.
+    Message(T),
+    /// The payload was read in full but did not decode. The stream is still
+    /// aligned on the next length prefix, so the reader may carry on.
+    Undecodable(Undecodable),
+}
+
+/// A complete frame whose payload did not decode as the message being read.
+#[derive(Debug)]
+pub struct Undecodable {
+    /// Why the payload did not decode.
+    pub source: rmp_serde::decode::Error,
+    /// The payload's `type` tag, when it names no variant of the message enum
+    /// being read: a message from a newer peer that this build has no name
+    /// for. `None` when the tag is one this build knows and the body is what
+    /// failed, and when the payload carries no tag at all.
+    ///
+    /// The distinction is what a reader that pairs replies with requests needs:
+    /// a message it has no name for cannot be an answer it is waiting on, while
+    /// dropping a known one with a bad body could lose exactly such an answer.
+    pub unknown_type: Option<String>,
+}
+
+/// Read one length-prefixed msgpack frame, separating the failures that leave
+/// the stream aligned from the ones that do not.
+///
+/// This is the one place the framing layer says which read failures a
+/// long-lived reader may survive. A payload that was consumed whole and did not
+/// decode comes back as `Ok(Frame::Undecodable)`: the next read starts at the
+/// next frame. Everything returned as `Err` is unrecoverable, because the
+/// declared frame may be only partly consumed and the next boundary is unknown.
+/// What to do with an undecodable frame stays the caller's policy.
 ///
 /// # Errors
 ///
-/// Returns `ScribeError::Io` on read failure, `ScribeError::Deserialization`
-/// on decode failure, or `ScribeError::ProtocolError` if the message
-/// exceeds the size limit.
-///
-/// A `Deserialization` error is recoverable at the framing layer: the length
-/// prefix and its complete payload have already been consumed, so the next read
-/// starts at the next frame. `Io` and oversized-frame errors are not recoverable
-/// because the declared frame may remain only partly consumed.
-pub async fn read_message<T, R>(reader: &mut R) -> Result<T, ScribeError>
+/// Returns `ScribeError::Io` on read failure, or `ScribeError::ProtocolError`
+/// if the declared length exceeds [`MAX_MESSAGE_SIZE`].
+pub async fn read_frame<T, R>(reader: &mut R) -> Result<Frame<T>, ScribeError>
 where
     T: for<'de> Deserialize<'de>,
     R: AsyncReadExt + Unpin,
@@ -43,7 +74,86 @@ where
     let mut buf = vec![0u8; len as usize];
     reader.read_exact(&mut buf).await.map_err(|e| ScribeError::Io { source: e })?;
 
-    rmp_serde::from_slice(&buf).map_err(Into::into)
+    Ok(match rmp_serde::from_slice(&buf) {
+        Ok(message) => Frame::Message(message),
+        Err(source) => {
+            Frame::Undecodable(Undecodable { unknown_type: unknown_type_tag::<T>(&buf), source })
+        }
+    })
+}
+
+/// Read a single length-prefixed msgpack frame from an async reader.
+///
+/// For one-shot callers that treat every failure alike. A long-lived reader
+/// that has to tell a skippable frame from a broken stream uses [`read_frame`].
+///
+/// # Errors
+///
+/// Returns `ScribeError::Io` on read failure, `ScribeError::Deserialization`
+/// on decode failure, or `ScribeError::ProtocolError` if the message
+/// exceeds the size limit.
+pub async fn read_message<T, R>(reader: &mut R) -> Result<T, ScribeError>
+where
+    T: for<'de> Deserialize<'de>,
+    R: AsyncReadExt + Unpin,
+{
+    match read_frame(reader).await? {
+        Frame::Message(message) => Ok(message),
+        Frame::Undecodable(frame) => Err(frame.source.into()),
+    }
+}
+
+/// The payload's `type` tag, if `T` is a tagged message enum with no variant
+/// of that name.
+///
+/// The tag is tested against `T`'s own derived decoder rather than a list kept
+/// beside it: `T` is handed a message holding only the tag, and serde reports
+/// an unknown variant through its own typed hook. A known tag fails differently
+/// (its fields are missing) or not at all, so nothing here depends on the
+/// wording of an error or on a table that could drift from the enum.
+fn unknown_type_tag<T>(payload: &[u8]) -> Option<String>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    struct Tagged {
+        #[serde(rename = "type")]
+        tag: String,
+    }
+
+    let tag = rmp_serde::from_slice::<Tagged>(payload).ok()?.tag;
+    let only_the_tag = MapDeserializer::<_, TagProbe>::new(std::iter::once(("type", tag.as_str())));
+    matches!(T::deserialize(only_the_tag), Err(TagProbe::UnknownVariant)).then_some(tag)
+}
+
+/// The outcome of offering a bare `type` tag to a message enum's decoder.
+#[derive(Debug)]
+enum TagProbe {
+    /// The enum has no variant under that tag.
+    UnknownVariant,
+    /// Any other failure, such as a known variant's missing fields.
+    Other,
+}
+
+impl std::fmt::Display for TagProbe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::UnknownVariant => "unknown message type",
+            Self::Other => "message did not decode",
+        })
+    }
+}
+
+impl std::error::Error for TagProbe {}
+
+impl serde::de::Error for TagProbe {
+    fn custom<M: std::fmt::Display>(_message: M) -> Self {
+        Self::Other
+    }
+
+    fn unknown_variant(_variant: &str, _expected: &'static [&'static str]) -> Self {
+        Self::UnknownVariant
+    }
 }
 
 /// Write and flush a length-prefixed msgpack frame.
@@ -187,6 +297,115 @@ mod tests {
     #[derive(Deserialize)]
     struct LegacyReplay {
         replay_zstd: Vec<u8>,
+    }
+
+    /// Messages a newer peer could send: one type this build has no name for,
+    /// and one it knows whose body it cannot read.
+    #[derive(Serialize)]
+    #[serde(tag = "type")]
+    enum NewerPeer {
+        FromTheFuture { detail: String },
+        SessionCreated { session_id: u8 },
+    }
+
+    async fn frames(messages: &[&NewerPeer]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for message in messages {
+            write_message(&mut bytes, message).await.unwrap();
+        }
+        write_message(&mut bytes, &ServerMessage::QuitRequested).await.unwrap();
+        bytes
+    }
+
+    fn undecodable<T: std::fmt::Debug>(frame: Frame<T>) -> Undecodable {
+        match frame {
+            Frame::Undecodable(frame) => frame,
+            Frame::Message(message) => panic!("expected an undecodable frame, got {message:?}"),
+        }
+    }
+
+    // @lat: [[protocol#Transport#Frame Format#Undecodable frames keep the stream aligned]]
+    #[tokio::test]
+    async fn read_frame_reports_an_undecodable_frame_and_stays_aligned() {
+        let future = NewerPeer::FromTheFuture { detail: "x".repeat(300) };
+        let bad_body = NewerPeer::SessionCreated { session_id: 7 };
+        let bytes = frames(&[&future, &bad_body]).await;
+        let mut stream = bytes.as_slice();
+
+        // A type this build has no name for is reported with its tag.
+        let unknown = undecodable(read_frame::<ServerMessage, _>(&mut stream).await.unwrap());
+        assert_eq!(unknown.unknown_type.as_deref(), Some("FromTheFuture"));
+        // A type it knows, with a body it cannot read, is not.
+        let known = undecodable(read_frame::<ServerMessage, _>(&mut stream).await.unwrap());
+        assert_eq!(known.unknown_type, None, "{}", known.source);
+        // Both payloads were consumed whole: the next frame decodes.
+        assert!(matches!(
+            read_frame::<ServerMessage, _>(&mut stream).await.unwrap(),
+            Frame::Message(ServerMessage::QuitRequested)
+        ));
+        assert!(stream.is_empty());
+    }
+
+    // @lat: [[protocol#Transport#Frame Format#Undecodable frames keep the stream aligned]]
+    #[tokio::test]
+    async fn read_message_still_fails_on_a_frame_it_cannot_decode() {
+        let future = NewerPeer::FromTheFuture { detail: String::new() };
+        let bytes = frames(&[&future]).await;
+        let mut stream = bytes.as_slice();
+        assert!(matches!(
+            read_message::<ServerMessage, _>(&mut stream).await,
+            Err(ScribeError::Deserialization { .. })
+        ));
+        assert!(matches!(
+            read_message::<ServerMessage, _>(&mut stream).await,
+            Ok(ServerMessage::QuitRequested)
+        ));
+    }
+
+    // @lat: [[protocol#Transport#Frame Format#Undecodable frames keep the stream aligned]]
+    #[tokio::test]
+    async fn only_a_tagged_message_of_an_unknown_type_is_reported_as_one() {
+        async fn unknown_type<P: Serialize>(payload: &P) -> Option<String> {
+            let mut bytes = Vec::new();
+            write_message(&mut bytes, payload).await.unwrap();
+            let frame = read_frame::<ServerMessage, _>(&mut bytes.as_slice()).await.unwrap();
+            undecodable(frame).unknown_type
+        }
+        #[derive(Serialize)]
+        struct Untagged {
+            session_id: u8,
+        }
+        #[derive(Serialize)]
+        struct NumericTag {
+            r#type: u8,
+        }
+
+        assert_eq!(unknown_type(&Untagged { session_id: 1 }).await, None);
+        assert_eq!(unknown_type(&NumericTag { r#type: 1 }).await, None);
+        assert_eq!(unknown_type(&7_u8).await, None);
+        assert_eq!(unknown_type(&"FromTheFuture").await, None);
+        // The tag is matched as the enum itself would match it: exactly.
+        assert_eq!(
+            unknown_type(&std::collections::BTreeMap::from([("type", "sessioncreated")])).await,
+            Some("sessioncreated".to_owned())
+        );
+    }
+
+    // @lat: [[protocol#Transport#Frame Format#Undecodable frames keep the stream aligned]]
+    #[tokio::test]
+    async fn a_cut_or_oversized_frame_is_an_error_not_an_undecodable_frame() {
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &ServerMessage::QuitRequested).await.unwrap();
+        let cut = &bytes[..bytes.len() - 1];
+        assert!(matches!(
+            read_frame::<ServerMessage, _>(&mut &*cut).await,
+            Err(ScribeError::Io { .. })
+        ));
+        let oversized = (MAX_MESSAGE_SIZE + 1).to_be_bytes();
+        assert!(matches!(
+            read_frame::<ServerMessage, _>(&mut oversized.as_slice()).await,
+            Err(ScribeError::ProtocolError { .. })
+        ));
     }
 
     #[tokio::test]

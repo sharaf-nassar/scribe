@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::WindowSize;
@@ -17,13 +17,11 @@ use tracing::info;
 use vte::Parser as VteParser;
 use vte::ansi::Processor as AnsiProcessor;
 
-use scribe_common::ai_state::{AiProcessState, AiProvider};
+use scribe_common::ai_state::AiProvider;
 use scribe_common::config::ProgramResumeConfig;
 use scribe_common::error::ScribeError;
 use scribe_common::ids::{SessionId, WindowId, WorkspaceId};
-use scribe_common::protocol::{
-    AiLaunchSpec, AiResumeMode, ResumeProgram, SessionContext, ShellTool, TerminalSize,
-};
+use scribe_common::protocol::{AiLaunchSpec, AiResumeMode, ResumeProgram, ShellTool, TerminalSize};
 use scribe_common::screen::{
     CellFlags as ScreenCellFlags, CursorStyle as ScreenCursorStyle, DecPrivateMode, ScreenCell,
     ScreenColor, ScreenSnapshot,
@@ -35,9 +33,15 @@ use scribe_pty::event_listener::{ScribeEventListener, SessionEvent};
 use crate::handoff::{HandoffSession, HandoffState};
 use crate::program_resume::{ProgramResumeState, new_token};
 use crate::pty_guard::PtyGuard;
+use crate::session_meta::{CwdSource, SessionMeta};
 use crate::shell_integration::{self, ShellKind};
 
 /// Maximum number of live PTY sessions across all clients.
+///
+/// The ceiling, not always the effective cap: the server sizes the cap for
+/// fresh creates to what its open-file limit and one handoff can carry (see
+/// [`crate::fd_budget`]) and installs it with
+/// [`SessionManager::with_session_cap`].
 pub const MAX_SESSIONS: usize = 256;
 
 /// Default terminal columns.
@@ -172,7 +176,6 @@ pub struct ManagedSession {
     pub osc_parser: VteParser,
     pub event_rx: mpsc::UnboundedReceiver<SessionEvent>,
     pub workspace_id: WorkspaceId,
-    pub shell_name: String,
     /// Keep the Pty object alive so the child process is not killed by SIGHUP
     /// when Pty's Drop impl runs. The Pty owns the child process handle.
     /// Owns the child process. Moved into `SessionHandle` by the IPC server.
@@ -182,35 +185,10 @@ pub struct ManagedSession {
     /// `None` for sessions restored from a hot-reload handoff — the child stays
     /// alive because it holds the slave fd; we only need the master fd.
     pub pty: Option<PtyGuard>,
-    /// Screen snapshot from a hot-reload handoff. Sent to the first client
-    /// that attaches (then cleared) so the pre-handoff screen content is
-    /// restored instead of a blank terminal.
-    pub handoff_snapshot: Option<ScreenSnapshot>,
-    /// Title from handoff, used to restore tab name. `None` for fresh sessions.
-    pub title: Option<String>,
-    /// Icon/tab title from handoff. `None` for fresh sessions.
-    pub icon_title: Option<String>,
-    /// Provider task label from handoff. `None` when unset for the session.
-    pub task_label: Option<String>,
-    /// Effective PTY launch directory or the CWD restored from handoff.
-    pub cwd: Option<std::path::PathBuf>,
-    pub cwd_reported: bool,
-    /// Remote/tmux context from handoff. `None` for fresh sessions.
-    pub context: Option<SessionContext>,
-    /// AI state from handoff. `None` for fresh sessions.
-    pub ai_state: Option<AiProcessState>,
-    /// Launch-time AI provider hint derived from the session command.
-    pub ai_provider_hint: Option<AiProvider>,
-    pub ai_launch_origin: Option<bool>,
-    /// Launch-only tool identity retained across warm and handoff restore.
-    pub shell_tool: Option<ShellTool>,
-    /// Prompt history from handoff, kept next to `ai_state` so a restored
-    /// session still answers `SessionList` with the bar the client had.
-    /// `None` for fresh sessions.
-    pub prompt_state: Option<scribe_common::protocol::SessionPromptState>,
-    /// Latest known terminal cell size in pixels for PTY winsize replies.
-    pub cell_width: u16,
-    pub cell_height: u16,
+    /// The session's retained metadata, moved whole into the live registry
+    /// entry. A fresh session starts with its launch identity and directory
+    /// only; a handoff-restored one starts with what its predecessor carried.
+    pub meta: SessionMeta,
     /// Stable env-envelope owner carried by handoff. `None` for fresh sessions
     /// and older handoffs; `start_session` then uses its existing window id.
     pub env_window_id: Option<WindowId>,
@@ -230,21 +208,71 @@ pub struct ManagedSession {
     /// image state.
     // @lat: [[terminal-images#Terminal Images#Image State Across Handoff]]
     pub image_state: Option<Box<crate::terminal_image_handoff::SessionImageHandoff>>,
+    /// What the server config gave this session when the manager built it.
+    /// `start_session` seeds the session's shared flags and its reader's OSC 52
+    /// policy from here, so starting a session never opens the config file.
+    pub defaults: SessionDefaults,
+    /// The manager's defaults epoch `defaults` was stamped under. A reload
+    /// advances the manager's; `start_session` compares the two once the
+    /// session is registered, so a reload that landed in between is not lost.
+    pub defaults_epoch: u64,
     /// The pane's Program Resume token and the commands reported with it.
     pub program_resume: ProgramResumeState,
+}
+
+/// The manager's current [`SessionDefaults`] and how many reloads wrote them.
+struct CurrentDefaults {
+    /// Advanced by every [`SessionManager::set_session_defaults`].
+    epoch: u64,
+    defaults: SessionDefaults,
+}
+
+/// What the server config contributes to one session at the moment it is built.
+///
+/// The manager holds the current set, written at startup and by every applied
+/// config reload, and stamps a copy onto each session it creates or restores.
+/// `scrollback_lines` is the depth the session's `Term` was built with, already
+/// clamped, so the cap the reader trims to can never exceed the grid's own.
+// @lat: [[server#Configuration#Session defaults]]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionDefaults {
+    /// History depth of the session's grid, and the limit AI redraw trims to.
+    pub scrollback_lines: usize,
+    /// Whether an AI session's `CSI 3 J` is held back to keep its history.
+    pub preserve_ai_scrollback: bool,
+    /// The OSC 52 policy the session's PTY reader starts on.
+    pub clipboard_policy: scribe_common::config::ClipboardPolicyConfig,
+}
+
+impl SessionDefaults {
+    /// The server config's own defaults at an explicit history depth.
+    #[must_use]
+    pub fn with_scrollback(scrollback_lines: usize) -> Self {
+        Self { scrollback_lines, ..Self::from(&crate::config::ScribeConfig::default()) }
+    }
+}
+
+impl From<&crate::config::ScribeConfig> for SessionDefaults {
+    fn from(cfg: &crate::config::ScribeConfig) -> Self {
+        Self {
+            scrollback_lines: usize::try_from(cfg.scrollback_lines).unwrap_or(usize::MAX),
+            preserve_ai_scrollback: cfg.ai_terminal.preserve_ai_scrollback,
+            clipboard_policy: cfg.clipboard_policy.clone(),
+        }
+    }
 }
 
 /// The per-session values [`SessionManager::restore_from_handoff`] builds
 /// before it can assemble a [`ManagedSession`].
 struct RestoredSessionParts {
     slot: SessionSlot,
+    defaults: SessionDefaults,
     pty_fd: AsyncPtyFd,
     resize_fd: OwnedFd,
     term: Term<ScribeEventListener>,
     ansi_processor: AnsiProcessor,
     osc_parser: VteParser,
     event_rx: mpsc::UnboundedReceiver<SessionEvent>,
-    handoff_snapshot: Option<ScreenSnapshot>,
 }
 
 /// Assemble one handoff-restored session.
@@ -275,30 +303,29 @@ fn restored_managed_session(
         osc_parser: parts.osc_parser,
         event_rx: parts.event_rx,
         workspace_id: handoff_session.workspace_id,
-        shell_name: handoff_session.shell_name.clone(),
         pty: None,
-        handoff_snapshot: parts.handoff_snapshot,
-        title: handoff_session.title.clone(),
-        icon_title: handoff_session.icon_title.clone(),
-        task_label: handoff_session
-            .task_label
-            .clone()
-            .or_else(|| handoff_session.codex_task_label.clone()),
-        cwd: handoff_session.cwd.clone(),
-        cwd_reported: handoff_session.cwd.is_some() && handoff_session.cwd_reported.unwrap_or(true),
-        context: handoff_session.context.clone(),
-        ai_state: handoff_session.ai_state.clone(),
-        ai_provider_hint: handoff_session.ai_provider_hint,
-        ai_launch_origin: handoff_session.ai_launch_origin,
-        shell_tool: handoff_session.shell_tool,
-        prompt_state: handoff_session.prompt_state.clone(),
-        cell_width: handoff_session.cell_width.max(1),
-        cell_height: handoff_session.cell_height.max(1),
+        meta: SessionMeta::from_handoff(handoff_session),
         env_window_id: handoff_session.env_window_id,
         env_envelope_id: handoff_session.env_envelope_id.clone(),
         image_state: handoff_session.image_state.clone().map(Box::new),
+        defaults: parts.defaults,
+        // A fresh manager's epoch: nothing has reloaded since this restore.
+        defaults_epoch: 0,
         program_resume: handoff_session.program_resume.clone(),
     }
+}
+
+/// Duplicate a PTY master for the session's long-lived resize fd.
+///
+/// The copy is close-on-exec, which plain `dup(2)` is not: the server forks a
+/// shell per session plus git/updater helpers, and nothing in those children
+/// closes unrelated descriptors. An inheritable master would hand every later
+/// child a read/write handle on this terminal and keep the PTY open after the
+/// server's own copies close, so the kernel hangup a crashed or detached
+/// session relies on would never arrive. Handoff is unaffected: it passes the
+/// fd over `SCM_RIGHTS`, which does not depend on inheritance.
+fn dup_master_cloexec(master: &OwnedFd) -> rustix::io::Result<OwnedFd> {
+    rustix::io::fcntl_dupfd_cloexec(master, 0)
 }
 
 /// Terminal dimensions implementing the `Dimensions` trait from `alacritty_terminal`.
@@ -389,6 +416,9 @@ struct PreparedSessionLaunch {
     /// onto `ManagedSession` so the clean-close path can locate and delete the
     /// envelope without re-deriving the id.
     env_envelope_id: Option<String>,
+    /// The defaults the launch's `Term` was sized from, and their epoch.
+    defaults: SessionDefaults,
+    defaults_epoch: u64,
     program_resume: ProgramResumeState,
 }
 
@@ -409,13 +439,20 @@ impl PreparedSessionLaunch {
         // it has just been forked and nothing has reaped it, so the PID cannot
         // yet name anything else (spec 017 US7-2).
         let child_identity = crate::child_identity::read_child_identity(child_pid);
-        let master_file = pty.file().try_clone().map_err(|e| ScribeError::PtySpawnFailed {
+        let cloned_master = pty.file().try_clone();
+        // Guard the `Pty` before the first step that can fail. Every `?` below
+        // is a descriptor allocation, which is exactly what fails when the
+        // process is out of fds, and a bare `Pty` dropped on that path would
+        // SIGHUP and then block in `waitpid` on this runtime worker.
+        let pty = PtyGuard::new(pty);
+        let master_file = cloned_master.map_err(|e| ScribeError::PtySpawnFailed {
             reason: format!("failed to clone PTY master fd: {e}"),
         })?;
         let master_fd: OwnedFd = master_file.into();
-        let resize_fd = rustix::io::dup(&master_fd).map_err(|e| ScribeError::PtySpawnFailed {
-            reason: format!("failed to duplicate PTY master fd: {e}"),
-        })?;
+        let resize_fd =
+            dup_master_cloexec(&master_fd).map_err(|e| ScribeError::PtySpawnFailed {
+                reason: format!("failed to duplicate PTY master fd: {e}"),
+            })?;
         let pty_fd = AsyncPtyFd::new(master_fd).map_err(|e| ScribeError::PtySpawnFailed {
             reason: format!("AsyncPtyFd::new failed: {e}"),
         })?;
@@ -436,25 +473,28 @@ impl PreparedSessionLaunch {
             osc_parser,
             event_rx: self.event_rx,
             workspace_id: self.workspace_id,
-            shell_name: self.shell_name,
-            pty: Some(PtyGuard::new(pty)),
-            handoff_snapshot: None,
-            title: None,
-            icon_title: None,
-            task_label: None,
-            cwd: self.pty_options.working_directory.filter(|path| path.is_absolute()),
-            cwd_reported: false,
-            context: None,
-            ai_state: None,
-            ai_provider_hint: self.ai_provider_hint,
-            ai_launch_origin: self.ai_launch_origin,
-            shell_tool: self.shell_tool,
-            prompt_state: None,
-            cell_width: self.geometry.cell_width,
-            cell_height: self.geometry.cell_height,
+            pty: Some(pty),
+            meta: SessionMeta {
+                shell_name: self.shell_name,
+                title: None,
+                icon_title: None,
+                task_label: None,
+                cwd: self.pty_options.working_directory.filter(|path| path.is_absolute()),
+                cwd_source: CwdSource::Unconfirmed,
+                context: None,
+                ai_state: None,
+                ai_provider_hint: self.ai_provider_hint,
+                ai_launch_origin: self.ai_launch_origin,
+                shell_tool: self.shell_tool,
+                prompt_state: None,
+                cell_width: self.geometry.cell_width,
+                cell_height: self.geometry.cell_height,
+            },
             env_window_id: None,
             env_envelope_id: self.env_envelope_id,
             image_state: None,
+            defaults: self.defaults,
+            defaults_epoch: self.defaults_epoch,
             program_resume: self.program_resume,
         })
     }
@@ -472,10 +512,22 @@ pub struct SessionManager {
     /// because a permit is taken with a single non-blocking `try_acquire`, a
     /// burst of concurrent creates admits exactly the number of free slots.
     slots: Arc<tokio::sync::Semaphore>,
-    /// Scrollback lines used when creating new sessions.
-    scrollback_lines: AtomicUsize,
+    /// How many permits `slots` was created with.
+    slot_total: usize,
+    /// The most live sessions a fresh create may bring the server to; at most
+    /// `slot_total`. Lower when the process's open-file limit cannot back the
+    /// full budget (see [`crate::fd_budget`]). Restored sessions are admitted
+    /// against `slot_total` alone, since they already exist.
+    create_cap: usize,
+    /// Serialises the `create_cap` check with the permit take, so a burst of
+    /// creates under a lowered cap still admits exactly the free slots.
+    admission: std::sync::Mutex<()>,
+    /// What the server config currently gives a new session.
+    session_defaults: std::sync::RwLock<CurrentDefaults>,
     /// Whether shell integration env injection is enabled.
     shell_integration_enabled: std::sync::atomic::AtomicBool,
+    /// `terminal.program_resume` as the applied config has it.
+    program_resume: std::sync::RwLock<ProgramResumeConfig>,
 }
 
 impl Default for SessionManager {
@@ -485,15 +537,45 @@ impl Default for SessionManager {
 }
 
 impl SessionManager {
-    /// Create a new `SessionManager` with a specific scrollback line count.
+    /// Create a new `SessionManager` with a specific scrollback line count and
+    /// the server config's defaults for everything else a session starts from.
     #[must_use]
     pub fn with_scrollback(scrollback_lines: usize) -> Self {
+        Self::with_session_defaults(SessionDefaults::with_scrollback(scrollback_lines))
+    }
+
+    /// Create a new `SessionManager` whose sessions start from `defaults`.
+    #[must_use]
+    pub fn with_session_defaults(defaults: SessionDefaults) -> Self {
         Self {
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_SESSIONS)),
-            scrollback_lines: AtomicUsize::new(scrollback_lines),
+            slot_total: MAX_SESSIONS,
+            create_cap: MAX_SESSIONS,
+            admission: std::sync::Mutex::new(()),
+            session_defaults: std::sync::RwLock::new(CurrentDefaults { epoch: 0, defaults }),
             shell_integration_enabled: std::sync::atomic::AtomicBool::new(true),
+            program_resume: std::sync::RwLock::new(ProgramResumeConfig::default()),
         }
+    }
+
+    /// Limit fresh creates to `cap` live sessions, clamped to between one and
+    /// the manager's slot budget.
+    ///
+    /// Only creates are held to it. Sessions restored from a handoff stay
+    /// whatever the cap, because refusing a session that is already running
+    /// would end it; they still count as live, so no create is admitted until
+    /// the total is back under the cap.
+    #[must_use]
+    pub fn with_session_cap(mut self, cap: usize) -> Self {
+        self.create_cap = cap.clamp(1, self.slot_total.max(1));
+        self
+    }
+
+    /// The most live sessions a fresh create may bring the server to.
+    #[must_use]
+    pub fn session_cap(&self) -> usize {
+        self.create_cap
     }
 
     /// Enable or disable shell integration env injection for new sessions.
@@ -501,9 +583,54 @@ impl SessionManager {
         self.shell_integration_enabled.store(enabled, Ordering::Relaxed);
     }
 
-    /// Update the scrollback line count used for new sessions and live sessions.
-    pub fn set_scrollback_lines(&self, lines: usize) {
-        self.scrollback_lines.store(lines, Ordering::Relaxed);
+    /// Whether the next created session gets shell integration injected.
+    #[must_use]
+    pub fn shell_integration_enabled(&self) -> bool {
+        self.shell_integration_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Replace the Program Resume policy new sessions are spawned under.
+    /// Written at startup and by every applied config reload, like the
+    /// shell-integration switch, so a spawn never reads the file for it.
+    pub fn set_program_resume_policy(&self, policy: ProgramResumeConfig) {
+        *self.program_resume.write().unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// The Program Resume policy for one spawn: the applied config's, and off
+    /// for a server running as root unless the user opted in, because its
+    /// resumed commands would run with root's rights. A config that could not
+    /// be applied at startup has it off already
+    /// ([`crate::config::ScribeConfig::fail_closed`]).
+    #[must_use]
+    pub fn program_resume_policy(&self) -> ProgramResumeConfig {
+        let policy =
+            self.program_resume.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let refused_as_root = rustix::process::geteuid().is_root() && !policy.allow_root;
+        ProgramResumeConfig { enabled: policy.enabled && !refused_as_root, ..policy }
+    }
+
+    /// Replace what the next created session starts from. Sessions that
+    /// already exist are updated by the reload fan-out, not from here.
+    pub fn set_session_defaults(&self, defaults: SessionDefaults) {
+        let mut current =
+            self.session_defaults.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        current.epoch = current.epoch.wrapping_add(1);
+        current.defaults = defaults;
+    }
+
+    /// [`Self::session_defaults`] with the epoch they were written under, read
+    /// together so the pair names one reload.
+    #[must_use]
+    pub fn session_defaults_at_epoch(&self) -> (u64, SessionDefaults) {
+        let current =
+            self.session_defaults.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (current.epoch, current.defaults.clone())
+    }
+
+    /// What the next created session starts from.
+    #[must_use]
+    pub fn session_defaults(&self) -> SessionDefaults {
+        self.session_defaults_at_epoch().1
     }
 
     /// Create a new PTY session in the given workspace.
@@ -535,7 +662,7 @@ impl SessionManager {
         // for the shell integration script to source. Fail-safe per FR-016:
         // any error here returns `None` so the session still spawns with rc
         // defaults instead of being blocked by the keystore.
-        let integration_enabled = self.shell_integration_enabled.load(Ordering::Relaxed);
+        let integration_enabled = self.shell_integration_enabled();
         let restore_env_file = match request.env_envelope_id.as_deref() {
             Some(envelope_id) if env_persistence => {
                 prepare_restore_env_file(request.window_id, session_id, envelope_id, shell.kind)
@@ -552,7 +679,7 @@ impl SessionManager {
                 restore_file: restore_env_file.as_deref(),
                 persistence_enabled: env_persistence,
                 integration_enabled,
-                resume_policy: &program_resume_policy(),
+                resume_policy: &self.program_resume_policy(),
             },
         );
         let pty = launch.spawn_pty()?;
@@ -561,20 +688,30 @@ impl SessionManager {
         Ok(session_id)
     }
 
-    /// Claim one of the [`MAX_SESSIONS`] slots, or refuse immediately.
+    /// Claim one of the session slots, or refuse immediately.
     ///
     /// `try_acquire_owned` makes the test and the take a single atomic step,
     /// which is the whole point: N concurrent creates admit exactly the number
     /// of free slots and every loser gets [`ScribeError::SessionLimitReached`]
     /// straight away instead of parking until some unrelated session closes.
+    ///
+    /// The cap for creates can sit below the slot budget, so the live count is
+    /// checked first, under `admission`: creates are serialised against each
+    /// other for that one comparison, and a close racing it only frees a slot.
     fn reserve_session_slot(&self) -> Result<SessionSlot, ScribeError> {
+        let refuse = || {
+            tracing::warn!(max = self.create_cap, "session limit reached, refusing create");
+            ScribeError::SessionLimitReached { limit: self.create_cap }
+        };
+        let _admission = self.admission.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let live = self.slot_total.saturating_sub(self.slots.available_permits());
+        if live >= self.create_cap {
+            return Err(refuse());
+        }
         Arc::clone(&self.slots)
             .try_acquire_owned()
             .map(|permit| SessionSlot { _permit: permit })
-            .map_err(|_| {
-                tracing::warn!(max = MAX_SESSIONS, "session limit reached, refusing create");
-                ScribeError::SessionLimitReached { limit: MAX_SESSIONS }
-            })
+            .map_err(|_| refuse())
     }
 
     fn prepare_session_launch(
@@ -591,7 +728,7 @@ impl SessionManager {
         let ai_launch_origin =
             Some(request.ai_launch.is_some() || request.shell_tool == Some(ShellTool::Pi));
         let shell_binary = shell.binary.as_str();
-        let scrollback_lines = self.scrollback_lines.load(Ordering::Relaxed);
+        let (defaults_epoch, defaults) = self.session_defaults_at_epoch();
         let ai_provider_hint = request
             .ai_launch
             .as_ref()
@@ -602,7 +739,7 @@ impl SessionManager {
             });
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let event_listener = ScribeEventListener::new(session_id, event_tx);
-        let term_config = build_term_config(scrollback_lines);
+        let term_config = build_term_config(defaults.scrollback_lines);
         let geometry = session_geometry(request.size);
         let term = Term::new(term_config, &geometry.dimensions, event_listener);
         let shell_name = Path::new(shell_binary)
@@ -651,6 +788,8 @@ impl SessionManager {
             pty_options,
             geometry,
             env_envelope_id: request.env_envelope_id,
+            defaults,
+            defaults_epoch,
             program_resume,
         }
     }
@@ -685,12 +824,62 @@ impl SessionManager {
     /// corrupt or hostile sender: the excess is refused rather than admitted,
     /// which also keeps a handoff peer from allocating up to `MAX_FDS`
     /// terminals' worth of state in this process.
+    ///
+    /// Restore is best-effort per session. It runs after the ACK that tells
+    /// the predecessor to exit, so failing as a whole would lose every
+    /// session; a session whose fd cannot be duplicated or registered is
+    /// logged, its child hung up, and skipped, and the rest are kept. Callers
+    /// read the surviving set back through [`Self::pending_session_ids`].
     pub fn restore_from_handoff(
         state: &HandoffState,
         fds: Vec<OwnedFd>,
         scrollback: usize,
-    ) -> Result<Self, ScribeError> {
-        Self::restore_within_cap(state, fds, scrollback, MAX_SESSIONS)
+    ) -> Self {
+        Self::restore_with_defaults(state, fds, SessionDefaults::with_scrollback(scrollback))
+    }
+
+    /// [`Self::restore_from_handoff`] with everything a restored session
+    /// starts from, not only its history depth. Every restored session is
+    /// stamped with `defaults`, and the manager keeps them for later creates.
+    pub fn restore_with_defaults(
+        state: &HandoffState,
+        fds: Vec<OwnedFd>,
+        defaults: SessionDefaults,
+    ) -> Self {
+        Self::restore_within_cap(state, fds, defaults, MAX_SESSIONS)
+    }
+
+    /// [`Self::restore_from_handoff`] for a starting server.
+    ///
+    /// Every restored session starts from the config this process loaded, at
+    /// the history depth [`crate::config::CurrentConfig::restore_scrollback_lines`]
+    /// names, which is deeper than the applied one only on the startup
+    /// fallback. Later creates start from the applied config itself, shell
+    /// integration included.
+    pub fn restore_at_startup(
+        state: &HandoffState,
+        fds: Vec<OwnedFd>,
+        config: &crate::config::CurrentConfig,
+    ) -> Self {
+        let cfg = config.get();
+        let defaults = SessionDefaults::from(&*cfg);
+        let restored = SessionDefaults {
+            scrollback_lines: usize::try_from(config.restore_scrollback_lines())
+                .unwrap_or(usize::MAX),
+            ..defaults.clone()
+        };
+        let mut manager = Self::restore_with_defaults(state, fds, restored);
+        // Written in place rather than through `set_session_defaults`: this is
+        // not a reload. The restored sessions keep the depth they were stamped
+        // with, so the epoch they were stamped under has to stand.
+        manager
+            .session_defaults
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .defaults = defaults;
+        manager.set_shell_integration_enabled(cfg.shell_integration_enabled);
+        manager.set_program_resume_policy(cfg.program_resume.clone());
+        manager
     }
 
     /// [`Self::restore_from_handoff`] against an explicit slot budget. Split
@@ -699,9 +888,10 @@ impl SessionManager {
     fn restore_within_cap(
         state: &HandoffState,
         fds: Vec<OwnedFd>,
-        scrollback: usize,
+        defaults: SessionDefaults,
         cap: usize,
-    ) -> Result<Self, ScribeError> {
+    ) -> Self {
+        let scrollback = defaults.scrollback_lines;
         // shell_integration_enabled defaults to true; callers may override via
         // set_shell_integration_enabled after construction.
         let mut sessions_map = HashMap::new();
@@ -734,22 +924,27 @@ impl SessionManager {
             let dimensions = TermDimensions { cols: usize::from(cols), lines: usize::from(rows) };
             let mut term = Term::new(term_config, &dimensions, event_listener);
 
-            let handoff_snapshot = apply_handoff_content(handoff_session, &mut term, scrollback);
+            apply_handoff_content(handoff_session, &mut term, scrollback);
 
-            // Wrap the received fd for async I/O.
-            let resize_fd =
-                rustix::io::dup(&owned_fd).map_err(|e| ScribeError::PtySpawnFailed {
-                    reason: format!(
-                        "failed to duplicate restored PTY master fd for {}: {e}",
-                        handoff_session.session_id
-                    ),
-                })?;
-            let pty_fd = AsyncPtyFd::new(owned_fd).map_err(|e| ScribeError::PtySpawnFailed {
-                reason: format!(
-                    "AsyncPtyFd::new failed during restore for {}: {e}",
-                    handoff_session.session_id
-                ),
-            })?;
+            // Wrap the received fd for async I/O. The predecessor has already
+            // exited on our ACK, so a descriptor that cannot be wrapped costs
+            // this one session, never the whole restore.
+            let session_id = handoff_session.session_id;
+            let (pty_fd, resize_fd) = match wrap_restored_master(session_id, owned_fd) {
+                Ok(wrapped) => wrapped,
+                Err(error) => {
+                    tracing::error!(%session_id, %error, "dropping unrestorable handoff session");
+                    // Its master is closed now, but copies inherited by other
+                    // processes can keep the PTY open, so the hangup is
+                    // explicit instead of left to the kernel.
+                    crate::child_identity::hang_up_inherited_child(
+                        session_id,
+                        handoff_session.child_pid,
+                        handoff_session.child_identity,
+                    );
+                    continue;
+                }
+            };
 
             // Create parsers.
             let ansi_processor = AnsiProcessor::new();
@@ -769,42 +964,78 @@ impl SessionManager {
                 handoff_session,
                 RestoredSessionParts {
                     slot,
+                    defaults: defaults.clone(),
                     pty_fd,
                     resize_fd,
                     term,
                     ansi_processor,
                     osc_parser,
                     event_rx,
-                    handoff_snapshot,
                 },
             );
 
             sessions_map.insert(handoff_session.session_id, managed);
         }
 
-        Ok(Self {
+        let restored = sessions_map.len();
+        if restored < state.sessions.len() {
+            tracing::error!(
+                restored,
+                offered = state.sessions.len(),
+                "handoff restore was partial; the missing sessions were not carried over"
+            );
+        }
+
+        Self {
             sessions: Arc::new(tokio::sync::RwLock::new(sessions_map)),
             slots,
-            scrollback_lines: AtomicUsize::new(scrollback),
+            slot_total: cap,
+            create_cap: cap,
+            admission: std::sync::Mutex::new(()),
+            session_defaults: std::sync::RwLock::new(CurrentDefaults { epoch: 0, defaults }),
             shell_integration_enabled: std::sync::atomic::AtomicBool::new(true),
-        })
+            program_resume: std::sync::RwLock::new(ProgramResumeConfig::default()),
+        }
     }
+}
+
+/// Wrap one received PTY master for a restored session: the reader's async fd
+/// plus the close-on-exec duplicate kept for resizes.
+fn wrap_restored_master(
+    session_id: SessionId,
+    owned_fd: OwnedFd,
+) -> Result<(AsyncPtyFd, OwnedFd), ScribeError> {
+    let resize_fd = dup_master_cloexec(&owned_fd).map_err(|e| ScribeError::PtySpawnFailed {
+        reason: format!("failed to duplicate restored PTY master fd for {session_id}: {e}"),
+    })?;
+    let pty_fd = AsyncPtyFd::new(owned_fd).map_err(|e| ScribeError::PtySpawnFailed {
+        reason: format!("AsyncPtyFd::new failed during restore for {session_id}: {e}"),
+    })?;
+    Ok((pty_fd, resize_fd))
 }
 
 /// Populate a freshly-restored `Term` with the pre-handoff content.
 ///
-/// - v5 path: decompress the `SessionReplay` and feed it through
-///   `AnsiProcessor` into `term`, then normalize history for a replay produced
-///   by a pre-RIS server. Returns `None` because the Term now owns the content.
-/// - v4 fallback (or if v5 decompression fails): return the legacy
-///   `ScreenSnapshot` so the first attach can deliver it.
+/// Decompress the `SessionReplay` and feed it through `AnsiProcessor` into
+/// `term`, then normalize history for a replay produced by a pre-RIS server.
+/// The Term owns the content from then on, so every later attach replays it.
+///
+/// A payload with no replay, or one that fails to decompress, leaves the Term
+/// blank: the session and its shell survive, only the pre-handoff screen is
+/// lost. There is no other source to fall back to. The legacy
+/// [`crate::handoff::HandoffSession::snapshot`] field is never read, because
+/// no sender of an accepted handoff version populates it.
 fn apply_handoff_content(
     handoff_session: &crate::handoff::HandoffSession,
     term: &mut Term<ScribeEventListener>,
     scrollback: usize,
-) -> Option<ScreenSnapshot> {
+) {
     let Some(replay) = handoff_session.session_replay.as_ref() else {
-        return handoff_session.snapshot.clone();
+        tracing::warn!(
+            session_id = %handoff_session.session_id,
+            "handoff carried no replay for this session; restoring it blank"
+        );
+        return;
     };
 
     let bytes = match scribe_common::screen_replay::decompress_session_replay(replay) {
@@ -812,9 +1043,9 @@ fn apply_handoff_content(
         Err(e) => {
             tracing::warn!(
                 session_id = %handoff_session.session_id,
-                "v5 replay decompress failed, falling back to legacy snapshot: {e}"
+                "handoff replay decompress failed; restoring the session blank: {e}"
             );
-            return handoff_session.snapshot.clone();
+            return;
         }
     };
 
@@ -827,8 +1058,6 @@ fn apply_handoff_content(
     let grid = term.grid_mut();
     grid.update_history(kept);
     grid.update_history(scrollback);
-
-    None
 }
 
 fn session_geometry(size: Option<TerminalSize>) -> SessionGeometry {
@@ -1552,7 +1781,7 @@ mod tests_session_cap {
     use scribe_common::error::ScribeError;
     use scribe_common::ids::{SessionId, WorkspaceId};
 
-    use super::{MAX_SESSIONS, SessionManager, SessionSlot};
+    use super::{MAX_SESSIONS, SessionDefaults, SessionManager, SessionSlot};
 
     /// Build a handoff payload of `count` sessions, each backed by a real PTY
     /// pair. The slave fds are returned so the caller keeps them open for the
@@ -1565,33 +1794,8 @@ mod tests_session_cap {
         for _ in 0..count {
             let pty = nix::pty::openpty(None, None).expect("openpty");
             sessions.push(HandoffSession {
-                session_id: SessionId::new(),
-                workspace_id: WorkspaceId::new(),
-                child_pid: std::process::id(),
-                child_identity: None,
-                cols: 80,
-                rows: 24,
-                cell_width: 1,
-                cell_height: 1,
-                snapshot: None,
-                session_replay: None,
-                title: None,
-                icon_title: None,
                 shell_name: String::from("zsh"),
-                task_label: None,
-                codex_task_label: None,
-                cwd: None,
-                cwd_reported: None,
-                context: None,
-                ai_state: None,
-                ai_provider_hint: None,
-                ai_launch_origin: None,
-                shell_tool: None,
-                prompt_state: None,
-                env_window_id: None,
-                env_envelope_id: None,
-                image_state: None,
-                program_resume: crate::program_resume::ProgramResumeState::default(),
+                ..HandoffSession::minimal(SessionId::new(), WorkspaceId::new())
             });
             masters.push(pty.master);
             slaves.push(pty.slave);
@@ -1664,7 +1868,7 @@ mod tests_session_cap {
     async fn handoff_restored_sessions_occupy_cap_slots() {
         const RESTORED: usize = 3;
         let (state, masters, _slaves) = handoff_state(RESTORED);
-        let manager = SessionManager::restore_from_handoff(&state, masters, 100).unwrap();
+        let manager = SessionManager::restore_from_handoff(&state, masters, 100);
         assert_eq!(manager.pending_session_ids().await.len(), RESTORED);
 
         // Bound, not discarded: a dropped `SessionSlot` returns its permit, so
@@ -1678,6 +1882,186 @@ mod tests_session_cap {
         );
     }
 
+    /// A cap below the slot budget, as installed when the open-file limit
+    /// cannot back every slot: creates stop at it with the typed error naming
+    /// it, and a closed session hands its place straight back.
+    #[tokio::test]
+    async fn a_lowered_session_cap_refuses_creates_with_the_typed_limit() {
+        let manager = SessionManager::with_scrollback(100).with_session_cap(3);
+        assert_eq!(manager.session_cap(), 3);
+
+        let mut held: Vec<_> =
+            (0..3).map(|_| manager.reserve_session_slot().expect("slot below the cap")).collect();
+        assert!(matches!(
+            manager.reserve_session_slot(),
+            Err(ScribeError::SessionLimitReached { limit: 3 })
+        ));
+
+        held.pop();
+        manager.reserve_session_slot().expect("slot freed by the ended session");
+    }
+
+    /// The lowered cap keeps the exactness the full budget has: a storm of
+    /// simultaneous creates admits exactly the cap, never one more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_creates_stop_exactly_at_a_lowered_session_cap() {
+        const CAP: usize = 7;
+        let manager = Arc::new(SessionManager::with_scrollback(100).with_session_cap(CAP));
+        let storm = 64;
+        let barrier = Arc::new(tokio::sync::Barrier::new(storm));
+
+        let tasks: Vec<_> = (0..storm)
+            .map(|_| spawn_reservation(Arc::clone(&manager), Arc::clone(&barrier)))
+            .collect();
+        let mut outcomes = Vec::with_capacity(storm);
+        for task in tasks {
+            outcomes.push(task.await.expect("reservation task"));
+        }
+
+        let admitted = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+        assert_eq!(admitted, CAP);
+    }
+
+    /// A handoff that carries more sessions than the successor's create cap
+    /// keeps every one of them — they are already running — and only fresh
+    /// creates wait until the live count is back under the cap.
+    #[tokio::test]
+    async fn restored_sessions_survive_a_lower_create_cap_and_still_count_against_it() {
+        let (state, masters, _slaves) = handoff_state(3);
+        let manager =
+            SessionManager::restore_from_handoff(&state, masters, 100).with_session_cap(2);
+        let restored = manager.pending_session_ids().await;
+        assert_eq!(restored.len(), 3, "a lower create cap must not drop a live session");
+        assert!(manager.reserve_session_slot().is_err(), "no create while over the cap");
+
+        // Two of the three end: one live session, one place under the cap.
+        for (session_id, _) in restored.into_iter().take(2) {
+            drop(manager.take_session(session_id).await);
+        }
+        let _slot = manager.reserve_session_slot().expect("slot under the cap");
+        assert!(manager.reserve_session_slot().is_err());
+    }
+
+    /// Every session is stamped with the manager's defaults as it is built:
+    /// a restored one at restore, a created one with whatever the last applied
+    /// config left. Session start reads that stamp and nothing else, which is
+    /// what keeps it off the config file.
+    #[tokio::test]
+    async fn sessions_are_stamped_with_the_managers_current_defaults() {
+        use scribe_common::config::{ClipboardMode, ClipboardPolicyConfig};
+
+        let restored = SessionDefaults {
+            scrollback_lines: 7,
+            preserve_ai_scrollback: false,
+            clipboard_policy: ClipboardPolicyConfig {
+                write_mode: ClipboardMode::Deny,
+                ..ClipboardPolicyConfig::default()
+            },
+        };
+        let (state, masters, _slaves) = handoff_state(2);
+        let manager = SessionManager::restore_with_defaults(&state, masters, restored.clone());
+        for (session_id, _) in manager.pending_session_ids().await {
+            let session = manager.take_session(session_id).await.expect("restored session");
+            assert_eq!(session.defaults, restored);
+        }
+        assert_eq!(manager.session_defaults(), restored);
+
+        // What a reload stores is what the next launch is sized and stamped from.
+        let reloaded = SessionDefaults::with_scrollback(321);
+        manager.set_session_defaults(reloaded.clone());
+        let prepared = manager.prepare_session_launch(
+            SessionId::new(),
+            super::SessionLaunchRequest {
+                workspace_id: WorkspaceId::new(),
+                window_id: scribe_common::ids::WindowId::new(),
+                cwd: None,
+                size: None,
+                command: None,
+                ai_launch: None,
+                shell_tool: None,
+                env_envelope_id: None,
+                resume_program: None,
+            },
+            &super::ResolvedShell {
+                binary: "/bin/bash".into(),
+                kind: crate::shell_integration::ShellKind::Bash,
+            },
+            super::EnvLaunchContext {
+                restore_file: None,
+                persistence_enabled: false,
+                integration_enabled: false,
+                resume_policy: &manager.program_resume_policy(),
+            },
+        );
+        assert_eq!(prepared.defaults, reloaded);
+    }
+
+    /// An upgrade receiver that could not apply `config.toml` still takes the
+    /// handoff. Its restored sessions keep the deepest history any file could
+    /// have configured, since a restore truncates for good, and start on the
+    /// fail-closed clipboard policy; sessions created afterwards use the
+    /// fallback's ordinary depth.
+    #[tokio::test]
+    async fn a_fallback_restore_keeps_history_and_starts_sessions_fail_closed() {
+        use scribe_common::config::{ClipboardMode, MAX_SCROLLBACK_LINES};
+
+        let fallback = crate::config::ScribeConfig::fail_closed();
+        let fallback_depth = usize::try_from(fallback.scrollback_lines).expect("fits usize");
+        let max_depth = usize::try_from(MAX_SCROLLBACK_LINES).expect("fits usize");
+        let config = crate::config::CurrentConfig::at_startup(Err(ScribeError::ConfigError {
+            reason: String::from("config parse error"),
+        }));
+
+        let (state, masters, _slaves) = handoff_state(2);
+        let manager = SessionManager::restore_at_startup(&state, masters, &config);
+
+        let restored = manager.pending_session_ids().await;
+        assert_eq!(restored.len(), 2, "the handoff is taken despite the unusable file");
+        for (session_id, _) in restored {
+            let session = manager.take_session(session_id).await.expect("restored session");
+            assert_eq!(session.defaults.scrollback_lines, max_depth);
+            assert_eq!(session.defaults.clipboard_policy.write_mode, ClipboardMode::Deny);
+            assert_eq!(session.defaults.clipboard_policy.read_mode, ClipboardMode::Deny);
+        }
+        let next = manager.session_defaults();
+        assert_eq!(next.scrollback_lines, fallback_depth);
+        assert_eq!(next.clipboard_policy.write_mode, ClipboardMode::Deny);
+    }
+
+    /// With a config that loaded, a restore uses exactly what it says, shell
+    /// integration included: the upgrade path used to leave that switch on,
+    /// whatever the file said.
+    #[tokio::test]
+    async fn a_restore_applies_the_loaded_config_to_restored_and_new_sessions() {
+        let config = crate::config::CurrentConfig::new(crate::config::ScribeConfig {
+            scrollback_lines: 321,
+            shell_integration_enabled: false,
+            ..Default::default()
+        });
+
+        let (state, masters, _slaves) = handoff_state(1);
+        let manager = SessionManager::restore_at_startup(&state, masters, &config);
+
+        let expected = SessionDefaults::with_scrollback(321);
+        for (session_id, _) in manager.pending_session_ids().await {
+            let session = manager.take_session(session_id).await.expect("restored session");
+            assert_eq!(session.defaults, expected);
+        }
+        assert_eq!(manager.session_defaults(), expected);
+        assert!(!manager.shell_integration_enabled());
+    }
+
+    /// The cap is clamped to the slot budget and never reaches zero.
+    #[test]
+    fn the_session_cap_is_clamped_to_the_slot_budget() {
+        assert_eq!(SessionManager::with_scrollback(100).session_cap(), MAX_SESSIONS);
+        assert_eq!(
+            SessionManager::with_scrollback(100).with_session_cap(usize::MAX).session_cap(),
+            MAX_SESSIONS
+        );
+        assert_eq!(SessionManager::with_scrollback(100).with_session_cap(0).session_cap(), 1);
+    }
+
     /// A handoff payload claiming more sessions than the budget is truncated
     /// rather than admitted: the predecessor enforced the same limit, so an
     /// over-budget payload is corrupt or hostile and must not be allowed to
@@ -1685,10 +2069,78 @@ mod tests_session_cap {
     #[tokio::test]
     async fn over_cap_handoff_payload_is_truncated_at_the_cap() {
         let (state, masters, _slaves) = handoff_state(4);
-        let manager = SessionManager::restore_within_cap(&state, masters, 100, 2).unwrap();
+        let manager = SessionManager::restore_within_cap(
+            &state,
+            masters,
+            SessionDefaults::with_scrollback(100),
+            2,
+        );
 
         assert_eq!(manager.pending_session_ids().await.len(), 2);
         assert!(manager.reserve_session_slot().is_err(), "truncated restore must fill the cap");
+    }
+
+    /// One unusable descriptor must cost one session, not all of them: restore
+    /// runs after the predecessor has exited, so an error here used to discard
+    /// every handed-off session. A regular file stands in for the bad
+    /// descriptor because epoll refuses to register one (`EPERM`); kqueue
+    /// accepts it, hence the Linux gate.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn restore_skips_a_session_whose_fd_cannot_be_registered() {
+        let (state, mut masters, _slaves) = handoff_state(3);
+        let exe = std::env::current_exe().expect("current exe");
+        masters[1] = std::fs::File::open(exe).expect("open a regular file").into();
+
+        let manager = SessionManager::restore_within_cap(
+            &state,
+            masters,
+            SessionDefaults::with_scrollback(100),
+            3,
+        );
+
+        let restored: std::collections::HashSet<SessionId> =
+            manager.pending_session_ids().await.into_iter().map(|(id, _)| id).collect();
+        let expected = [state.sessions[0].session_id, state.sessions[2].session_id];
+        assert_eq!(restored, expected.into(), "the sessions around the bad fd must survive");
+
+        // The skipped session's slot went back to the budget.
+        let _held = manager.reserve_session_slot().expect("the skipped session frees its slot");
+        assert!(manager.reserve_session_slot().is_err(), "restored sessions still hold theirs");
+    }
+
+    fn is_cloexec(fd: &OwnedFd) -> bool {
+        rustix::io::fcntl_getfd(fd).expect("fcntl_getfd").contains(rustix::io::FdFlags::CLOEXEC)
+    }
+
+    /// The resize fd is a second handle on the PTY master that lives as long
+    /// as the session. It must be close-on-exec: every shell and helper the
+    /// server forks afterwards would otherwise inherit a read/write handle on
+    /// this terminal and keep its PTY open past the session's own teardown.
+    #[test]
+    fn duplicated_master_is_close_on_exec() {
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        // `openpty` leaves the master inheritable, so the flag asserted below
+        // can only come from the duplication itself.
+        assert!(!is_cloexec(&pty.master));
+
+        let resize_fd = super::dup_master_cloexec(&pty.master).expect("dup master");
+
+        assert!(is_cloexec(&resize_fd));
+    }
+
+    /// Same guarantee on the handoff-restore path, which duplicates each
+    /// received master for the restored session's resize fd.
+    #[tokio::test]
+    async fn handoff_restored_resize_fd_is_close_on_exec() {
+        let (state, masters, _slaves) = handoff_state(2);
+        let manager = SessionManager::restore_from_handoff(&state, masters, 100);
+
+        for handoff_session in &state.sessions {
+            let session =
+                manager.take_session(handoff_session.session_id).await.expect("restored session");
+            assert!(is_cloexec(&session.resize_fd));
+        }
     }
 }
 
@@ -2463,24 +2915,18 @@ mod tests {
 // R3.5, handoff preserves the PTY's process so env stays intact.
 // ---------------------------------------------------------------------------
 
-/// The Program Resume policy for one spawn: off when the config cannot be
-/// read, and off for a server running as root unless the user opted in,
-/// because its resumed commands would run with root's rights.
-fn program_resume_policy() -> ProgramResumeConfig {
-    let policy = scribe_common::config::load_config().map_or_else(
-        |_| ProgramResumeConfig { enabled: false, ..ProgramResumeConfig::default() },
-        |config| config.terminal.program_resume,
-    );
-    let refused_as_root = rustix::process::geteuid().is_root() && !policy.allow_root;
-    ProgramResumeConfig { enabled: policy.enabled && !refused_as_root, ..policy }
-}
-
 /// Read `terminal.env_persistence.enabled` once for a spawn.
 ///
 /// Fails safe to `false`, matching the `EnvChanged` ingress gate: a config
 /// we cannot read means every env event is dropped server-side, so neither
 /// the restore-apply nor the shells' snapshot machinery should run. Reading
 /// from disk here is fine — this is session creation, not a hot path.
+///
+/// Deliberately not served from [`crate::config::CurrentConfig`]: that gate
+/// re-reads the file on every event, and a spawn that trusted the last
+/// applied config while the gate read a changed or broken file would start a
+/// shell's snapshot machinery for events the server then drops. The two
+/// reads move together or not at all.
 fn env_persistence_enabled() -> bool {
     match scribe_common::config::load_config() {
         Ok(cfg) => cfg.terminal.env_persistence.enabled,

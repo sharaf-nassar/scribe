@@ -369,6 +369,15 @@ impl LanTls {
         Ok((stream, peer))
     }
 
+    /// Whether `device_id` is pinned right now, asked of the same pin set the
+    /// handshake verifier consults. A [`PinDecision`] is a snapshot taken during
+    /// the handshake; a listener that admits a peer some time later asks again
+    /// here, so a pin removed in between is not honored.
+    #[must_use]
+    pub fn is_pinned(&self, device_id: &DeviceId) -> bool {
+        self.pins.is_pinned(device_id)
+    }
+
     /// Build a fresh pinning verifier bound to a per-connection recording slot.
     fn build_verifier(&self, observed: Arc<Mutex<Option<PeerIdentity>>>) -> Arc<PinningVerifier> {
         Arc::new(PinningVerifier::new(Arc::clone(&self.pins), self.algs, observed))

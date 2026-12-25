@@ -32,7 +32,23 @@ SERVER_BIN_PATH="/usr/bin/${SERVER_BIN_NAME}"
 CLIENT_BIN_PATH="/usr/bin/${CLIENT_BIN_NAME}"
 SERVICE_NAME="${SERVER_BIN_NAME}"
 SHARE_DIR="/usr/share/${APP_SLUG}"
+# Where preinst keeps the client binary it is about to replace, for the
+# Vulkan guard to restore. Under /run, which is root's: this file is copied
+# back over /usr/bin by root, so nobody else may be able to write it.
+CLIENT_STASH_DIR="/run/${APP_SLUG}-upgrade"
+# How long the successor has to take the sessions over from the old server.
+# One that has not by then is stopped: the old server is still serving them.
 HOT_RELOAD_READY_TIMEOUT_SECS="${HOT_RELOAD_READY_TIMEOUT_SECS:-30}"
+# How long a successor that HAS taken the sessions over may go on restoring
+# them before the upgrade is reported as degraded. Running out of this never
+# stops it: by then it is the only owner of every PTY.
+HOT_RELOAD_RESTORE_TIMEOUT_SECS="${HOT_RELOAD_RESTORE_TIMEOUT_SECS:-300}"
+# How long a successor may sit at `committed` without serving before the old
+# server it replaced is retired there and then. A conforming old server is
+# gone within a second or two of the ACK; one still alive after this long is
+# holding the singleton lock the successor is waiting for, and no amount of
+# further waiting gets the successor past that.
+HOT_RELOAD_PREDECESSOR_GRACE_SECS="${HOT_RELOAD_PREDECESSOR_GRACE_SECS:-15}"
 # Opaque launch-contract stamp recorded for the running server. It is computed
 # from the runtime-critical maintainer-script behavior and installed service
 # unit so package installs hot-reload the server whenever those inputs change,
@@ -200,10 +216,58 @@ run_user_systemctl() {
     fi
 }
 
+# Everything under STATE_DIR lives in the user's own runtime directory, and
+# this script runs as root. A user process can put a symlink at any name in
+# there before the script gets to it: root truncating, chmod-ing or chown-ing
+# `upgrade.log` after `ln -sf /etc/shadow upgrade.log` hands the user the
+# shadow file. So root never creates, truncates, chmods or chowns anything in
+# that directory. Those writes are made as the user, who can do no more
+# through a symlink than they could do directly, and never through whatever
+# is already at the name.
+
+# state_dir_is_safe
+# Whether STATE_DIR is a real directory owned by the user being upgraded.
+state_dir_is_safe() {
+    local owner=""
+
+    [ -d "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ] || return 1
+    owner="$(stat -c '%u' "$STATE_DIR" 2>/dev/null || true)"
+    [ -n "$owner" ] && [ "$owner" = "$TARGET_UID" ]
+}
+
+# ensure_state_dir
+# Create STATE_DIR as the user and keep it private to them. Returns non-zero
+# when what is there afterwards is not a directory of theirs.
 ensure_state_dir() {
-    mkdir -p "$STATE_DIR" 2>/dev/null || true
-    chmod 0700 "$STATE_DIR" 2>/dev/null || true
-    chown "${TARGET_UID}:${TARGET_UID}" "$STATE_DIR" 2>/dev/null || true
+    if [ ! -L "$STATE_DIR" ]; then
+        run_user_command mkdir -p "$STATE_DIR" 2>/dev/null || true
+        run_user_command chmod 0700 "$STATE_DIR" 2>/dev/null || true
+    fi
+    state_dir_is_safe
+}
+
+# write_user_state_file PATH [LINE]
+# Create PATH with mode 0600 holding LINE (or nothing), as the user. Whatever
+# is at the name is removed first and the new file is created exclusively, so
+# a symlink planted there is replaced, never followed.
+write_user_state_file() {
+    run_user_command sh -c '
+        umask 077
+        rm -f -- "$1"
+        set -C
+        if [ -n "$2" ]; then
+            printf "%s\n" "$2" > "$1"
+        else
+            : > "$1"
+        fi
+    ' _ "$1" "${2-}" 2>/dev/null
+}
+
+# regular_state_file PATH
+# Whether PATH is a plain file root may read: not a symlink to somewhere
+# else, and not a FIFO that would hold this script forever.
+regular_state_file() {
+    [ -f "$1" ] && [ ! -L "$1" ]
 }
 
 sha256_file_or_missing() {
@@ -296,16 +360,14 @@ refresh_service_enablement() {
 
 server_runtime_generation_changed() {
     local current=""
-    if [ -r "${SERVER_RUNTIME_GENERATION_FILE}" ]; then
-        current="$(tr -d '[:space:]' < "${SERVER_RUNTIME_GENERATION_FILE}" 2>/dev/null || true)"
+    if regular_state_file "${SERVER_RUNTIME_GENERATION_FILE}"; then
+        { read -r current _ < "${SERVER_RUNTIME_GENERATION_FILE}"; } 2>/dev/null || true
     fi
     [ "$current" != "$SERVER_RUNTIME_GENERATION" ]
 }
 
 record_server_runtime_generation() {
-    printf '%s\n' "$SERVER_RUNTIME_GENERATION" > "${SERVER_RUNTIME_GENERATION_FILE}" 2>/dev/null || true
-    chmod 0600 "${SERVER_RUNTIME_GENERATION_FILE}" 2>/dev/null || true
-    chown "${TARGET_UID}:${TARGET_UID}" "${SERVER_RUNTIME_GENERATION_FILE}" 2>/dev/null || true
+    write_user_state_file "${SERVER_RUNTIME_GENERATION_FILE}" "$SERVER_RUNTIME_GENERATION" || true
 }
 
 compute_server_runtime_generation() {
@@ -382,6 +444,20 @@ user_state_home() {
     printf '%s/.local/state\n' "$home_dir"
 }
 
+# ── One-shot migration: retired workspace-notes data ──────────────────────
+# Deletes `workspace_notes.toml` left by servers that still had the feature.
+# First shipped in v0.1.4 (795fa9a8); specs/018-remove-workspace-notes requires
+# it to retry on every configure, so running it each time is deliberate.
+#
+# Removal condition: upgrading straight from a release older than v0.1.4 is no
+# longer supported. That is a product decision — nothing else needs the block.
+# Removing it takes resolve_workspace_notes_state_dir, delete_workspace_notes_data,
+# warn_workspace_notes_cleanup_pending, attempt_workspace_notes_cleanup, every
+# WORKSPACE_NOTES_* variable in `configure` and `upgrade_running_server`, and
+# their entries in compute_server_runtime_generation. Dropping those entries
+# changes the runtime-generation stamp, which hot-reloads every running server
+# once on the next install: do it in a release that replaces the server binary
+# anyway.
 WORKSPACE_NOTES_STATE_DIR=""
 
 resolve_workspace_notes_state_dir() {
@@ -477,6 +553,19 @@ attempt_workspace_notes_cleanup() {
     echo "  ✓ Retired workspace annotation data cleaned for ${APP_SLUG}."
 }
 
+# ── One-shot migration: legacy prompt-bar colours ─────────────────────────
+# Rewrites the `prompt_bar_bg` key in the user's config.toml to the two-row
+# keys, re-mixing the saved colours so the bar keeps its old appearance. First
+# shipped in v0.0.6 (fdf4c7b4); only v0.0.1–v0.0.5 could write the old key.
+#
+# Removal condition: upgrading straight from a release older than v0.0.6 is no
+# longer supported. That is a product decision — nothing else needs the block.
+# Removing it takes is_hex_color, normalize_hex_color, mix_hex_colors,
+# migrate_prompt_bar_config, migrate_prompt_bar_config_as_user and its one
+# call in `configure`; none of them is
+# part of compute_server_runtime_generation. The config loader goes on reading
+# the old key through its serde alias, so all such an upgrade would lose is
+# the colour re-mix.
 is_hex_color() {
     [[ "$1" =~ ^#?[0-9A-Fa-f]{6}$ ]]
 }
@@ -602,45 +691,17 @@ migrate_prompt_bar_config() {
     echo "  Migrated legacy prompt bar colors in ${config_path}."
 }
 
-# pi_integration_enabled CONFIG_PATH
-# Returns 0 (true) unless the config file's [terminal] section sets
-# pi_integration = false. Defaults to enabled — matching
-# TerminalAiIntegrationConfig's Rust default — when the file, section, or key
-# is missing or unreadable.
-pi_integration_enabled() {
-    local config_path="$1"
-    local in_terminal=0
-    local line=""
-
-    [ -r "$config_path" ] || return 0
-
-    while IFS= read -r line || [ -n "$line" ]; do
-        if [[ "$line" =~ ^[[:space:]]*\[([[:alnum:]_.-]+)\][[:space:]]*$ ]]; then
-            if [ "${BASH_REMATCH[1]}" = "terminal" ]; then
-                in_terminal=1
-            else
-                in_terminal=0
-            fi
-            continue
-        fi
-
-        if [ "$in_terminal" = "1" ] && \
-            [[ "$line" =~ ^[[:space:]]*pi_integration[[:space:]]*=[[:space:]]*(true|false) ]]; then
-            [ "${BASH_REMATCH[1]}" = "false" ] && return 1
-            return 0
-        fi
-    done < "$config_path"
-
-    return 0
-}
-
-# Automatic user-scoped setup is unsafe when a root package invocation carries
-# no sudo/pkexec caller identity. In that case the normal client startup repair
-# runs later as the real user instead of creating integration files in /root.
-ai_setup_target_known() {
-    local effective_uid="${1:-$(id -u)}"
-    local privileged_uid="${2-$PRIVILEGED_USER_UID}"
-    [ "$effective_uid" != "0" ] || [ -n "$privileged_uid" ]
+# migrate_prompt_bar_config_as_user CONFIG_PATH
+# The config file is the user's, in a directory the user controls, and the
+# migration creates, chmods, chowns and renames a file there. Run as root it
+# would do each of those through whatever the user put at those names, so the
+# functions are handed to a shell running as the user instead.
+migrate_prompt_bar_config_as_user() {
+    run_user_command bash -c "
+        $(declare -f is_hex_color normalize_hex_color mix_hex_colors migrate_prompt_bar_config)
+        TARGET_UID=\"\$2\"
+        migrate_prompt_bar_config \"\$1\"
+    " _ "$1" "$TARGET_UID"
 }
 
 run_user_command() {
@@ -683,19 +744,36 @@ launch_user_binary() {
     run_user_command sh -c 'nohup "$1" >/dev/null 2>&1 &' _ "$binary"
 }
 
+# client_stash_is_trusted PATH
+# Whether PATH is a copy this script may install over /usr/bin: a plain file,
+# in a real directory, both owned by whoever runs this script (root).
+client_stash_is_trusted() {
+    local me=""
+
+    me="$(id -u)"
+    [ -d "$CLIENT_STASH_DIR" ] && [ ! -L "$CLIENT_STASH_DIR" ] || return 1
+    [ "$(stat -c '%u' "$CLIENT_STASH_DIR" 2>/dev/null || true)" = "$me" ] || return 1
+    regular_state_file "$1" || return 1
+    [ "$(stat -c '%u' "$1" 2>/dev/null || true)" = "$me" ]
+}
+
 probe_client_vulkan() {
-    local stash_path="${STATE_DIR}/upgrade-client-binary"
+    local stash_path="${CLIENT_STASH_DIR}/client-binary"
+
+    # Packages before the root-owned stash left one in the user's state
+    # directory. It is never restored from; clear it away.
+    rm -f "${STATE_DIR}/upgrade-client-binary" "${STATE_DIR}/upgrade-client-stashed" 2>/dev/null || true
 
     CLIENT_VULKAN_READY=1
     if run_user_command "$CLIENT_BIN_PATH" --vulkan-probe; then
-        rm -f "$stash_path" "${STATE_DIR}/upgrade-client-stashed" 2>/dev/null || true
+        rm -f "$stash_path" 2>/dev/null || true
         return 0
     fi
 
     CLIENT_VULKAN_READY=0
     echo ""
     echo "  ⚠  ${APP_DISPLAY_NAME} client Vulkan probe failed."
-    if [ -r "$stash_path" ]; then
+    if client_stash_is_trusted "$stash_path"; then
         if cp "$stash_path" "$CLIENT_BIN_PATH" 2>/dev/null; then
             chmod 0755 "$CLIENT_BIN_PATH" 2>/dev/null || true
             echo "     Restored the previous client; terminal sessions remain alive."
@@ -784,30 +862,117 @@ save_remote_window_env() {
     ' _ "$STATE_DIR" "$@" || true
 }
 
+# How many 0.2 s polls the clients get to exit after SIGTERM before SIGKILL:
+# ten seconds, the time the client's own stopper allows (CLIENT_EXIT_TIMEOUT in
+# crates/scribe-client/src/server_lifecycle.rs, whose tests hold the two
+# together). SIGTERM makes every window flush its restore state before the
+# process exits; the one second this used to be could SIGKILL a client in the
+# middle of that write.
+CLIENT_STOP_WAIT_ATTEMPTS=50
+
+# A zombie's task is already gone, so it counts: see wait_for_pid_exit.
+pid_has_exited() {
+    ! kill -0 "$1" 2>/dev/null || pid_is_zombie "$1"
+}
+
+# client_pid_is_ours TOKEN
+# Whether TOKEN names a running client of this package that belongs to the
+# user being upgraded: decimal digits only, above 1, a process owned by
+# TARGET_UID whose executable is this package's client (the kernel appends
+# " (deleted)" once dpkg has replaced the file). This is the rule
+# scan_server_process_records applies to servers.
+#
+# The tokens come from `upgrade-client-pids`, which preinst leaves in the
+# user's own runtime directory. Anything the user runs can rewrite it before
+# this script reads it, and `kill -9 -1` as root ends every process on the
+# machine, so nothing from that file is signalled on its own say-so.
+client_pid_is_ours() {
+    local pid="$1" owner="" exe=""
+
+    [[ "$pid" =~ ^[0-9]{1,10}$ ]] || return 1
+    [ "$pid" -gt 1 ] || return 1
+    owner="$(stat -c '%u' "/proc/$pid" 2>/dev/null || true)"
+    [ -n "$owner" ] && [ "$owner" = "$TARGET_UID" ] || return 1
+    exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+    case "$exe" in
+        "$CLIENT_BIN_PATH"|"$CLIENT_BIN_PATH (deleted)")
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# select_client_pids TOKEN...
+# Sets CLIENT_PIDS_TO_STOP to the tokens that pass client_pid_is_ours. A
+# number whose process is already gone is dropped quietly; anything else that
+# fails is named, because it means the recorded list was tampered with or a
+# PID was reused.
+select_client_pids() {
+    local token=""
+
+    CLIENT_PIDS_TO_STOP=()
+    for token in "$@"; do
+        [ -n "$token" ] || continue
+        if client_pid_is_ours "$token"; then
+            CLIENT_PIDS_TO_STOP+=("$token")
+        elif [[ "$token" =~ ^[0-9]{1,10}$ ]] && \
+            { [ ! -e "/proc/$token" ] || pid_is_zombie "$token"; }; then
+            :
+        else
+            printf '  ⚠ Not signalling %q from the recorded client list: it is not a running %s of this user.\n' \
+                "$token" "${CLIENT_BIN_NAME:-client}"
+        fi
+    done
+}
+
+# signal_client_pids SIGNAL PID...
+# Signals as the user being upgraded, never as root: even a PID that passed
+# select_client_pids could have exited and been reused in between, and the
+# user's own privileges cannot reach anyone else's process.
+signal_client_pids() {
+    local signal="$1"
+    shift
+
+    [ "$#" -gt 0 ] || return 0
+    run_user_command kill -s "$signal" "$@" 2>/dev/null || true
+}
+
 stop_client_processes() {
-    local pid=""
+    local pid="" attempts="$CLIENT_STOP_WAIT_ATTEMPTS"
+    local -a remaining=() survivors=()
 
-    save_remote_window_env "$@"
+    select_client_pids "$@"
+    remaining=("${CLIENT_PIDS_TO_STOP[@]}")
 
-    for pid in "$@"; do
-        [ -n "$pid" ] || continue
-        kill "$pid" 2>/dev/null || true
+    save_remote_window_env "${remaining[@]}"
+    signal_client_pids TERM "${remaining[@]}"
+
+    # One window for all of them. Every client was signalled at the same
+    # moment, so each has had the whole ten seconds when it ends; waiting it
+    # out again per PID held dpkg for ten seconds times the number of clients
+    # that ignored SIGTERM.
+    while [ "${#remaining[@]}" -gt 0 ]; do
+        survivors=()
+        for pid in "${remaining[@]}"; do
+            pid_has_exited "$pid" || survivors+=("$pid")
+        done
+        remaining=("${survivors[@]}")
+        [ "${#remaining[@]}" -gt 0 ] && [ "$attempts" -gt 0 ] || break
+        sleep 0.2
+        attempts=$((attempts - 1))
     done
 
-    for pid in "$@"; do
-        [ -n "$pid" ] || continue
-        if wait_for_pid_exit "$pid" 5; then
-            continue
-        fi
-
-        kill -9 "$pid" 2>/dev/null || true
+    if [ "${#remaining[@]}" -gt 0 ]; then
+        signal_client_pids KILL "${remaining[@]}"
         sleep 0.2
 
-        if ! wait_for_pid_exit "$pid" 1; then
-            echo "  ✗ Could not stop client PID ${pid}; leaving existing clients running."
-            return 1
-        fi
-    done
+        for pid in "${remaining[@]}"; do
+            if ! wait_for_pid_exit "$pid" 1; then
+                echo "  ✗ Could not stop client PID ${pid}; leaving existing clients running."
+                return 1
+            fi
+        done
+    fi
 
     # Give the server time to observe EOF and clear connected-client state
     # before the replacement client performs Hello/ListSessions. If the new
@@ -817,13 +982,257 @@ stop_client_processes() {
     sleep 1
 }
 
+# How far the successor UPGRADE_PID has got, in the order it gets there:
+#
+#   (nothing)   it has not taken the sessions over. The old server still
+#               serves them, and this is the only state in which the
+#               successor may be stopped.
+#   committing  it is about to send its ACK. From here it must not be
+#               signalled: nobody outside it can tell whether the ACK has
+#               left, and once it has, stopping it closes every session.
+#   committed   the ACK is sent. The old server exits on it, so the successor
+#               is the only owner of every session, and the old server may be
+#               retired.
+#   ready       it serves.
+#
+# The server states the last three in ${STATE_DIR}/upgrade-status as
+# `<phase> <pid>` (crates/scribe-server/src/updater/post_upgrade.rs), each
+# written beside the file and renamed over it. A file naming another PID is a
+# previous upgrade's leftover and says nothing about this one. Two log lines
+# are the fallback for a server that left no status file — a binary that
+# predates it, or one that could not write it: "IPC server listening" reads as
+# ready and "handoff received", logged after the ACK, as committed. Both are
+# logged at `info`, so a raised RUST_LOG hides them, which is why they are
+# only the fallback.
+
+# read_upgrade_status
+# Sets UPGRADE_STATUS_PHASE from the status file, or to nothing. Shell
+# builtins only: this is the last look before a successor is signalled, and a
+# fork here is time in which the answer can change.
+read_upgrade_status() {
+    local status_file="${STATE_DIR}/upgrade-status"
+    local phase="" pid=""
+
+    UPGRADE_STATUS_PHASE=""
+    [ -n "${UPGRADE_PID:-}" ] || return 0
+    [ -f "$status_file" ] && [ ! -L "$status_file" ] || return 0
+    { read -r phase pid _ < "$status_file"; } 2>/dev/null || true
+    [ "$pid" = "$UPGRADE_PID" ] || return 0
+    case "$phase" in
+        committing|committed|ready)
+            UPGRADE_STATUS_PHASE="$phase"
+            ;;
+    esac
+    return 0
+}
+
+# upgrade_log_says TEXT
+# Whether the successor's log contains TEXT. Root reads the log only while it
+# is a plain file.
+upgrade_log_says() {
+    regular_state_file "${UPGRADE_LOG}" && grep -q "$1" "${UPGRADE_LOG}" 2>/dev/null
+}
+
+# upgrade_log_phase
+# Prints the phase the log fallback shows: "ready", "committed" or nothing.
+upgrade_log_phase() {
+    if upgrade_log_says "IPC server listening"; then
+        printf 'ready\n'
+    elif upgrade_log_says "handoff received"; then
+        printf 'committed\n'
+    fi
+    return 0
+}
+
+# upgrade_successor_phase
+# Prints the furthest phase either source shows, or nothing.
+upgrade_successor_phase() {
+    local log_phase=""
+
+    read_upgrade_status
+    if [ "$UPGRADE_STATUS_PHASE" = "ready" ]; then
+        printf 'ready\n'
+        return 0
+    fi
+    log_phase="$(upgrade_log_phase)"
+    if [ "$log_phase" = "ready" ]; then
+        printf 'ready\n'
+    elif [ "$UPGRADE_STATUS_PHASE" = "committed" ] || [ "$log_phase" = "committed" ]; then
+        printf 'committed\n'
+    elif [ "$UPGRADE_STATUS_PHASE" = "committing" ]; then
+        printf 'committing\n'
+    fi
+    return 0
+}
+
+# upgrade_handoff_committed
+# Whether the successor's ACK is known to have been sent. Retiring the old
+# server depends on exactly this: before the ACK it still owns the sessions,
+# and it hangs every one of them up when it is told to stop.
+upgrade_handoff_committed() {
+    case "$(upgrade_successor_phase)" in
+        committed|ready)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# captured_predecessor_alive
+# Whether any server process captured before the install is still running.
+captured_predecessor_alive() {
+    local record=""
+
+    [ "${SERVER_PROCESS_SCAN_OK:-0}" = "1" ] || return 1
+    for record in "${ORIGINAL_SERVER_RECORDS[@]}"; do
+        [ -n "$record" ] || continue
+        if server_process_record_is_alive "$record"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# retire_predecessor POLLS
+# Retire the old server after a committed handoff, once per upgrade: mark a
+# systemd-owned one as intentionally stopped, give it POLLS x 0.2 s to exit by
+# itself, then TERM and KILL it by the exact identity captured before the
+# install. Only ever called once the successor's ACK is known to be out:
+# before that the old server owns the sessions and hangs them up when stopped.
+# The successor and the handed-off PTY children are not among the captured
+# identities, and KillMode=process keeps the unit stop off the children.
+#
+# The unit stop is queued, not waited for. A wedged old server ignores the
+# SIGTERM systemd sends, and a blocking stop sat out the unit's whole stop
+# timeout before the identity wait below could do in two seconds what it was
+# waiting for.
+retire_predecessor() {
+    [ "${PREDECESSOR_RETIRED:-0}" = "0" ] || return 0
+    [ "${SERVER_PROCESS_SCAN_OK:-0}" = "1" ] || return 0
+    PREDECESSOR_RETIRED=1
+
+    run_user_systemctl stop --no-block "$SERVICE_NAME" || true
+    if wait_for_server_process_records_exit "$1" "${ORIGINAL_SERVER_RECORDS[@]}"; then
+        WORKSPACE_NOTES_CLEANUP_SAFE=1
+    else
+        WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="a captured old server process did not exit after hot handoff."
+    fi
+}
+
+# wait_for_upgrade_ready SECONDS
+# Wait for a successor that may no longer be stopped to start serving.
+# Returns 0 once it is ready, 1 if it died first, and 2 if it is still alive
+# and not serving when the time runs out.
+#
+# A successor that stays at `committed` while a captured old server is still
+# alive is waiting for that server's singleton lock. Waiting longer cannot
+# help, so after HOT_RELOAD_PREDECESSOR_GRACE_SECS the old server is retired
+# here and the wait goes on. Never earlier, and never on `committing`: only
+# the ACK makes the old server safe to stop.
+wait_for_upgrade_ready() {
+    local remaining="$1" phase="" committed_for=0
+
+    while :; do
+        phase="$(upgrade_successor_phase)"
+        [ "$phase" != "ready" ] || return 0
+        kill -0 "$UPGRADE_PID" 2>/dev/null || return 1
+        [ "$remaining" -gt 0 ] || return 2
+        if [ "$phase" = "committed" ]; then
+            committed_for=$((committed_for + 1))
+            if [ "$committed_for" -gt "$HOT_RELOAD_PREDECESSOR_GRACE_SECS" ] && \
+                [ "${PREDECESSOR_RETIRED:-0}" = "0" ] && captured_predecessor_alive; then
+                echo "  The previous server has not exited and is holding the new one up; retiring it."
+                retire_predecessor 5
+            fi
+        fi
+        sleep 1
+        remaining=$((remaining - 1))
+    done
+}
+
+# pid_is_stopped PID
+# Whether every thread of PID is stopped, read from /proc with builtins.
+# SIGSTOP takes effect thread by thread, and the thread that sends the ACK
+# need not be the one `/proc/PID/stat` describes.
+pid_is_stopped() {
+    local task="" line="" state="" seen=0
+
+    for task in "/proc/$1/task"/[0-9]*; do
+        { read -r line < "$task/stat"; } 2>/dev/null || continue
+        state="${line##*) }"
+        seen=1
+        case "${state%% *}" in
+            T|t|Z|X)
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+    done
+    [ "$seen" = "1" ]
+}
+
+# stop_uncommitted_upgrade_server
+# The only place this script signals a successor, and only one that never
+# reached `committing`. Stopping one that sent its ACK closes every session,
+# and a commit can land at any moment, so the look and the signal must not be
+# two separate steps:
+#
+#   1. The slow evidence first (two greps over the log), then the status file
+#      with builtins only. Either showing a phase means: do not signal.
+#   2. SIGSTOP, and wait until every thread has stopped. A stopped process
+#      cannot write its marker or send its ACK.
+#   3. Read the status once more. The marker is written before the ACK, so a
+#      stopped process without one has not sent the ACK: SIGKILL, which works
+#      on a stopped process. With one, SIGCONT: it carries on unharmed (a
+#      blocked flock simply resumes).
+#
+# Returns 0 when the successor is gone and 1 when it was left running because
+# it may own the sessions. A successor that could not be seen to stop is left
+# running too.
+stop_uncommitted_upgrade_server() {
+    local tries=0
+
+    kill -0 "$UPGRADE_PID" 2>/dev/null || return 0
+    [ -z "$(upgrade_log_phase)" ] || return 1
+    read_upgrade_status
+    [ -z "$UPGRADE_STATUS_PHASE" ] || return 1
+
+    kill -STOP "$UPGRADE_PID" 2>/dev/null || return 0
+    while ! pid_is_stopped "$UPGRADE_PID"; do
+        if ! kill -0 "$UPGRADE_PID" 2>/dev/null; then
+            return 0
+        fi
+        tries=$((tries + 1))
+        if [ "$tries" -ge 100 ]; then
+            kill -CONT "$UPGRADE_PID" 2>/dev/null || true
+            return 1
+        fi
+        sleep 0.02
+    done
+
+    read_upgrade_status
+    if [ -n "$UPGRADE_STATUS_PHASE" ] || [ -n "$(upgrade_log_phase)" ]; then
+        kill -CONT "$UPGRADE_PID" 2>/dev/null || true
+        return 1
+    fi
+    kill -KILL "$UPGRADE_PID" 2>/dev/null || true
+    return 0
+}
+
 # spawn_upgrade_server BINARY
-# Launch `BINARY --upgrade` detached and wait for the successor to bind its
-# IPC socket. Sets UPGRADE_PID and UPGRADE_LOG. Returns 0 once the readiness
-# line appears, 1 if the watchdog expires or the process dies first.
+# Launch `BINARY --upgrade` detached and wait for the successor to take over
+# and serve. Sets UPGRADE_PID and UPGRADE_LOG. Returns
+#   0  the successor is ready;
+#   1  it did not start taking the sessions over within
+#      HOT_RELOAD_READY_TIMEOUT_SECS, or it died: the caller may try to stop
+#      it (stop_uncommitted_upgrade_server) and must look at the old server;
+#   2  it started taking them over but was still not serving after a further
+#      HOT_RELOAD_RESTORE_TIMEOUT_SECS: the caller must leave it running.
 spawn_upgrade_server() {
     local binary="$1"
     local elapsed=0
+    local phase=""
 
     # The successor inherits this file as its stdio and keeps that fd for its
     # whole life, so the log has to outlive the readiness check. An earlier
@@ -841,11 +1250,23 @@ spawn_upgrade_server() {
     # startup via rotate_if_oversized, and the --upgrade server mirrors its
     # tracing there too. So upgrade.log duplicates an already-bounded
     # stream — rotating it as well was evaluated and ruled a non-goal.
+    #
+    # It is truncated in place, as the user. A symlink or anything else that
+    # is not a plain file at the name is removed first: root following one
+    # here used to truncate its target and hand it to the user.
     UPGRADE_LOG="${STATE_DIR}/upgrade.log"
-    : > "${UPGRADE_LOG}" 2>/dev/null || UPGRADE_LOG=$(mktemp)
-    chmod 0600 "${UPGRADE_LOG}" 2>/dev/null || true
-    # The redirect is opened by the target user; chown so it can write.
-    chown "${TARGET_UID}:${TARGET_UID}" "${UPGRADE_LOG}" 2>/dev/null || true
+    if ! run_user_command sh -c '
+            umask 077
+            if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+                rm -f -- "$1" || exit 1
+            fi
+            : > "$1" && chmod 0600 "$1"
+        ' _ "${UPGRADE_LOG}" 2>/dev/null; then
+        UPGRADE_LOG="$(run_user_command mktemp 2>/dev/null || true)"
+        [ -n "$UPGRADE_LOG" ] || UPGRADE_LOG="/dev/null"
+    fi
+    # A status file left by the previous upgrade describes another process.
+    rm -f "${STATE_DIR}/upgrade-status" 2>/dev/null || true
 
     # Launch the upgrade server detached from sudo.
     #
@@ -864,24 +1285,52 @@ spawn_upgrade_server() {
         UPGRADE_PID=$!
     fi
 
-    # Wait for the new server to be fully ready. We check for "IPC server
-    # listening" (emitted after socket bind) rather than "session restoration
-    # complete" to ensure the new server is accepting connections before we
-    # declare success. Large live scrollback snapshots can make handoff
-    # restoration take much longer than 5 seconds, so use a longer watchdog.
+    # First wait for the successor to take the sessions over. Until it has,
+    # the old server still serves them and giving up is safe.
     while [ "$elapsed" -lt "$HOT_RELOAD_READY_TIMEOUT_SECS" ]; do
         sleep 1
         elapsed=$((elapsed + 1))
-        if grep -q "IPC server listening" "${UPGRADE_LOG}" 2>/dev/null; then
-            return 0
-        fi
+        phase="$(upgrade_successor_phase)"
+        [ -z "$phase" ] || break
         # Check if the upgrade process died
         if ! kill -0 "$UPGRADE_PID" 2>/dev/null; then
             return 1
         fi
     done
+    [ -n "$phase" ] || return 1
 
-    return 1
+    # It owns the sessions now. Restoring them takes as long as there are
+    # sessions and scrollback to rebuild, and an earlier revision that held
+    # this step to the watchdog above killed the successor — and with it every
+    # session — whenever restoration was slow or the readiness line was
+    # filtered out of the log. So this wait only decides what gets reported.
+    if [ "$phase" != "ready" ]; then
+        echo "  New server is taking over the terminal sessions; waiting for it to serve them..."
+    fi
+    wait_for_upgrade_ready "$HOT_RELOAD_RESTORE_TIMEOUT_SECS"
+}
+
+# read_recorded_client_pids FILE
+# Sets CLIENT_PIDS to the PIDs preinst recorded, as space-separated decimal
+# numbers. The file lives in the user's runtime directory, so it is read as
+# data and never trusted: a symlink or anything but a regular file is ignored,
+# only its first line is read, nothing in it is expanded, and every token that
+# is not a short run of digits is dropped. A number is kept even when its
+# process has exited: after a cold restart the clients are already gone and
+# the list is what says one has to be launched again. What may be signalled
+# is decided separately, by select_client_pids.
+read_recorded_client_pids() {
+    local file="$1" token=""
+    local -a tokens=() numbers=()
+
+    CLIENT_PIDS=""
+    [ -f "$file" ] && [ ! -L "$file" ] || return 0
+    { read -r -a tokens < "$file"; } 2>/dev/null || true
+    for token in "${tokens[@]}"; do
+        [[ "$token" =~ ^[0-9]{1,10}$ ]] || continue
+        numbers+=("$token")
+    done
+    CLIENT_PIDS="${numbers[*]}"
 }
 
 cleanup_upgrade_state() {
@@ -890,6 +1339,249 @@ cleanup_upgrade_state() {
     # writing to it. This glob only clears the mktemp logs left behind by
     # packages that predate the fixed-name log.
     rm -f "${STATE_DIR}"/upgrade-log.* 2>/dev/null || true
+}
+
+# set_state_paths DIR
+# Point every per-user state path at DIR.
+set_state_paths() {
+    STATE_DIR="$1"
+    SOCK="${STATE_DIR}/server.sock"
+    DEFER_COLD_RESTART_FLAG="${STATE_DIR}/update-defer-cold-restart"
+    RESTART_REQUIRED_FLAG="${STATE_DIR}/update-restart-required"
+    SERVER_RUNTIME_GENERATION_FILE="${STATE_DIR}/server-runtime-generation"
+}
+
+# upgrade_running_server
+# The `configure` path for a server that is already running: hot-reload it when
+# its binary or runtime contract changed, fall back to a consented cold restart
+# when the handoff fails, then relaunch the clients recorded by preinst. Reads
+# the paths and scan results `configure` set up and leaves its outcome in
+# SERVER_READY, SERVER_COLD_RESTARTED, SERVER_RESTART_DEFERRED and
+# SERVER_STILL_RESTORING. Kept above
+# the SERVER_RUNTIME_GENERATION assignment so
+# tests/install/postinst-regressions.sh can drive it against fixtures.
+upgrade_running_server() {
+    UPGRADE_BIN="$SERVER_BIN_PATH"
+    SERVER_READY=1
+    SERVER_COLD_RESTARTED=0
+    SERVER_RESTART_DEFERRED=0
+    SERVER_STILL_RESTORING=0
+
+    # Compare the newly installed binary against the running one.
+    # /proc/PID/exe still points to the old (deleted) binary on disk;
+    # the kernel keeps it readable until the process exits.
+    SERVER_PID="$(pgrep -u "$TARGET_UID" -f "$SERVER_BIN_PATH" | sort -n | head -1)"
+
+    SERVER_BINARY_CHANGED=0
+    if binary_changed "$SERVER_PID" "$UPGRADE_BIN"; then
+        SERVER_BINARY_CHANGED=1
+    fi
+
+    SERVER_RUNTIME_CHANGED=0
+    if server_runtime_generation_changed; then
+        SERVER_RUNTIME_CHANGED=1
+    fi
+
+    if [ "$SERVER_BINARY_CHANGED" = "0" ] && [ "$SERVER_RUNTIME_CHANGED" = "0" ]; then
+        echo ""
+        echo "  Server binary and runtime unchanged — skipping server restart."
+    else
+        # Server binary or runtime changed — launch hot-reload in background.
+        # The --upgrade process takes over from the old server (receives
+        # PTY fds, starts serving). We run it in the background because
+        # it continues running as the new server after handoff.
+        echo ""
+        if [ "$SERVER_BINARY_CHANGED" = "1" ] && [ "$SERVER_RUNTIME_CHANGED" = "1" ]; then
+            echo "${APP_DISPLAY_NAME} server runtime and binary changed. Starting hot-reload..."
+        elif [ "$SERVER_BINARY_CHANGED" = "1" ]; then
+            echo "${APP_DISPLAY_NAME} server binary changed. Starting hot-reload..."
+        else
+            echo "${APP_DISPLAY_NAME} server runtime changed. Starting hot-reload..."
+        fi
+        PREDECESSOR_RETIRED=0
+        UPGRADE_RESULT=0
+        spawn_upgrade_server "$UPGRADE_BIN" || UPGRADE_RESULT=$?
+        case "$UPGRADE_RESULT" in
+            0|2)
+                ;;
+            *)
+                # Not taking over, or dead. Stop it — unless the handoff
+                # began at the last moment. Then it was left alone, and it
+                # gets the time any other such successor gets before
+                # anything is said about it.
+                if stop_uncommitted_upgrade_server; then
+                    UPGRADE_RESULT=1
+                else
+                    UPGRADE_RESULT=0
+                    wait_for_upgrade_ready "$HOT_RELOAD_RESTORE_TIMEOUT_SECS" || UPGRADE_RESULT=$?
+                fi
+                ;;
+        esac
+
+        # Once the handoff has committed, the successor owns every session
+        # and the old server has been told to exit. That is all retiring the
+        # old server depends on, whether or not the successor serves yet.
+        # Before the ACK the old server still owns them, so a successor that
+        # only got as far as `committing` retires nothing.
+        HANDOFF_COMMITTED=0
+        if [ "$UPGRADE_RESULT" != "1" ] && upgrade_handoff_committed; then
+            HANDOFF_COMMITTED=1
+            if [ "$PREDECESSOR_RETIRED" = "0" ] && [ "$SERVER_PROCESS_SCAN_OK" = "1" ]; then
+                # A conforming predecessor exits cleanly after the ACK.
+                # Older processes can wedge during runtime teardown after
+                # logging `scribe-server stopped`; the bounded identity
+                # wait retires those without touching the successor or
+                # the handed-off PTY children.
+                retire_predecessor 50
+                if [ "$UPGRADE_RESULT" = "2" ]; then
+                    # The old server may be what the successor was waiting
+                    # on. Look once more before calling the upgrade degraded:
+                    # a successor that is ready now gets its clients back.
+                    UPGRADE_RESULT=0
+                    wait_for_upgrade_ready "$HOT_RELOAD_READY_TIMEOUT_SECS" || UPGRADE_RESULT=$?
+                fi
+            fi
+        fi
+
+        if [ "$UPGRADE_RESULT" != "1" ]; then
+            if [ "$HANDOFF_COMMITTED" = "1" ]; then
+                record_server_runtime_generation
+                # The in-app updater asks for a failed handoff to be deferred
+                # by leaving this flag, and removes it when dpkg returns. But
+                # the updater is the old server, which exits on the ACK,
+                # usually before dpkg is done: the flag then outlived every
+                # successful in-app update, and a later install from a
+                # terminal whose handoff failed was deferred silently, to an
+                # update prompt nobody was showing.
+                rm -f "${DEFER_COLD_RESTART_FLAG}" 2>/dev/null || true
+            fi
+
+            if [ "$UPGRADE_RESULT" = "0" ]; then
+                echo "  ✓ ${APP_DISPLAY_NAME} server hot-reloaded successfully."
+                echo "    All terminal sessions have been preserved."
+            else
+                # Never stop this successor and never cold-restart over it:
+                # either closes every session, and it may still finish.
+                SERVER_READY=0
+                SERVER_STILL_RESTORING=1
+                echo ""
+                if [ "$HANDOFF_COMMITTED" = "1" ]; then
+                    echo "  ⚠  ${APP_DISPLAY_NAME} server took over every terminal session but has not"
+                    echo "     finished restoring them. It was left running (PID ${UPGRADE_PID});"
+                else
+                    echo "  ⚠  ${APP_DISPLAY_NAME} server began taking over the terminal sessions and has"
+                    echo "     not finished. It was left running (PID ${UPGRADE_PID});"
+                fi
+                echo "     stopping or restarting it now would close every session."
+                echo "     Windows reconnect by themselves once it is ready. If they do not,"
+                echo "     read ${UPGRADE_LOG} before restarting anything."
+            fi
+        else
+            # Handoff failed (likely version mismatch) and the successor is
+            # stopped. Cold restart is mandatory — the new binary can't take
+            # over the old server's state.
+            ORIGINAL_SERVER_ALIVE=0
+            if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+                ORIGINAL_SERVER_ALIVE=1
+            fi
+
+            echo ""
+            if [ "$ORIGINAL_SERVER_ALIVE" = "1" ]; then
+                echo "  ⚠  Hot-reload failed — a cold restart is required."
+                echo "     This will CLOSE all open terminal sessions."
+            else
+                echo "  ⚠  Hot-reload could not contact the previous server."
+                echo "     Starting the new version with a cold restart."
+            fi
+            echo ""
+
+            if [ "$ORIGINAL_SERVER_ALIVE" = "1" ] && [ -f "$DEFER_COLD_RESTART_FLAG" ]; then
+                write_user_state_file "${RESTART_REQUIRED_FLAG}" || true
+                rm -f "${DEFER_COLD_RESTART_FLAG}" 2>/dev/null || true
+                SERVER_RESTART_DEFERRED=1
+                WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="cold restart was deferred with an old server active."
+                echo "  Restart deferred — continue from the ${APP_DISPLAY_NAME} update prompt when ready."
+            else
+                # Prompt only when the previous server is still alive and
+                # a cold restart would terminate any open sessions it owns.
+                if [ "$ORIGINAL_SERVER_ALIVE" = "1" ] && [ -e /dev/tty ]; then
+                    printf "  Save your work, then press Enter to restart... "
+                    read -r _ < /dev/tty 2>/dev/null || true
+                fi
+
+                if cold_restart_server; then
+                    SERVER_COLD_RESTARTED=1
+                    # Whoever left the defer flag is gone with the old server.
+                    rm -f "${DEFER_COLD_RESTART_FLAG}" 2>/dev/null || true
+                    if [ "$SERVER_PROCESS_SCAN_OK" = "1" ]; then
+                        if wait_for_server_process_records_exit \
+                            50 "${ORIGINAL_SERVER_RECORDS[@]}"; then
+                            WORKSPACE_NOTES_CLEANUP_SAFE=1
+                        else
+                            WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="a captured old server process remained after cold restart."
+                        fi
+                    fi
+                    record_server_runtime_generation
+                    echo ""
+                    echo "  ✓ Scribe server restarted with new version."
+                else
+                    echo ""
+                    echo "  ✗ Scribe server restart failed."
+                    echo "    Run 'systemctl --user status ${SERVICE_NAME}' for details."
+                    SERVER_READY=0
+                    WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="server restart failed."
+                fi
+            fi
+        fi
+    fi
+
+    # Relaunch client only if the binary changed.
+    CLIENT_PIDS_FILE="${STATE_DIR}/upgrade-client-pids"
+    read_recorded_client_pids "$CLIENT_PIDS_FILE"
+    if [ "$SERVER_STILL_RESTORING" = "1" ] && [ -n "$CLIENT_PIDS" ]; then
+        echo "  Skipping client relaunch until the server finishes restoring sessions."
+    elif [ "$SERVER_RESTART_DEFERRED" = "1" ] && [ -n "$CLIENT_PIDS" ]; then
+        echo "  Skipping client relaunch until the deferred cold restart is approved."
+    elif [ "$CLIENT_VULKAN_READY" != "1" ] && [ -n "$CLIENT_PIDS" ]; then
+        echo "  Skipping client relaunch because the Vulkan probe failed."
+    elif [ "$SERVER_READY" = "1" ] && [ -n "$CLIENT_PIDS" ]; then
+        # Pick first PID for hash comparison (all instances run the same binary).
+        FIRST_CLIENT_PID="${CLIENT_PIDS%% *}"
+        if [ "$SERVER_COLD_RESTARTED" = "1" ] || \
+            binary_changed "$FIRST_CLIENT_PID" "$CLIENT_BIN_PATH"; then
+            echo "  Relaunching client..."
+            # Kill old client instances. If the server also changed, old
+            # clients may already be exiting via ServerDisconnected — the
+            # kill is harmless in that case. After a cold server restart,
+            # the previously running client has already exited, so we
+            # must relaunch even when its binary is unchanged.
+            #
+            # Wait for the old processes to actually exit before
+            # launching the replacement. If a fresh client connects
+            # while the server still marks the old window as connected,
+            # the server assigns a brand-new window ID and the client
+            # falls back to cold-restore replay, which duplicates the
+            # old layout instead of reattaching.
+            #
+            # Multi-window note: we launch exactly ONE client here.
+            # The server's Welcome message includes an `other_windows`
+            # list of all remaining unconnected windows, and the client
+            # automatically spawns a separate process (with --window-id)
+            # for each of them.
+            if stop_client_processes $CLIENT_PIDS; then
+                launch_user_binary "$CLIENT_BIN_PATH"
+            else
+                echo "  Skipping client relaunch because an existing client is still running."
+            fi
+        else
+            echo "  Client binary unchanged — skipping restart."
+        fi
+    elif [ "$SERVER_READY" != "1" ] && [ -n "$CLIENT_PIDS" ]; then
+        echo "  Skipping client restart because the server restart failed."
+    fi
+
+    cleanup_upgrade_state
+    echo ""
 }
 
 SERVER_RUNTIME_GENERATION="$(compute_server_runtime_generation)"
@@ -907,11 +1599,7 @@ case "$1" in
     configure)
         TARGET_UID="${PRIVILEGED_USER_UID:-$(id -u)}"
         XDG_DIR="/run/user/${TARGET_UID}"
-        STATE_DIR="/run/user/${TARGET_UID}/${APP_SLUG}"
-        SOCK="${STATE_DIR}/server.sock"
-        DEFER_COLD_RESTART_FLAG="${STATE_DIR}/update-defer-cold-restart"
-        RESTART_REQUIRED_FLAG="${STATE_DIR}/update-restart-required"
-        SERVER_RUNTIME_GENERATION_FILE="${STATE_DIR}/server-runtime-generation"
+        set_state_paths "/run/user/${TARGET_UID}/${APP_SLUG}"
         WORKSPACE_NOTES_CLEANUP_SAFE=0
         WORKSPACE_NOTES_CLEANUP_TARGET_KNOWN=1
         WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="server lifecycle did not establish a safe cleanup point."
@@ -920,11 +1608,20 @@ case "$1" in
         fi
 
         diagnose_beads_cli
-        ensure_state_dir
+        if ! ensure_state_dir && { [ -e "$STATE_DIR" ] || [ -L "$STATE_DIR" ]; }; then
+            # Not a directory of the user's own: a symlink, or someone else's.
+            # Root keeps out of it entirely. An empty private directory
+            # stands in, so the running server is not found there and is left
+            # alone; nothing below can then follow that path as root.
+            echo "  ⚠ ${STATE_DIR} is not a directory owned by the target user."
+            echo "    Leaving the running ${APP_DISPLAY_NAME} server untouched; remove it and reinstall."
+            UNSAFE_STATE_DIR_STAND_IN="$(mktemp -d)"
+            set_state_paths "$UNSAFE_STATE_DIR_STAND_IN"
+        fi
         probe_client_vulkan || true
         CONFIG_HOME="$(user_config_home || true)"
         if [ -n "$CONFIG_HOME" ]; then
-            migrate_prompt_bar_config "${CONFIG_HOME}/${APP_SLUG}/config.toml" || true
+            migrate_prompt_bar_config_as_user "${CONFIG_HOME}/${APP_SLUG}/config.toml" || true
         fi
         run_user_systemctl daemon-reload || true
         refresh_service_enablement || true
@@ -953,176 +1650,7 @@ case "$1" in
         fi
 
         if [ "$SERVER_RUNNING" = "1" ]; then
-            UPGRADE_BIN="$SERVER_BIN_PATH"
-            SERVER_READY=1
-            SERVER_COLD_RESTARTED=0
-            SERVER_RESTART_DEFERRED=0
-
-            # Compare the newly installed binary against the running one.
-            # /proc/PID/exe still points to the old (deleted) binary on disk;
-            # the kernel keeps it readable until the process exits.
-            SERVER_PID="$(pgrep -u "$TARGET_UID" -f "$SERVER_BIN_PATH" | sort -n | head -1)"
-
-            SERVER_BINARY_CHANGED=0
-            if binary_changed "$SERVER_PID" "$UPGRADE_BIN"; then
-                SERVER_BINARY_CHANGED=1
-            fi
-
-            SERVER_RUNTIME_CHANGED=0
-            if server_runtime_generation_changed; then
-                SERVER_RUNTIME_CHANGED=1
-            fi
-
-            if [ "$SERVER_BINARY_CHANGED" = "0" ] && [ "$SERVER_RUNTIME_CHANGED" = "0" ]; then
-                echo ""
-                echo "  Server binary and runtime unchanged — skipping server restart."
-            else
-                # Server binary or runtime changed — launch hot-reload in background.
-                # The --upgrade process takes over from the old server (receives
-                # PTY fds, starts serving). We run it in the background because
-                # it continues running as the new server after handoff.
-                echo ""
-                if [ "$SERVER_BINARY_CHANGED" = "1" ] && [ "$SERVER_RUNTIME_CHANGED" = "1" ]; then
-                    echo "${APP_DISPLAY_NAME} server runtime and binary changed. Starting hot-reload..."
-                elif [ "$SERVER_BINARY_CHANGED" = "1" ]; then
-                    echo "${APP_DISPLAY_NAME} server binary changed. Starting hot-reload..."
-                else
-                    echo "${APP_DISPLAY_NAME} server runtime changed. Starting hot-reload..."
-                fi
-                UPGRADE_OK=0
-                if spawn_upgrade_server "$UPGRADE_BIN"; then
-                    UPGRADE_OK=1
-                fi
-
-                if [ "$UPGRADE_OK" = "1" ]; then
-                    record_server_runtime_generation
-                    if [ "$SERVER_PROCESS_SCAN_OK" = "1" ]; then
-                        # Mark a systemd-owned predecessor as intentionally
-                        # stopped before the exact process-identity wait falls
-                        # back to TERM/KILL. KillMode=process preserves every
-                        # handed-off PTY child, and a detached predecessor makes
-                        # this stop a no-op.
-                        run_user_systemctl stop "$SERVICE_NAME" || true
-                        if wait_for_server_process_records_exit \
-                            50 "${ORIGINAL_SERVER_RECORDS[@]}"; then
-                            WORKSPACE_NOTES_CLEANUP_SAFE=1
-                        else
-                            WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="a captured old server process did not exit after hot handoff."
-                        fi
-                    fi
-                    echo "  ✓ ${APP_DISPLAY_NAME} server hot-reloaded successfully."
-                    echo "    All terminal sessions have been preserved."
-
-                    # A conforming predecessor exits cleanly after the ACK.
-                    # Older processes can wedge during runtime teardown after
-                    # logging `scribe-server stopped`; the bounded identity
-                    # wait above retires those without touching the successor or
-                    # the handed-off PTY children.
-                else
-                    # Handoff failed (likely version mismatch). Cold restart
-                    # is mandatory — the new binary can't take over the old
-                    # server's state.
-                    kill "$UPGRADE_PID" 2>/dev/null || true
-                    ORIGINAL_SERVER_ALIVE=0
-                    if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
-                        ORIGINAL_SERVER_ALIVE=1
-                    fi
-
-                    echo ""
-                    if [ "$ORIGINAL_SERVER_ALIVE" = "1" ]; then
-                        echo "  ⚠  Hot-reload failed — a cold restart is required."
-                        echo "     This will CLOSE all open terminal sessions."
-                    else
-                        echo "  ⚠  Hot-reload could not contact the previous server."
-                        echo "     Starting the new version with a cold restart."
-                    fi
-                    echo ""
-
-                    if [ "$ORIGINAL_SERVER_ALIVE" = "1" ] && [ -f "$DEFER_COLD_RESTART_FLAG" ]; then
-                        printf '' > "${RESTART_REQUIRED_FLAG}" 2>/dev/null || true
-                        chmod 0600 "${RESTART_REQUIRED_FLAG}" 2>/dev/null || true
-                        chown "${TARGET_UID}:${TARGET_UID}" "${RESTART_REQUIRED_FLAG}" 2>/dev/null || true
-                        rm -f "${DEFER_COLD_RESTART_FLAG}" 2>/dev/null || true
-                        SERVER_RESTART_DEFERRED=1
-                        WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="cold restart was deferred with an old server active."
-                        echo "  Restart deferred — continue from the ${APP_DISPLAY_NAME} update prompt when ready."
-                    else
-                        # Prompt only when the previous server is still alive and
-                        # a cold restart would terminate any open sessions it owns.
-                        if [ "$ORIGINAL_SERVER_ALIVE" = "1" ] && [ -e /dev/tty ]; then
-                            printf "  Save your work, then press Enter to restart... "
-                            read -r _ < /dev/tty 2>/dev/null || true
-                        fi
-
-                        if cold_restart_server; then
-                            SERVER_COLD_RESTARTED=1
-                            if [ "$SERVER_PROCESS_SCAN_OK" = "1" ]; then
-                                if wait_for_server_process_records_exit \
-                                    50 "${ORIGINAL_SERVER_RECORDS[@]}"; then
-                                    WORKSPACE_NOTES_CLEANUP_SAFE=1
-                                else
-                                    WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="a captured old server process remained after cold restart."
-                                fi
-                            fi
-                            record_server_runtime_generation
-                            echo ""
-                            echo "  ✓ Scribe server restarted with new version."
-                        else
-                            echo ""
-                            echo "  ✗ Scribe server restart failed."
-                            echo "    Run 'systemctl --user status ${SERVICE_NAME}' for details."
-                            SERVER_READY=0
-                            WORKSPACE_NOTES_CLEANUP_BLOCK_REASON="server restart failed."
-                        fi
-                    fi
-                fi
-            fi
-
-            # Relaunch client only if the binary changed.
-            CLIENT_PIDS_FILE="${STATE_DIR}/upgrade-client-pids"
-            CLIENT_PIDS=$(cat "${CLIENT_PIDS_FILE}" 2>/dev/null || true)
-            if [ "$SERVER_RESTART_DEFERRED" = "1" ] && [ -n "$CLIENT_PIDS" ]; then
-                echo "  Skipping client relaunch until the deferred cold restart is approved."
-            elif [ "$CLIENT_VULKAN_READY" != "1" ] && [ -n "$CLIENT_PIDS" ]; then
-                echo "  Skipping client relaunch because the Vulkan probe failed."
-            elif [ "$SERVER_READY" = "1" ] && [ -n "$CLIENT_PIDS" ]; then
-                # Pick first PID for hash comparison (all instances run the same binary).
-                FIRST_CLIENT_PID="${CLIENT_PIDS%% *}"
-                if [ "$SERVER_COLD_RESTARTED" = "1" ] || \
-                    binary_changed "$FIRST_CLIENT_PID" "$CLIENT_BIN_PATH"; then
-                    echo "  Relaunching client..."
-                    # Kill old client instances. If the server also changed, old
-                    # clients may already be exiting via ServerDisconnected — the
-                    # kill is harmless in that case. After a cold server restart,
-                    # the previously running client has already exited, so we
-                    # must relaunch even when its binary is unchanged.
-                    #
-                    # Wait for the old processes to actually exit before
-                    # launching the replacement. If a fresh client connects
-                    # while the server still marks the old window as connected,
-                    # the server assigns a brand-new window ID and the client
-                    # falls back to cold-restore replay, which duplicates the
-                    # old layout instead of reattaching.
-                    #
-                    # Multi-window note: we launch exactly ONE client here.
-                    # The server's Welcome message includes an `other_windows`
-                    # list of all remaining unconnected windows, and the client
-                    # automatically spawns a separate process (with --window-id)
-                    # for each of them.
-                    if stop_client_processes $CLIENT_PIDS; then
-                        launch_user_binary "$CLIENT_BIN_PATH"
-                    else
-                        echo "  Skipping client relaunch because an existing client is still running."
-                    fi
-                else
-                    echo "  Client binary unchanged — skipping restart."
-                fi
-            elif [ "$SERVER_READY" != "1" ] && [ -n "$CLIENT_PIDS" ]; then
-                echo "  Skipping client restart because the server restart failed."
-            fi
-
-            cleanup_upgrade_state
-            echo ""
+            upgrade_running_server
         else
             # Fresh install: clean up any stale socket and start the service
             rm -f "$SOCK" 2>/dev/null || true
@@ -1210,34 +1738,16 @@ case "$1" in
             fi
         fi
 
-        # ── Pi AI extension setup (both fresh and upgrade) ───────────────
-        # Unlike Claude/Codex above, this does not require a pre-existing
-        # ~/.pi directory: a fresh enabled install creates Pi's extension
-        # directory itself, ready for Pi's global auto-discovery whenever the
-        # user installs Pi. It is gated on the user's own
-        # terminal.pi_integration setting (default enabled) rather than an
-        # existing-tool probe.
-        SETUP_SCRIPT="${SHARE_DIR}/setup-pi-extension.sh"
-        if [ "$AUTO_SETUP_HOOKS" = "1" ] && [ -x "$SETUP_SCRIPT" ]; then
-            if ! ai_setup_target_known; then
-                echo "  Deferring Pi extension setup until Scribe starts as the target user."
-            else
-                TARGET_HOME=$(eval echo "~$(id -un "$TARGET_UID")" 2>/dev/null) || true
-                PI_CONFIG_PATH="$(user_config_home || true)/${APP_SLUG}/config.toml"
+        # The Pi extension is not installed here. The client installs and
+        # repairs it as the real user at every packaged start
+        # (hook_setup::repair_pi_extension_if_enabled), from the same
+        # setup-pi-extension.sh and with the config loader's own reading of
+        # terminal.pi_integration, so a second copy of that decision in this
+        # root-run script could only drift from it.
 
-                if [ -n "$TARGET_HOME" ] && pi_integration_enabled "$PI_CONFIG_PATH"; then
-                    echo "  Setting up Pi AI integration extension..."
-                    if [ -n "$PRIVILEGED_USER_UID" ]; then
-                        sudo -u "#${PRIVILEGED_USER_UID}" \
-                            HOME="$TARGET_HOME" \
-                            "$SETUP_SCRIPT" --extension-source "$SHARE_DIR" 2>&1 | sed 's/^/  /'
-                    else
-                        "$SETUP_SCRIPT" --extension-source "$SHARE_DIR" 2>&1 | sed 's/^/  /'
-                    fi
-                fi
-            fi
+        if [ -n "${UNSAFE_STATE_DIR_STAND_IN:-}" ]; then
+            rmdir "$UNSAFE_STATE_DIR_STAND_IN" 2>/dev/null || true
         fi
-
         ;;
 esac
 

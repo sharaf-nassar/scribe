@@ -1,5 +1,7 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe visual e2e container (use just e2e-visual-tab-mirror)." >&2; exit 99; }
+# e2e-timeout: 120
+# e2e-env: SCRIBE_SHARED_PANE=1
 # Scripted E2E: a tab's hover magnifier opens a mirror window that repaints
 # with the tab, takes keystrokes for the same session, starts kept on top, and
 # lets its chrome switch release that.

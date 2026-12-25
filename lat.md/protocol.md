@@ -2,6 +2,18 @@
 
 The IPC protocol defines all messages exchanged between the server and its clients over a Unix domain socket.
 
+## Source Layout
+
+`crates/scribe-common/src/protocol.rs` holds both message enums, the handshake constructors and the small types they share. Topic payloads and their logic live in private child modules.
+
+Each child module is re-exported, so every `scribe_common::protocol::X` path is unchanged.
+
+- `protocol/beads.rs`: Beads board, detail, write and epic-graph payloads.
+- `protocol/ci.rs`: CI run-bar payloads and the shown-head retention rule, with its tests.
+- `protocol/tree.rs`: the wire workspace and pane trees and the in-tree workspace moves, with their tests.
+- `protocol/remote.rs`: Tailscale and LAN peer, refusal and trust payloads.
+- `protocol/tests.rs` and `protocol/tests/*.rs`: the wire-shape tests, one file per topic.
+
 ## Transport
 
 Messages use length-prefixed MessagePack encoding defined in [[crates/scribe-common/src/framing.rs#read_message]].
@@ -15,6 +27,16 @@ Each frame is a 4-byte big-endian u32 payload length followed by the MessagePack
 The maximum payload size is 64 MiB; reattach payloads ride on the far denser zstd-compressed ANSI `SessionReplay` encoding, so routine attach traffic stays well below the cap.
 
 Once the declared payload has been read in full, a MessagePack decode failure affects only that frame: the server discards it and reads the next prefix. Header/body I/O failures and oversized lengths close the connection because framing synchronization is not guaranteed. Mandatory remote preambles remain fail-closed before authorization. See [[server#Server#Startup#Frame Error Policy]].
+
+#### Undecodable frames keep the stream aligned
+
+[[crates/scribe-common/src/framing.rs#read_frame]] is the one place that says which read failures a long-lived reader may survive.
+
+A payload that was consumed whole and did not decode comes back as `Ok(Frame::Undecodable)`, because the next read starts at the next frame. Everything returned as `Err` (a header or body I/O failure, an oversized length) is unrecoverable, because the declared frame may be only partly consumed. [[crates/scribe-common/src/framing.rs#read_message]] wraps it for one-shot callers and still reports the undecodable case as `ScribeError::Deserialization`.
+
+[[crates/scribe-common/src/framing.rs#Undecodable]] also says whether the payload's `type` tag names a message the reader's enum has no variant for (`unknown_type`). The tag is offered to the enum's own derived decoder with nothing else in the message, and serde's typed unknown-variant hook answers, so there is no variant table to drift and no error text to match. A reader that pairs replies with requests needs the distinction: a message it has no name for cannot be an answer it is waiting on, while a known message with an unreadable body could be.
+
+What to do with the frame is the reader's policy. The server skips every undecodable frame ([[server#Server#Startup#Frame Error Policy]]); the client skips only a message type it has no name for, on the local socket ([[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]). The four `read_frame` tests in [[crates/scribe-common/src/framing.rs]] pin the alignment, the classification, the unchanged `read_message` contract, and that a cut or oversized frame is an error rather than an undecodable frame.
 
 ### Socket Path
 
@@ -53,7 +75,7 @@ Five additive exchanges connect a one-shot caller to the long-lived GPUI client 
 
 `ServerMessage::AgentPromptDismiss { prompt_id }` withdraws a prompt that can no longer be answered. It is broadcast to every capable local window rather than tracked per window, so a client ignores an id it never showed; the receiving client drops a parked prompt or closes the displayed dialog without sending a decision.
 
-`ServerMessage::AgentActivity { session_id, active }` carries server-owned lease edges for tab visibility. `ServerMessage::RunActionCorrelated` carries an action and correlation id; after foreground execution the target client sends `ClientMessage::ActionCompleted` with `Completed` or `Failed` plus an optional created session id. Existing `RunAction` and `ActionDispatched` semantics remain unchanged.
+`ServerMessage::AgentActivity { session_id, active }` carries server-owned lease edges for tab visibility; the active edge of a lease still held is sent again after each `SessionList`, so a reconnected window does not wait for the next one ([[server#Server#Agent API#Activity leases]]). `ServerMessage::RunActionCorrelated` carries an action and correlation id; after foreground execution the target client sends `ClientMessage::ActionCompleted` with `Completed` or `Failed` plus an optional created session id. Existing `RunAction` and `ActionDispatched` semantics remain unchanged.
 
 ### Negotiation and compatibility
 
@@ -75,9 +97,9 @@ Messages sent from the UI client to the server, defined in [[crates/scribe-commo
 
 Its `ai_launch: Option<AiLaunchSpec>` carries provider, `New`/`Resume` mode, and optional conversation id. The field defaults to `None` when absent. AI creates send it with `command: None`; the server builds the host-shell command. Custom launches keep using `command` with `ai_launch: None`.
 
-`CloseSession` terminates a session. `CloseWindow` closes all sessions in a window and is acknowledged with `WindowClosed` before the client exits. The client also uses `CloseWindow` when a session exit leaves the window with no panes so the empty window is removed from persisted state before it exits. `QuitAll` broadcasts a shutdown request to every connected client, including the sender.
+`CloseSession` terminates a session. `CloseWindow` closes all sessions in a window and is acknowledged with `WindowClosed` before the client exits. The client also uses `CloseWindow` when a session exit leaves the window with no panes so the empty window is removed from persisted state before it exits. `QuitAll` broadcasts a shutdown request to every connected client of this machine, including the sender. A remote desktop is not asked to exit with it ([[server#Remote Control#Sharing#When the owning machine's view goes]]).
 
-`resume_program: Option<ResumeProgram>` replays a program's own resume command (OSC 7577): an argv and an optional directory. It is additive and omitted when absent. The server runs it only under `terminal.program_resume` and ignores every other launch field beside it; see [[server#Server#Program Resume#Running a resume command]].
+`resume_program: Option<ResumeProgram>` replays a program's own resume command (OSC 7577): an argv and an optional directory. It is additive and omitted when absent. The server runs it only under `terminal.program_resume` and ignores every other launch field beside it; see [[server#Server#Program Resume#Running a resume command]]. From a remote peer it is refused and the pane starts a plain shell.
 
 #### Structured AI launch survives MessagePack
 
@@ -121,9 +143,13 @@ The client chunks large pastes into multiple `KeyInput` messages to fit the 4 Ki
 
 `CreateWorkspace` creates a new workspace with the next accent color. `ReportWorkspaceTree` sends the client's current split layout to the server for persistence.
 
-The reported tree's [[crates/scribe-common/src/protocol.rs#WorkspaceTreeNode]] `Leaf` carries per-workspace tab ordering (`session_ids`), per-tab pane layouts (`pane_trees`), and the per-workspace active tab index (`active_tab_index`). Accent colors and names still travel separately in `WorkspaceListEntry` / `WorkspaceNamed`. The active tab index is `#[serde(default)]` so a pre-active-tab-aware handoff envelope degrades to 0 (last-active-tab is then re-asserted on the next client report).
+The reported tree's [[crates/scribe-common/src/protocol/tree.rs#WorkspaceTreeNode]] `Leaf` carries per-workspace tab ordering (`session_ids`), per-tab pane layouts (`pane_trees`), and the per-workspace active tab index (`active_tab_index`). Accent colors and names still travel separately in `WorkspaceListEntry` / `WorkspaceNamed`. The active tab index is `#[serde(default)]` so a pre-active-tab-aware handoff envelope degrades to 0 (last-active-tab is then re-asserted on the next client report).
 
-`WorkspaceTreeNode` also owns pure operations shared by later client and server callers: `extract_workspace` and `insert_workspace_at_edge` re-equalize split ratios by descendant leaf count, while `swap_workspaces` exchanges leaves without changing any ratio or tree shape. [[crates/scribe-common/src/protocol.rs#workspace_tree_contains]] is the shared any-match existence walk — unlike the first-match `workspace_tree_leaf`, a duplicate leaf cannot blind it — and the server's tab-subtree traversals descend by it rather than a private finder of their own. [[crates/scribe-common/src/protocol.rs#active_tab_index_after_departure]] applies the same per-region departure selection after a client tab exit/re-file, a client layout-model tab removal ([[crates/scribe-client/src/workspace_layout.rs#WindowLayout#remove_tab]]), or a server tab-subtree removal: it preserves a valid shown tab by identity, otherwise selects the departed slot (successor then predecessor), and clamps malformed reported active indices to that surviving slot. Extracting the sole leaf returns the typed `WorkspaceTreeError::SoleWorkspace` refusal.
+`WorkspaceTreeNode` also owns pure operations shared by later client and server callers: `extract_workspace` and `insert_workspace_at_edge` re-equalize split ratios by descendant leaf count, while `swap_workspaces` exchanges leaves without changing any ratio or tree shape. [[crates/scribe-common/src/protocol/tree.rs#workspace_tree_contains]] is the shared any-match existence walk — unlike the first-match `workspace_tree_leaf`, a duplicate leaf cannot blind it — and the server's tab-subtree traversals descend by it rather than a private finder of their own. [[crates/scribe-common/src/protocol/tree.rs#active_tab_index_after_departure]] applies the same per-region departure selection after a client tab exit/re-file or a server tab-subtree removal: it preserves a valid shown tab by identity, otherwise selects the departed slot (successor then predecessor), and clamps malformed reported active indices to that surviving slot. Extracting the sole leaf returns the typed `WorkspaceTreeError::SoleWorkspace` refusal.
+
+The leaf's tab conventions are written once, as inherent methods in [[crates/scribe-common/src/workspace_tree.rs]], so no walker on either side of the socket restates them. The wire shape is untouched: the types and their serde stay in `protocol/tree.rs`, re-exported from `scribe_common::protocol`.
+
+A [[crates/scribe-common/src/workspace_tree.rs#WorkspaceLeaf]] view yields its tabs as [[crates/scribe-common/src/workspace_tree.rs#WireTab]]s, which hides that `pane_trees` may be shorter than `session_ids`, and reads the active tab with an out-of-range index clamped. [[crates/scribe-common/src/workspace_tree.rs#WorkspaceLeafMut]] takes and inserts a tab while keeping the two lists parallel and the active index maintained; a taken tab names every session that moves with it once, the tab's own first when its tree does not name it. [[crates/scribe-common/src/workspace_tree.rs#PaneTreeNode#into_stored]] is the rule that a single-pane tab is stored as `None`. [[crates/scribe-common/src/workspace_tree.rs#PaneTreeNode#fold]] and [[crates/scribe-common/src/workspace_tree.rs#WorkspaceTreeNode#fold]] own the collapse of a split with one surviving side, for a pruned wire tree and for a lowering to another type alike. A workspace id can name several leaves: `leaf` and `leaf_mut` are first-match, and an any-match question walks `leaves`. The client's reconnect pruning and adoption (`pane_shell.rs`), the server's tab moves and tab lookups (`workspace_manager.rs`) and the mobile picker's layout (`ipc_server/session_layout.rs`) all go through these.
 
 ### Workspace transfer
 
@@ -182,13 +208,17 @@ Window automation messages let the CLI inspect windows and ask a connected clien
 
 `ListWindows` returns every connected window with its ID, session count, and connection status, plus the feature-013 workspace names and remote-controller identity per window ([[protocol#Remote Protocol#Window Context Fields]]). A local CLI sends it as a one-shot pre-`Hello` request, so enumeration never registers an ephemeral window. Remote pre-`Hello` rules remain unchanged.
 
-`DispatchAction` carries an [[crates/scribe-common/src/protocol.rs#AutomationAction]] value such as settings, find, new tab, split, close, new window, profile switch, or focus session. A local pre-`Hello` CLI request may name any connected target; when omitted, dispatch succeeds only if exactly one window is connected. It receives `ActionDispatched` or a typed `Error` and registers no window. A post-`Hello` client remains restricted to its own window, and remote pre-`Hello` dispatch remains refused.
+`DispatchAction` carries an [[crates/scribe-common/src/protocol.rs#AutomationAction]] value such as settings, find, new tab, split, close, new window, profile switch, or focus session. A local pre-`Hello` CLI request may name any connected target; when omitted, dispatch succeeds only if exactly one window is connected. It receives `ActionDispatched` or a typed `Error` and registers no window. A post-`Hello` client remains restricted to its own window and must still belong to it: its controller, or any participant of a shared window, which is how a guest offers an action to the window's owner. A connection that lost the window to a takeover gets an `Error` and the action is not forwarded. Remote pre-`Hello` dispatch remains refused.
 
 ### Connection
 
 `Hello` is the first message sent, carrying an optional window ID plus additive capability fields such as `clipboard_gating`, `agent_api`, the workspace and tab transfer bits, and `ai_background_wait`. The server answers with [[protocol#Server Messages]] `Welcome`.
 
-Both sides default missing capability fields to `false`. When `program_resume` is false, the server withholds `ResumeProgramChanged`, a variant an older client cannot decode. When `lan_approval_dismiss` is false, the server does not send that window the local-only `LanApprovalDismiss` withdrawal of an answered or timed-out device-approval prompt. When either clipboard field is false, the server treats sessions in that window as headless for OSC 52 prompt and bridge purposes. When `agent_api` is false, the server sends no agent prompt or activity frame to that participant; see [[protocol#Agent Control Request Family#Negotiation and compatibility]]. When `workspace_transfer` or `workspace_move` is false, no frame from that transaction family is sent. `tab_transfer` (serde-default `false`, placed directly after `workspace_move` on both `Hello` and `Welcome`) additionally gates cross-window `MoveWorkspace { operation: MoveTab, .. }` and `TransferTab`; a participant lacking it is refused `CapabilityAbsent`. When `ai_background_wait` is false, `AiStateChanged` and `SessionList` report `WaitingForBackground` as `Processing`, which an older client can decode and which never raises a notification; see [[test#Test Harness#Pi Provider Compatibility#Background wait compatibility]].
+Both sides default missing capability fields to `false`. When `program_resume` is false, the server withholds `ResumeProgramChanged`, a variant an older client cannot decode. The field is not written when false, so a `Hello` that does not announce it keeps its pinned bytes, and it is never honoured for a remote connection. When `lan_approval_dismiss` is false, the server does not send that window the local-only `LanApprovalDismiss` withdrawal of an answered or timed-out device-approval prompt. When either clipboard field is false, the server treats sessions in that window as headless for OSC 52 prompt and bridge purposes. When `agent_api` is false, the server sends no agent prompt or activity frame to that participant; see [[protocol#Agent Control Request Family#Negotiation and compatibility]]. When `workspace_transfer` or `workspace_move` is false, no frame from that transaction family is sent. `tab_transfer` (serde-default `false`, placed directly after `workspace_move` on both `Hello` and `Welcome`) additionally gates cross-window `MoveWorkspace { operation: MoveTab, .. }` and `TransferTab`; a participant lacking it is refused `CapabilityAbsent`. When `ai_background_wait` is false, `AiStateChanged` and `SessionList` report `WaitingForBackground` as `Processing`, which an older client can decode and which never raises a notification; see [[test#Test Harness#Pi Provider Compatibility#Background wait compatibility]].
+
+`ClientMessage::bare_hello` and `ServerMessage::bare_welcome` build the frame with every such field at its missing-key value. Harnesses and tests start from one and set only the fields they exercise, so a new capability does not touch them. The desktop client's `Hello`, the server's `Welcome`, the server's capability reader and the golden wire fixture name every field instead, so a new field stops the build there until it is decided. Unit tests pin the named-map bytes of a fully populated and a bare frame of each kind.
+
+`Hello.protocol_generation` and `Welcome.protocol_generation` announce the sender's build; see [[protocol#Protocol#Local Compatibility Shims#Build identity]].
 
 If the requested window ID is already connected, the server assigns another unconnected window or a fresh ID instead of replacing the existing owner. The check and the registration are performed atomically inside [[crates/scribe-server/src/ipc_server.rs#claim_window]] while holding a single `connected_clients` write lock. A previous read-then-write split was a TOCTOU race: the concurrent-reconnect burst that a server upgrade or client relaunch triggers let two `Hello`s for the same window both observe it unconnected and both register, leaving two live clients bound to one window ID (which then fought, respawned, and churned the session).
 
@@ -237,10 +267,10 @@ The matching `BeadsIssueDetail` server message repeats the workspace and issue
 ids so clients can reject a stale reply. Its optional detail distinguishes a
 vanished issue from a successful read.
 
-[[crates/scribe-common/src/protocol.rs#BeadsIssueDetail]] carries the complete
+[[crates/scribe-common/src/protocol/beads.rs#BeadsIssueDetail]] carries the complete
 bounded record: text fields, labels, people, lifecycle dates, related issues,
 the newest 50 comments and hidden count, plus the server-selected queue and
-[[crates/scribe-common/src/protocol.rs#BeadsIssueQueueBasis|selection basis]].
+[[crates/scribe-common/src/protocol/beads.rs#BeadsIssueQueueBasis|selection basis]].
 The optional parent-epic title comes from the same response's `parent-child`
 dependency, so rendering the panel head needs no additional `bd` process.
 Timestamps stay as the ISO-8601 text returned by `bd`; the protocol does not
@@ -259,10 +289,10 @@ It is bounded separately from the board snapshot: the board caps each queue,
 which would silently hole an epic whose closed members fall past the cap, so the
 graph is assembled from its own epic-scoped pass.
 
-[[crates/scribe-common/src/protocol.rs#BeadsEpicGraph]] carries the epic's id
+[[crates/scribe-common/src/protocol/beads.rs#BeadsEpicGraph]] carries the epic's id
 and title, its closed/total tally for the band, its
-[[crates/scribe-common/src/protocol.rs#BeadsGraphNode|nodes]] and its
-[[crates/scribe-common/src/protocol.rs#BeadsGraphEdge|edges]]. Edges are `blocks`
+[[crates/scribe-common/src/protocol/beads.rs#BeadsGraphNode|nodes]] and its
+[[crates/scribe-common/src/protocol/beads.rs#BeadsGraphEdge|edges]]. Edges are `blocks`
 only — `parent-child` defines epic membership, not adjacency — and satisfied
 edges whose blocker already closed are included, so the graph shows what a node
 waited on rather than only what still blocks it. A node carries just what the
@@ -273,10 +303,10 @@ outright rather than served partial, which is what stops the opened card from
 being cut out of its own graph.
 
 The reply is
-[[crates/scribe-common/src/protocol.rs#BeadsEpicGraphOutcome]], typed rather
+[[crates/scribe-common/src/protocol/beads.rs#BeadsEpicGraphOutcome]], typed rather
 than an `Option` so a refusal carries its reason: `Graph` for an admitted
 graph, `NoGraph` with a
-[[crates/scribe-common/src/protocol.rs#BeadsEpicGraphRefusal|reason]]
+[[crates/scribe-common/src/protocol/beads.rs#BeadsEpicGraphRefusal|reason]]
 (no-epic, cycle, disconnected, external blocker, too-large) for a deliberate
 refusal, and `Unavailable` for a failed read. The client renders none of the
 reasons — every non-`Graph` outcome means the board stays in Lanes — but the
@@ -322,10 +352,10 @@ next board refresh.
 
 `BeadsIssueWrite` carries one workspace-scoped, issue-scoped mutation without exposing `bd` arguments to the client.
 
-[[crates/scribe-common/src/protocol.rs#BeadsIssueWrite]] defines all 14 verbs:
+[[crates/scribe-common/src/protocol/beads.rs#BeadsIssueWrite]] defines all 14 verbs:
 six text fields, priority, type, labels, status with optional defer clearing,
 claim, close, undo, and comment addition.
-[[crates/scribe-common/src/protocol.rs#BeadsIssueWriteGuards]] carries optional
+[[crates/scribe-common/src/protocol/beads.rs#BeadsIssueWriteGuards]] carries optional
 fresh-read status and assignee preconditions separately from the verb.
 
 A mutation requires `expected_project_root` to match the authorized region's
@@ -345,9 +375,9 @@ fields are optional on the named MessagePack wire so older peers can omit or
 ignore them. A result without a root does not establish project correlation.
 
 The correlated
-[[crates/scribe-common/src/protocol.rs#BeadsIssueWriteResult]] returns
+[[crates/scribe-common/src/protocol/beads.rs#BeadsIssueWriteResult]] returns
 `Applied` with a generation, `PreconditionFailed`, or `Failed` with a
-displayable reason. [[server#Server#Beads issue writes]] owns authorization,
+displayable reason and a `timed_out` flag. [[server#Server#Beads issue writes]] owns authorization,
 guarded argv execution, generation fencing, and post-commit publication;
 [[client#Client#Beads Board CLI Data Source#Guarded issue writes]] owns intent
 construction and authoritative repaint.
@@ -356,9 +386,17 @@ construction and authoritative repaint.
 
 Named MessagePack tests cover all 14 verbs, optional status and assignee guards, and present or omitted project paths. For every result state, a legacy decoder must ignore the echoed root and a current decoder must accept a legacy reply with no root.
 
+#### Typed write timeout
+
+`Failed.timed_out` is true only when the server killed `bd` at its write deadline, so the change may still have landed.
+
+It replaces a contract that lived in wording: the client used to recognise that case by finding "timed out" in the free-text reason. The field is additive on the named MessagePack wire — `#[serde(default)]`, and left off unless true — so an older client skips the extra key and still sees the unchanged reason text, and an older server's reply decodes as `false`. The test pins both directions and that every other result is byte-identical to the legacy encoding.
+
 ### Configuration
 
 `ConfigReloaded` notifies the server that the config file has changed, triggering scrollback limit, shell integration, and workspace-root updates across live sessions.
+
+The server acts on it only from a local connection: the file it re-reads is its own, so a remote window's announcement about another machine's file is dropped.
 
 ### Update Control
 
@@ -402,6 +440,16 @@ A replay's position in the stream is load-bearing: everything the server sent ah
 
 `SessionExited` carries the wait status the server's child-exit watcher observed: `exit_code` for a normal exit, `signal` for a signal termination. They are separate additive fields rather than one overloaded number, so a `SIGKILL` is never mistaken for an exit status and an older sender that omits `signal` still decodes. Both are absent when no status could be observed — an explicit `CloseSession`/`CloseWindow`, or a handoff-inherited session whose child predates the running server process.
 
+#### Create answers name their request
+
+A `CreateSession` is answered by name: `SessionCreated.create_launch_id` and `Error.create_launch_id` echo the `env_envelope_id` the request carried.
+
+`CreateSession` has no request id of its own, but every desktop create already carries a launch id minted for that one request. [[crates/scribe-server/src/ipc_server.rs#announce_created_session]] echoes it on the genuine create answer and [[crates/scribe-server/src/ipc_server.rs#refuse_create]] on each of the four refusals in [[crates/scribe-server/src/ipc_server.rs#handle_create_session]], so the client pairs the answer with the request that asked rather than with whichever request is oldest, and a refusal retires exactly one request. See [[client#GPUI Client Spike#Session Lifecycle#Create answers are matched by launch id]].
+
+Both fields are additive on the named MessagePack wire: `#[serde(default)]`, and left off when absent, so a frame that names nothing is byte-identical to the old encoding. That is every `SessionCreated` acknowledging an `AttachSessions`, every other `Error`, a request that named no id (the CLI, the test harness), and every remote connection, whose id the server clears before the handler sees it ([[protocol#Server Messages#Launch identity is local-only]]). An older client skips the extra key; an older server's answer decodes as "names nothing" and the client falls back to arrival order. No capability bit is needed because the echo is self-describing. `create_launch_id_echo_is_additive_in_both_directions` in [[crates/scribe-common/src/protocol.rs]] pins both directions and the byte identity; `a_create_answer_and_a_create_refusal_name_the_request_they_answer` in [[crates/scribe-server/src/ipc_server.rs]] pins the server half, including that the attach acknowledgement of a session created under a launch id names nothing.
+
+`CreateWorkspace` is still answered by arrival order: it is a unit variant, so it cannot carry an id without a non-additive wire change, and the server never refuses it.
+
 ### Metadata
 
 `AiStateChanged` and `AiStateCleared` report AI process state from OSC 1337. `CwdChanged` identifies one session and its working directory. `WorkspaceNamed` identifies a region and the project selected by its shown tab.
@@ -440,6 +488,12 @@ clear one frame shape rather than two teardown paths.
 `Welcome` responds to Hello with the assigned window ID and a list of other unconnected windows that have sessions. `WindowClosed` and `QuitRequested` are shutdown acknowledgments.
 
 `Welcome.clipboard_gating: bool` advertises the server's OSC 52 gating capability, while `Welcome.agent_api: bool` confirms support for agent prompt and activity frames. Both default to false when absent; see [[protocol#Client Messages#Connection]] and [[protocol#Agent Control Request Family#Negotiation and compatibility]].
+
+#### Config fallback notice
+
+`Welcome.config_fallback: Option<String>` is set only while the server runs on its fail-closed config fallback (see [[server#Configuration#Startup fallback]]): one sanitized line saying why `config.toml` was not applied.
+
+It is additive on the named MessagePack wire, `#[serde(default)]` and left off when absent, so a `Welcome` without it is byte-identical to an older server's and an older client ignores one that carries it. Only a local connection is sent it. There is no frame for "the fallback ended": a `Welcome` that lacks the field says so to a client that reconnects, and a client already connected clears its notice when its own reload of the same file succeeds. The client parks it in its connection-scoped state and shows it as a status-bar warning (see [[client#GPUI Client Spike#Session Lifecycle#Connection-scoped state]]).
 
 #### Beads detail capability defaults safely
 
@@ -520,7 +574,7 @@ All three variants honour the attach-time `clipboard_gating` negotiation: the se
 
 ### CI Run State
 
-`CiRunState { repo_root, delta }` carries a bounded full replacement or head-identified clear for one of a repository's active pushed heads. Every delta names its head, so one root can carry up to [[crates/scribe-common/src/protocol.rs#MAX_CI_TRACKED_HEADS]] independent snapshots.
+`CiRunState { repo_root, delta }` carries a bounded full replacement or head-identified clear for one of a repository's active pushed heads. Every delta names its head, so one root can carry up to [[crates/scribe-common/src/protocol/ci.rs#MAX_CI_TRACKED_HEADS]] independent snapshots.
 
 The replacement contains trusted `owner/name`, head SHA, branch, at most 100 per-workflow run id/name/status/conclusion/timestamp entries, queued-to-terminal rollup, and stale overlay. `observed_at_epoch_secs` records the server clock for expiry separately from provider duration. Older snapshots without it use the latest workflow update. Elapsed text and dismissal are derived state, not wire fields.
 
@@ -548,7 +602,7 @@ Initial replay follows `Welcome` before the first `SessionList`. A replayed `Set
 
 The server stores the dismissed `(repo_root, head_sha)`, broadcasts `Cleared { head_sha }` to every capable matching participant, and suppresses that head.
 
-One root can display several concurrent heads, so a root retains a dismissed head per stacked band, bounded by [[crates/scribe-common/src/protocol.rs#MAX_CI_TRACKED_HEADS]]. Another head's updates leave those dismissals untouched; a dismissal ends with its own head's `Cleared`. Clear identity lets clients ignore a delayed clear for an older head instead of erasing its replacement.
+One root can display several concurrent heads, so a root retains a dismissed head per stacked band, bounded by [[crates/scribe-common/src/protocol/ci.rs#MAX_CI_TRACKED_HEADS]]. Another head's updates leave those dismissals untouched; a dismissal ends with its own head's `Cleared`. Clear identity lets clients ignore a delayed clear for an older head instead of erasing its replacement.
 
 `SessionList` returns all sessions grouped by workspace in response to `ListSessions`. Each [[crates/scribe-common/src/protocol.rs#SessionInfo]] carries independent window and icon titles, active AI state, AI provider hint, provider task label, shell basename, session context, CWD, and detected git branch — enough to restore tab ownership and status chrome without post-attach metadata fan-out. A batched `workspaces: Vec<WorkspaceListEntry>` field delivers per-workspace names, accent colors, split direction, and project root paths alongside the session list. `WorkspaceInfo` messages still exist for non-attach flows (session creation, auto-naming).
 
@@ -582,7 +636,7 @@ Each [[crates/scribe-common/src/protocol.rs#Release]] carries `version`, `name`,
 
 ### Error
 
-`Error` carries a human-readable error message string.
+`Error` carries a human-readable error message string. A refused `CreateSession` also carries `create_launch_id`; see [[protocol#Server Messages#Session Events#Create answers name their request]].
 
 ## Mobile Display Frames
 
@@ -679,7 +733,12 @@ The unreleased session profile remains version `1`. Frames include `ControlStatu
 whose `role` is exactly one of observer, pending or holder, and whose additive
 `shared` flag says the host shares the session: input then names epoch zero,
 no claim is offered and none is accepted. A status never carries both `shared`
-and an epoch, and the client rejects one that does;
+and an epoch, and the client rejects one that does.
+[[crates/scribe-remote-core/src/session.rs#Refusal]] and
+[[crates/scribe-remote-core/src/session.rs#ControlRole]] each end in an
+`unknown` that catches any name a build predates, as `RunState` does, so a
+host newer than a phone cannot end its connection by naming a new reason or
+role; a host never sends `unknown` itself, and an unknown role observes.
 `Claim`, `Release` and `Input` require the current attachment UUID. Claims require
 a delivered frame; under request-and-grant they return `pending` status and
 `Release` with epoch zero withdraws the petition. `ApprovalDenied` appears once
@@ -698,6 +757,68 @@ virtual stroke; only `Pressed` input is accepted and the server appends a releas
 when negotiated keyboard flags require one. `Written` acknowledges PTY
 write completion, not command execution. `Uncertain` ends control and requires
 inspection rather than retry. Reconnecting restores observation only.
+
+## Local Compatibility Shims
+
+A local client and server can be two different builds, because a window is a process that outlives a server upgrade. Each extra wire spelling kept for that pair is listed here with what ends its need.
+
+The local socket has no version gate like [[crates/scribe-common/src/protocol.rs#REMOTE_PROTOCOL_VERSION]]. Negotiation is the serde-default capability fields of `Hello` and `Welcome` ([[protocol#Client Messages#Connection]]); those are not shims and are not listed. Server-to-server handoff state and the client's restore snapshots are separate compatibility surfaces with their own versions.
+
+### What a mixed pair needs
+
+Whether a change needs a shim follows from what the older reader does with a frame it cannot decode.
+
+- A client frame the server cannot decode is skipped ([[server#Server#Startup#Frame Error Policy]]). A new or changed `ClientMessage` needs no shim.
+- A field added to an existing message is ignored by an older reader, and `#[serde(default)]` lets a newer reader accept a frame without it. It needs no shim.
+- A server message type the client has no name for is skipped by clients built since 2026-12-23 ([[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]). An older client ends the connection on it and redials without end, so a new type is sent only to a client whose `Hello` advertised it.
+- A known server message whose body the client cannot decode ends the connection in every build: a new enum value such as `AiProvider::Pi`, or a field the old build requires. This case needs a capability bit plus a downgrade, or the old field kept.
+
+### Sunset rule
+
+A shim is deleted when the oldest build still supported as a local peer no longer needs it. That floor is a decision recorded here and raised by hand; today none is set, so nothing below is deleted.
+
+The floor is named by generation ([[protocol#Protocol#Local Compatibility Shims#Build identity]]). Every shim in the inventory is for a peer that announces none, so a floor of generation 1 ends all six.
+
+Nothing enforces the floor at run time. A peer below it is not refused or disconnected; it stops being shimmed and degrades as the previous section describes. A shim that also crosses a remote link is deleted together with a [[crates/scribe-common/src/protocol.rs#REMOTE_PROTOCOL_VERSION]] bump, because that link is exact-match.
+
+A new shim gets a row in the inventory in the commit that adds it, and that commit raises the generation: the row names the new number as the generation that no longer needs the shim.
+
+### Build identity
+
+Each side announces [[crates/scribe-common/src/protocol.rs#LOCAL_PROTOCOL_GENERATION]] as `protocol_generation`: the desktop client in `Hello`, the server in `Welcome`. It is how a local build is named to its peer.
+
+The field is `Option<u32>`, serde-default and left off the wire when `None`, so a frame from a build that announces none is byte-identical to one written before the field existed, and an older reader ignores it. A missing value means the peer predates the field, or is a harness standing in for such a peer: [[crates/scribe-common/src/protocol.rs#ClientMessage#bare_hello]] and [[crates/scribe-common/src/protocol.rs#ServerMessage#bare_welcome]] announce none.
+
+Nothing is refused, withheld or downgraded on the number. Each side logs the other's once per connection: the server on `Hello` in [[crates/scribe-server/src/ipc_server.rs#claim_hello_window]], the client on `Welcome` in [[crates/scribe-client/src/main.rs#on_welcome]]. The frame also crosses remote links, where it is equally inert; the exact-match remote version still governs there.
+
+Generation 1 is the first build to announce one. Such a build needs none of the shims below: it reads provider-tagged task labels, does not require `login_name`, decodes `AiProvider::Pi` and `AiState::WaitingForBackground`, never sends `ScrollBottom`, and skips a server message type it has no name for.
+
+`protocol_generation_is_additive_in_both_directions` in `protocol/tests/capabilities.rs` pins that announcing a generation adds exactly one trailing key to the handshake bytes pinned before the field existed. The golden fixture's `local_hello_generation` and `local_welcome_generation` records pin the same on the fixture side, beside the unchanged `local_hello_new` and `local_welcome_new`.
+
+### AI value downgrades
+
+A new `AiProvider` or `AiState` value is the case that needs a downgrade, and where each server frame keeps such values is decided in one place: `ai_metadata_mut` in [[crates/scribe-common/src/protocol.rs]].
+
+It matches every `ServerMessage` variant without a wildcard arm. The variants that carry nothing are one pattern macro, `server_frames_without_ai_metadata`, so a new variant does not compile until it is added to that list or given an arm, and a variant that starts to carry an AI value has to be taken off the list. [[crates/scribe-common/src/protocol.rs#ServerMessage#make_pi_provider_compatible]] and [[crates/scribe-common/src/protocol.rs#ServerMessage#make_background_wait_compatible]] both act on what it returns, and [[crates/scribe-common/src/protocol.rs#ServerMessage#carries_ai_metadata]] is the same split as a cheap test.
+
+The server applies them in [[crates/scribe-server/src/ipc_server/output.rs#OutputSink#compatible_message]] and restates no variant: a frame is copied only when it carries AI values and the peer lacks a capability. `AgentResponse` is on the carries-nothing list on purpose. Its snapshot states are downgraded where the reply is built, by the request's own `ai_background_wait`, in [[crates/scribe-common/src/agent.rs#AgentResponse#make_background_wait_compatible]], which matches every payload without a wildcard for the same reason.
+
+Two boundaries are outside this: server-to-server handoff state declares a version for the values it carries ([[test#Test Harness#Pi Provider Compatibility#Remote and handoff version gates]]), and the client's restore snapshot, which writes a Pi launch as it is and promotes a `ShellTool::Pi` record an older build wrote in [[crates/scribe-client/src/restore_replay.rs#promote_pi_replay_launches]].
+
+### Inventory
+
+Every local shim in [[crates/scribe-common/src/protocol.rs]] and what it is waiting for.
+
+| Shim | Kept for | What ends it |
+| --- | --- | --- |
+| `CodexTaskLabelChanged` and `CodexTaskLabelCleared`, still the spelling the server sends for Codex labels | Clients built before 2026-05-02, which have no provider-tagged `TaskLabelChanged` | First the server sends `TaskLabelChanged { provider: CodexCode }`, once those clients are below the floor. Then the variants are deleted, once servers older than that change are below it too. |
+| `SessionInfo.codex_task_label`, written beside `task_label` and read as its fallback | The same clients, and servers built before 2026-05-02 | The server stops writing it and the client stops reading it in the same two steps. Handoff state keeps its own copy under its own version. |
+| `ScrollBottom`, which no server has sent since 2026-08-16 | Servers built before 2026-08-16 | Deleted once those servers are below the floor. A client that drops the variant skips the frame instead of snapping to the bottom. |
+| `LegacyLogin`, an empty `login_name` still written in `ControllerInfo`, `ParticipantInfo` and `WindowTakenOver` | Clients built before remote protocol 14, which require the key | Deleted once those clients are below the floor. |
+| `Hello.pi_provider` and `Welcome.pi_provider`, with `pi_launch_metadata` and `make_pi_provider_compatible` | Peers that cannot decode `AiProvider::Pi` | The downgrades and the legacy `ShellTool::Pi` launch path are deleted once peers that do not advertise the bit are below the floor. |
+| `Hello.ai_background_wait` with `make_background_wait_compatible` | Clients that cannot decode `AiState::WaitingForBackground` | The downgrade is deleted once clients that do not advertise the bit are below the floor. |
+
+`ScrollBottom`, the two Codex variants and `LegacyLogin` are also remote-visible, so each of those deletions carries the version bump the sunset rule names.
 
 ## Remote Protocol
 
@@ -761,11 +882,11 @@ Repository precedent also left the version unchanged across three earlier remote
 
 The first frame a remote client sends, once mutual TLS is up, MUST be `ClientMessage::LanHello` (device name, protocol version); it carries no window or session data so the owner can decide before anything is revealed (FR-003).
 
-It is the same frame on both transports. The owner answers `ServerMessage::LanApprovalPending` while a device it has not seen waits for its user, then one `ServerMessage::LanApprovalResult { approved, refusal, version_mismatch }` — see [[server#Remote Control#Accept Path]]. Every refusal reaches the dialer as a typed [[crates/scribe-common/src/protocol.rs#LanRefusal]] so distinct UX-002 copy is possible: `Declined` (the owner said no, or did not answer in time), `Disabled` (raced a live disable), `IncompatibleVersion` (with both versions and which side to update in `version_mismatch`), `Busy` (connection cap reached), and `NotTrustedNetwork`. The same enum is the canonical audit taxonomy ([[server#Remote Control#Audit Log]]). A failed TLS handshake or a malformed first frame closes bare with nothing to reply to, which is why transient no-`Hello` connections (update checks, hook events) stay local-only.
+It is the same frame on both transports. The owner answers `ServerMessage::LanApprovalPending` while a device it has not seen waits for its user, then one `ServerMessage::LanApprovalResult { approved, refusal, version_mismatch }` — see [[server#Remote Control#Accept Path]]. Every refusal reaches the dialer as a typed [[crates/scribe-common/src/protocol/remote.rs#LanRefusal]] so distinct UX-002 copy is possible: `Declined` (the owner said no, or did not answer in time), `Disabled` (raced a live disable), `IncompatibleVersion` (with both versions and which side to update in `version_mismatch`), `Busy` (connection cap reached), and `NotTrustedNetwork`. The same enum is the canonical audit taxonomy ([[server#Remote Control#Audit Log]]). A failed TLS handshake or a malformed first frame closes bare with nothing to reply to, which is why transient no-`Hello` connections (update checks, hook events) stay local-only.
 
 Tailscale had a preamble of its own until protocol 14: `RemoteHandshake` over plain TCP, answered by `RemoteHandshakeReply` with a `RemoteRefusal` that included `Unauthorized` (not this machine's Tailscale account) and `IdentityUnavailable` (WhoIs down). All three are gone with the account rule ([[server#Remote Control]]), and `RemoteDisconnect` now carries a `LanRefusal`. A device is named by what it advertises, so `WindowTakenOver`, `ControllerInfo` and `ParticipantInfo` no longer carry a login name beside the device name.
 
-They still write one, empty ([[crates/scribe-common/src/protocol.rs#LegacyLogin]]). A window is a process that outlives a server upgrade, the local socket has no version check, and a client's reader ends the connection on a frame it cannot decode. A window built before the name went therefore could not read a roster without it: it reconnected, was sent the same roster, and reconnected again, which is what the dev install showed for the second and a half before its windows were replaced. Nothing reads the field, and it can go once no client older than protocol 14 can be running against a newer server.
+They still write one, empty ([[crates/scribe-common/src/protocol.rs#LegacyLogin]]). A window is a process that outlives a server upgrade, the local socket has no version check, and a client's reader ends the connection on a message it knows whose body it cannot decode ([[client#GPUI Client Spike#Session Lifecycle#Frames from a newer server]]). A window built before the name went therefore could not read a roster without it: it reconnected, was sent the same roster, and reconnected again, which is what the dev install showed for the second and a half before its windows were replaced. Nothing reads the field, and it can go once no client older than protocol 14 can be running against a newer server.
 
 ### Takeover
 
@@ -782,7 +903,7 @@ All per-connection state — the `clipboard_gating` capability bit and clipboard
 
 `ClientMessage::Hello.join_window` distinguishes an explicit local share join from an ordinary named restore claim.
 
-The `SCRIBE_JOIN_WINDOW` launch path sets the bit, and so does the [[client#GPUI Overlays#Window Manager|window manager]] when it opens a window this machine is not showing. The server requires it before a local claim may join a connected window, while remote join, reconnect, and takeover rules remain unchanged. The field defaults to `false` when absent, so an old client's named claim is safe. Its additive map field is ignored by old servers, matching the existing `terminal_images` compatibility pattern.
+The `SCRIBE_JOIN_WINDOW` launch path sets the bit, and so does the [[client#GPUI Overlays#Window Manager|window manager]] when it opens a window this machine is not showing. The server requires it before a local claim may join a connected window, except one that only remote desktops are left in, which a local claim naming it comes back to ([[server#Remote Control#Sharing#When the owning machine's view goes]]), while remote join, reconnect, and takeover rules remain unchanged. The field defaults to `false` when absent, so an old client's named claim is safe. Its additive map field is ignored by old servers, matching the existing `terminal_images` compatibility pattern.
 
 ### Disconnect and Sever
 
@@ -796,7 +917,7 @@ An established desktop uses the existing `ListWindows` and `WindowList` pair as 
 
 `ClientMessage::ListRemotePeers` / `ServerMessage::RemotePeerList { peers }` feed the connect picker from the connecting machine's OWN local server, the only party that talks to tailscaled.
 
-Each [[crates/scribe-common/src/protocol.rs#RemotePeerInfo]] carries a MagicDNS name, a dial address, and an online flag, for every machine on the tailnet: being listed admits nothing, since the machine dialed still approves the device. These are local-socket-only, answered on the connecting client's own local connection on BOTH the pre-`Hello` transient path AND the post-`Hello` frame the live picker session sends ([[crates/scribe-server/src/ipc_server.rs#dispatch_message]] handles it only when the connection is local, `is_remote` false); a remote peer is refused on both paths (a non-`Hello` first frame closes; a post-`Hello` remote sender falls through unhandled), so it cannot enumerate a third machine's tailnet view. The GUI client never speaks LocalAPI directly — the peer list is resolved server-side in [[server#Remote Control#Tailnet Identity]].
+Each [[crates/scribe-common/src/protocol/remote.rs#RemotePeerInfo]] carries a MagicDNS name, a dial address, and an online flag, for every machine on the tailnet: being listed admits nothing, since the machine dialed still approves the device. These are local-socket-only, answered on the connecting client's own local connection on BOTH the pre-`Hello` transient path AND the post-`Hello` frame the live picker session sends ([[crates/scribe-server/src/ipc_server.rs#dispatch_message]] handles it only when the connection is local, `is_remote` false); a remote peer is refused on both paths (a non-`Hello` first frame closes; a post-`Hello` remote sender falls through unhandled), so it cannot enumerate a third machine's tailnet view. The GUI client never speaks LocalAPI directly — the peer list is resolved server-side in [[server#Remote Control#Tailnet Identity]].
 
 ### Local Env Query
 
@@ -824,7 +945,7 @@ The sharing layer of the remote protocol: a full-state roster broadcast, a share
 
 The owning-side handling is [[server#Remote Control#Sharing]] and the connecting side is [[client#Remote Control]]. Version `13` removed the take-turns mode and with it the `ControlClaim`, `ControlRequest` and `ControlGrant` client frames, the `ControlRequested` and `ControlDenied` server frames, the roster's `holder` and each entry's `is_holder`: sharing has two modes, and in neither does control pass between machines attached to one window.
 
-`ShareRoster { window_id, participants, mode }` is a full-state broadcast, never a delta, on every join, leave, ejection, mode change and committed workspace move ([[server#Workspace Move#Share route migration]]); each `participants` entry is a [[crates/scribe-common/src/protocol.rs#ParticipantInfo]] (`participant_id`, `device_name`, `login_name`, `is_local`) reusing the `device_name`/`login_name` pair of [[crates/scribe-common/src/protocol.rs#ControllerInfo]]. `ShareEnded { window_id, reason }` (a [[crates/scribe-common/src/protocol.rs#ShareEndReason]]: `OwnerClosed` / `WindowClosed` / `ModeChangedToSingleController`) is sent to remote participants when the owner closes the window or session or switches to take control; for that switch they also receive the legacy `WindowTakenOver`. The remaining desktop gets a final `ShareRoster` with `SingleController` so it resumes exclusive resizing. A mode change invalidates cached viewport reports.
+`ShareRoster { window_id, participants, mode }` is a full-state broadcast, never a delta, on every join, leave, ejection, mode change and committed workspace move ([[server#Workspace Move#Share route migration]]); each `participants` entry is a [[crates/scribe-common/src/protocol.rs#ParticipantInfo]] (`participant_id`, `device_name`, `login_name`, `is_local`) reusing the `device_name`/`login_name` pair of [[crates/scribe-common/src/protocol.rs#ControllerInfo]]. `ShareEnded { window_id, reason }` (a [[crates/scribe-common/src/protocol.rs#ShareEndReason]]: `OwnerClosed` / `WindowClosed` / `ModeChangedToSingleController`) is sent to remote participants when the share ends with its owner, when the owner kills the window, or when it switches to take control ([[server#Remote Control#Sharing#When the owning machine's view goes]]). Either way they also receive the legacy `WindowTakenOver`, because the share is over and they no longer belong to the window: it is the frame a desktop acts on, and after it the server refuses what they ask about the window ([[server#Startup#Frame Policy Tables]]). `ShareEnded` is always sent first, so the roster is torn down before the desktop stops reading: a displaced desktop skips every frame after `WindowTakenOver`. The remaining desktop gets a final `ShareRoster` with `SingleController` so it resumes exclusive resizing. A mode change invalidates cached viewport reports.
 
 `WindowTakenOver { device_name }` is the take-control frame: sent for an exclusive takeover and for the switch from share to take control, it freezes the displaced window under its banner ([[client#Remote Control#Displaced and Lost Control]]). It is never sent for a shared join, which keeps every machine live and uses `ShareRoster`.
 
@@ -844,19 +965,19 @@ The wire contract is `specs/014-lan-remote-control/contracts/lan-protocol.md`. E
 
 LAN peers are found over mDNS/DNS-SD (service `_scribe._tcp.local.`), the control port riding the SRV record and TXT carrying `id`, `protovers`, and `host`. Discovery runs only while LAN access is enabled and the current network is trusted.
 
-`ClientMessage::ListLanPeers` / `ServerMessage::LanPeerList { peers }` feed the connect picker from the connecting machine's OWN local server — the only party that runs mDNS — each a [[crates/scribe-common/src/protocol.rs#LanPeerInfo]] (device id, display name, resolved addresses, port, protocol version). Like 013's `ListRemotePeers` they are local-socket-only, answered on the connecting client's own local connection on BOTH the pre-`Hello` transient path AND the post-`Hello` frame the live picker session sends ([[crates/scribe-server/src/ipc_server.rs#dispatch_message]], gated to local `is_remote` false); a remote peer is refused on both (a non-`LanHello` / non-`RemoteHandshake` first frame closes; a post-`Hello` remote sender is ignored), so it cannot enumerate a third machine's LAN view. Browse filters ignore self (own `id`), dedupe by TXT `id`, drop addresses outside the current LAN subnet, and exclude tailnet/VPN interfaces. The picker retains an advertisement whose TXT `protovers` differs from [[crates/scribe-common/src/protocol.rs#REMOTE_PROTOCOL_VERSION]] as a disabled row naming both versions and the machine to update, so discovery never hides a mismatch before the exact-match gate can explain it (FR-014). Merging a compatible LAN peer with a tailnet peer is a **UX convenience, not a trust boundary**: the two are matched heuristically by machine name/hostname (TXT `host` vs. the tailnet MagicDNS name) because the LAN `device_id = SHA-256(SPKI)` and the tailnet identity are different namespaces (013's `RemotePeerInfo` carries no Scribe device id). A confidently name-matched dual-reachable peer is shown once with the direct LAN path preferred (FR-008); an incompatible LAN row never consumes a usable same-name Tailscale route. See [[client#Remote Control#Connect Picker]].
+`ClientMessage::ListLanPeers` / `ServerMessage::LanPeerList { peers }` feed the connect picker from the connecting machine's OWN local server — the only party that runs mDNS — each a [[crates/scribe-common/src/protocol/remote.rs#LanPeerInfo]] (device id, display name, resolved addresses, port, protocol version). Like 013's `ListRemotePeers` they are local-socket-only, answered on the connecting client's own local connection on BOTH the pre-`Hello` transient path AND the post-`Hello` frame the live picker session sends ([[crates/scribe-server/src/ipc_server.rs#dispatch_message]], gated to local `is_remote` false); a remote peer is refused on both (a non-`LanHello` / non-`RemoteHandshake` first frame closes; a post-`Hello` remote sender is ignored), so it cannot enumerate a third machine's LAN view. Browse filters ignore self (own `id`), dedupe by TXT `id`, drop addresses outside the current LAN subnet, and exclude tailnet/VPN interfaces. The picker retains an advertisement whose TXT `protovers` differs from [[crates/scribe-common/src/protocol.rs#REMOTE_PROTOCOL_VERSION]] as a disabled row naming both versions and the machine to update, so discovery never hides a mismatch before the exact-match gate can explain it (FR-014). Merging a compatible LAN peer with a tailnet peer is a **UX convenience, not a trust boundary**: the two are matched heuristically by machine name/hostname (TXT `host` vs. the tailnet MagicDNS name) because the LAN `device_id = SHA-256(SPKI)` and the tailnet identity are different namespaces (013's `RemotePeerInfo` carries no Scribe device id). A confidently name-matched dual-reachable peer is shown once with the direct LAN path preferred (FR-008); an incompatible LAN row never consumes a usable same-name Tailscale route. See [[client#Remote Control#Connect Picker]].
 
 ### LAN Preamble and Approval
 
 After the mutual-TLS handshake the LAN dialer's FIRST frame is `LanHello` — carrying a display name and protocol version but no window or session data — so the owning side can gate on device approval before anything is revealed (SEC-001).
 
-The cryptographic identity is the pinned TLS client cert (`device_id = SHA-256(SPKI)`, FR-005), NOT `LanHello.device_name`, which is a display label only. A pinned (already-trusted) device proceeds straight to the version gate; an unknown device is held pending the owning user's explicit decision. The owner first sends `ServerMessage::LanApprovalPending` — MUST precede any window data so the dialer can show "waiting for approval on `<peer>`" (FR-014, US2.5) — then raises the prompt on ITS OWN local client via `ServerMessage::LanApprovalRequest { request_id, device_name, fingerprint_words, network_label, name_collision }`; that client replies `ClientMessage::LanApprovalDecision { request_id, approve }` over its local socket (the GUI never handles the remote TLS stream, and both are refused over any remote transport). The terminal outcome is `ServerMessage::LanApprovalResult { approved, refusal }`, whose `refusal` is a typed [[crates/scribe-common/src/protocol.rs#LanRefusal]] present iff `!approved`: `Declined`, `NotTrustedNetwork`, `Disabled`, `IncompatibleVersion`, or `Busy` — the canonical UX-002 copy and audit taxonomy. On approve the server writes a trusted-device pin and proceeds to the 013 attach flow; on decline/timeout it reveals nothing. There is NO `IdentityChanged` refusal: a reinstalled peer presents a new, unpinned `device_id` and is a normal unknown device, with `name_collision` flagging a reused display name as an informational hint only (never a trust key).
+The cryptographic identity is the pinned TLS client cert (`device_id = SHA-256(SPKI)`, FR-005), NOT `LanHello.device_name`, which is a display label only. A pinned (already-trusted) device proceeds straight to the version gate; an unknown device is held pending the owning user's explicit decision. The owner first sends `ServerMessage::LanApprovalPending` — MUST precede any window data so the dialer can show "waiting for approval on `<peer>`" (FR-014, US2.5) — then raises the prompt on ITS OWN local client via `ServerMessage::LanApprovalRequest { request_id, device_name, fingerprint_words, network_label, name_collision }`; that client replies `ClientMessage::LanApprovalDecision { request_id, approve }` over its local socket (the GUI never handles the remote TLS stream, and both are refused over any remote transport). The terminal outcome is `ServerMessage::LanApprovalResult { approved, refusal }`, whose `refusal` is a typed [[crates/scribe-common/src/protocol/remote.rs#LanRefusal]] present iff `!approved`: `Declined`, `NotTrustedNetwork`, `Disabled`, `IncompatibleVersion`, or `Busy` — the canonical UX-002 copy and audit taxonomy. On approve the server writes a trusted-device pin and proceeds to the 013 attach flow; on decline/timeout it reveals nothing. There is NO `IdentityChanged` refusal: a reinstalled peer presents a new, unpinned `device_id` and is a normal unknown device, with `name_collision` flagging a reused display name as an informational hint only (never a trust key).
 
 ### LAN Trust and Discovery Helpers
 
 Settings and the connect flow manage LAN trust by talking to their OWN local server — the only party that owns mDNS, the device identity, and the trust stores. These helpers are local-socket-only, refused over any remote transport.
 
-`ClientMessage::ListTrustedDevices` / `ServerMessage::TrustedDeviceList { devices }` list approved peers as [[crates/scribe-common/src/protocol.rs#TrustedDeviceInfo]] (name, fingerprint words, hex device id, approval time); `ClientMessage::RevokeTrustedDevice { device_id }` removes a pin and severs only that device's live LAN connection (FR-010). `ClientMessage::ListTrustedNetworks` / `ServerMessage::TrustedNetworkList { networks, current_trusted }` list [[crates/scribe-common/src/protocol.rs#TrustedNetworkInfo]] and whether the current network is among them (driving the active/dormant status line, UX-004); `ClientMessage::AddCurrentNetworkTrusted` marks the current network trusted (acked, or errored when it cannot be fingerprinted) and `ClientMessage::RemoveTrustedNetwork { id }` removes one (going dormant if it was the current network). `ClientMessage::GetLanEnv` / `ServerMessage::LanEnv` report THIS machine's own device fingerprint (word list + hex, for the optional out-of-band MITM compare, FR-006) and whether the current network is addable. `ClientMessage::GetLanDialIdentity` / `ServerMessage::LanDialIdentity { available, cert_der, private_key_pkcs8_der }` hand a co-located connecting `scribe-client` THIS machine's own device identity (public cert + sealed `PKCS#8` key) so the dialer builds its mutual-TLS identity without reading the OS keyring from a different binary — the server is the SOLE keychain accessor (macOS legacy `SecKeychain` per-binary ACLs deny a cross-binary key read); the reply carries private key material and, like the other helpers, never crosses a remote transport. The owning-side resolution lives in [[server#Remote Control#LAN Trust Management]] and the settings consumer is [[settings#Config Application#Local Network Keys]].
+`ClientMessage::ListTrustedDevices` / `ServerMessage::TrustedDeviceList { devices }` list approved peers as [[crates/scribe-common/src/protocol/remote.rs#TrustedDeviceInfo]] (name, fingerprint words, hex device id, approval time); `ClientMessage::RevokeTrustedDevice { device_id }` removes a pin and severs only that device's live LAN connection (FR-010). `ClientMessage::ListTrustedNetworks` / `ServerMessage::TrustedNetworkList { networks, current_trusted }` list [[crates/scribe-common/src/protocol/remote.rs#TrustedNetworkInfo]] and whether the current network is among them (driving the active/dormant status line, UX-004); `ClientMessage::AddCurrentNetworkTrusted` marks the current network trusted (acked, or errored when it cannot be fingerprinted) and `ClientMessage::RemoveTrustedNetwork { id }` removes one (going dormant if it was the current network). `ClientMessage::GetLanEnv` / `ServerMessage::LanEnv` report THIS machine's own device fingerprint (word list + hex, for the optional out-of-band MITM compare, FR-006) and whether the current network is addable. `ClientMessage::GetLanDialIdentity` / `ServerMessage::LanDialIdentity { available, cert_der, private_key_pkcs8_der }` hand a co-located connecting `scribe-client` THIS machine's own device identity (public cert + sealed `PKCS#8` key) so the dialer builds its mutual-TLS identity without reading the OS keyring from a different binary — the server is the SOLE keychain accessor (macOS legacy `SecKeychain` per-binary ACLs deny a cross-binary key read); the reply carries private key material and, like the other helpers, never crosses a remote transport. The owning-side resolution lives in [[server#Remote Control#LAN Trust Management]] and the settings consumer is [[settings#Config Application#Local Network Keys]].
 
 ## Screen Snapshots
 

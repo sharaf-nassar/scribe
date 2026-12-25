@@ -1,5 +1,15 @@
 # GPUI client parity inventory
 
+> **Frozen record — no longer maintained.** The 016 launch gate this inventory
+> scored reached GO on 2026-07-28 ([`launch-gate-checklist.md`](launch-gate-checklist.md),
+> `scribe-38e.42`) and the legacy client is gone. `tools/check-parity-inventory.sh`
+> and the `just parity-inventory` / `just parity-gate` recipes were retired
+> afterwards, so nothing recounts the tables below and protocol variants added
+> later get no row. The text describes the gate as it ran; several rows still
+> marked `— (unwired …)` have been wired since. For what the client reaches
+> today, read `dispatch_server_message` in `crates/scribe-client/src/main.rs`
+> (rustc refuses an unrouted `ServerMessage`) and `just reachability`.
+
 This committed oracle enumerates the frozen IPC, input, and UI surface the GPUI
 client must preserve before cutover, plus every behaviour requirement in
 [`spec.md`](spec.md)'s requirement register. The message, keybinding and
@@ -167,7 +177,7 @@ are missing. Three of them — `HookEvent`, `MirrorStreamAttach` and
 because the hook ingress and the mirror-stream bridge are a separate binary by
 design; they are the only out-of-client rows in the whole inventory.
 
-## Server messages (80 variants, 73 reachable)
+## Server messages (79 variants, 72 reachable)
 
 Every `ServerMessage` variant from `crates/scribe-common/src/protocol.rs` must
 be handled without loss, including additive sharing and LAN variants.
@@ -199,7 +209,6 @@ erase a replacement.
 | `AiStateChanged` | AI indicator | visual-E2E | `main.rs::on_ai_message` → `ai_indicator::AiStateTracker::update` | required |
 | `AiStateCleared` | AI indicator | visual-E2E | `main.rs::on_ai_message` → `AiStateTracker::remove` + `AiStateTracker::clear_context` | required |
 | `CwdChanged` | tab metadata | scripted-E2E | `main.rs::on_chrome_message` arm → `ChromeMetadata::set_cwd` → `StatusBarData.cwd` | required |
-| `ResumeProgramChanged` | cold-restart restore of a program's own resume command (OSC 7577) | scripted-E2E, visual-E2E | `main.rs::on_chrome_message` arm → `ChromeMetadata::set_resume_program` → `main.rs::update_binding_resume` → `LaunchRecord.resume`; `tests/e2e/visual/multi-window-restore.sh` phase 6 relaunches the reported command | required |
 | `SessionContextChanged` | session metadata | scripted-E2E | `main.rs::on_chrome_message` arm → `ChromeMetadata::set_context` → `SessionChrome::host_label` / `SessionChrome::tmux_label` | required |
 | `TitleChanged` | window title | visual-E2E | `main.rs::on_chrome_message` arm → `TabSessions::set_title` → `TabEntry::display_title` | required |
 | `IconTitleChanged` | icon/tab title | visual-E2E | `main.rs::on_chrome_message` arm → `TabSessions::set_icon_title` → `TabEntry::display_title` | required |
@@ -274,7 +283,7 @@ erase a replacement.
 | `BeadsEpicGraph` | workspace Beads Flow epic dependency graph reply | unit | `main.rs::dispatch_workspace_message` → `beads_board.rs::BeadsBoards::apply_epic_graph` → `beads_board.rs::flow_strip` | required |
 | `IssueFocused` | local unshared Flow live-agent issue binding | unit | `main.rs::dispatch_workspace_message` → `beads_board.rs::BeadsBoards::set_focused_issue` → `beads_flow.rs::node_dot` | required |
 
-**Reachability:** 73 of 80 rows name a live-path symbol; 7 are unwired and 0
+**Reachability:** 72 of 79 rows name a live-path symbol; 7 are unwired and 0
 are missing. (The audit's original figures at `f56ef95` were 18 reachable, 11
 unwired and 30 missing.)
 
@@ -498,19 +507,19 @@ with them. They are the launch gate's metric — not the unit-test count.
 | Table | Rows | Reachable | Unwired | Missing |
 | --- | --- | --- | --- | --- |
 | Client messages | 62 | 56 | 6 | 0 |
-| Server messages | 80 | 73 | 7 | 0 |
+| Server messages | 79 | 72 | 7 | 0 |
 | Input and keybinding actions | 56 | 56 | 0 | 0 |
 | Rendering and window | 6 | 6 | 0 | 0 |
 | Spec behaviour requirements | 28 | 28 | 0 | 0 |
 | Removed configuration keys | 9 | 9 | 0 | 0 |
-| **Total** | **241** | **228** | **13** | **0** |
+| **Total** | **240** | **227** | **13** | **0** |
 
 Excluding the nine removed-configuration-key rows (satisfied by *absence* of
-behaviour), the user-facing parity surface is **232 rows, of which 219 are
-reachable (94%)** and 13 are not. **3 of those 232** rows — `HookEvent`,
+behaviour), the user-facing parity surface is **231 rows, of which 218 are
+reachable (94%)** and 13 are not. **3 of those 231** rows — `HookEvent`,
 `MirrorStreamAttach` and `MirrorFrame`, whose named symbols are
 `scribe-hook-helper`'s — are out-of-client by design, so
-the in-client figure is **216 of 232**.
+the in-client figure is **215 of 231**.
 
 At the `f56ef95` audit baseline the same surface was 164 rows with 51 reachable
 (31%), against a roll-up total of 173 rows and 60 reachable; the sixth

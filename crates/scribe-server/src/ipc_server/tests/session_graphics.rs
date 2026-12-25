@@ -16,15 +16,15 @@ async fn graphics_fixture() -> (TransferFixture, scribe_pty::async_fd::AsyncPtyF
     let handles = {
         let sessions = fixture.server.live_sessions.read().await;
         let session = sessions.get(&fixture.left_session).unwrap();
-        let mut sharing = lock_image_sharing(&session.image_sharing);
+        let mut sharing = lock_image_sharing(&session.handles.image_sharing);
         sharing.set_master_enabled(true);
         sharing.latch(TerminalImageCapabilities::V1);
         Handles {
-            writer: Arc::clone(&session.pty_write),
-            term: Arc::clone(&session.term),
-            images: Arc::clone(&session.terminal_images),
-            commit: Arc::clone(&session.term_commit),
-            gate: Arc::clone(&session.exit_gate),
+            writer: Arc::clone(&session.handles.pty_write),
+            term: Arc::clone(&session.handles.term),
+            images: Arc::clone(&session.handles.terminal_images),
+            commit: Arc::clone(&session.handles.term_commit),
+            gate: Arc::clone(&session.handles.exit_gate),
         }
     };
     let fd = fixture.slaves.first().unwrap().try_clone().unwrap();

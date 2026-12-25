@@ -80,6 +80,116 @@ impl<'de> Deserialize<'de> for KeyComboList {
 }
 
 // ---------------------------------------------------------------------------
+// Defaults
+// ---------------------------------------------------------------------------
+//
+// A config struct with a hand-written `Default` carries `#[serde(default)]` on
+// the struct itself, so a key missing from its table is filled from that
+// `Default` and a field's default is stated in exactly one place. A new key is
+// a field plus a line in the `Default` impl; it takes no serde attribute.
+//
+// The exceptions are deliberate. [`AiStateEntry`] has a required colour and no
+// `Default`, so its optional fields keep their own attributes. The structs
+// that derive `Default` (every field at its type's default) keep per-field
+// `#[serde(default)]`. And [`ClipboardPolicyConfig`] and [`AgentApiConfig`]
+// deserialize by hand, through a raw mirror, in order to clamp.
+
+// ---------------------------------------------------------------------------
+// Numeric bounds
+// ---------------------------------------------------------------------------
+
+/// An inclusive numeric range for one setting.
+///
+/// Each range below is the only statement of its numbers. The settings window
+/// builds the control's stepper from it and its write path clamps with it, so
+/// the two cannot drift apart the way separately typed literals did.
+///
+/// There are two kinds, told apart by name:
+///
+/// - `*_BOUND` is a limit on the setting itself. [`ScribeConfig::clamped`]
+///   applies it whenever a config is read from a file, so no part of the
+///   program ever sees a value outside it.
+/// - `*_SETTINGS_RANGE` is only what the settings window offers and writes.
+///   The runtime acts on these values as given (a listener port, a timeout, a
+///   participant limit), so a file may hold a value outside the range and
+///   loading does not change it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bound<T> {
+    pub min: T,
+    pub max: T,
+}
+
+impl<T: Copy + PartialOrd> Bound<T> {
+    #[must_use]
+    pub const fn new(min: T, max: T) -> Self {
+        Self { min, max }
+    }
+
+    /// `value`, moved to the nearer end when it lies outside the range. A
+    /// value that compares with neither end (a float NaN) is returned as is.
+    #[must_use]
+    pub fn clamp(self, value: T) -> T {
+        if value < self.min {
+            self.min
+        } else if value > self.max {
+            self.max
+        } else {
+            value
+        }
+    }
+}
+
+/// Terminal font size in pixels. The renderer never draws below the lower end,
+/// which is why it is the floor here too.
+pub const FONT_SIZE_BOUND: Bound<f32> = Bound::new(6.0, 72.0);
+/// Regular and bold font weight, on the OpenType 100–900 scale.
+pub const FONT_WEIGHT_BOUND: Bound<u16> = Bound::new(100, 900);
+/// Extra pixels between text rows.
+pub const LINE_PADDING_BOUND: Bound<u16> = Bound::new(0, 20);
+/// Window background opacity.
+pub const OPACITY_BOUND: Bound<f32> = Bound::new(0.0, 1.0);
+/// `appearance.scrollbar_width`, a key the GPUI client no longer draws from.
+pub const SCROLLBAR_WIDTH_BOUND: Bound<f32> = Bound::new(0.0, 20.0);
+/// Width of the focused pane's border.
+pub const FOCUS_BORDER_WIDTH_BOUND: Bound<f32> = Bound::new(1.0, 10.0);
+/// Vertical room added around the tab row.
+pub const TAB_BAR_PADDING_BOUND: Bound<f32> = Bound::new(0.0, 20.0);
+/// Height of the status bar.
+pub const STATUS_BAR_HEIGHT_BOUND: Bound<f32> = Bound::new(8.0, 48.0);
+/// Height of a tab.
+pub const TAB_HEIGHT_BOUND: Bound<f32> = Bound::new(16.0, 60.0);
+/// An explicit prompt-bar font size. Unset, the bar follows the terminal font
+/// and this does not apply.
+pub const PROMPT_BAR_FONT_SIZE_BOUND: Bound<f32> = Bound::new(8.0, 32.0);
+/// Height of the AI state indicator bar.
+pub const INDICATOR_HEIGHT_BOUND: Bound<f32> = Bound::new(1.0, 10.0);
+/// Scrollback depth; see [`MAX_SCROLLBACK_LINES`].
+pub const SCROLLBACK_LINES_BOUND: Bound<u32> = Bound::new(0, MAX_SCROLLBACK_LINES);
+/// OSC 52 write cap; see [`CLIPBOARD_MAX_WRITE_BYTES_CEILING`].
+pub const CLIPBOARD_MAX_WRITE_BYTES_BOUND: Bound<u64> =
+    Bound::new(0, CLIPBOARD_MAX_WRITE_BYTES_CEILING);
+
+/// Shortest update-check interval the server runs, in seconds. A shorter
+/// stored interval is raised to this on load.
+pub const UPDATE_CHECK_INTERVAL_MIN_SECS: u64 = 300;
+/// The update-check interval the settings window offers, in whole hours. A
+/// file may hold a longer interval, or one between five minutes and an hour.
+pub const UPDATE_CHECK_INTERVAL_HOURS_SETTINGS_RANGE: Bound<u64> = Bound::new(1, 168);
+/// Auto-clear timeout of an AI indicator state, in seconds. A negative value
+/// means nothing and is raised to zero on load; the upper end is not enforced.
+pub const AI_STATE_TIMEOUT_SECS_SETTINGS_RANGE: Bound<f32> = Bound::new(0.0, 120.0);
+/// Pulse period of an AI indicator state, in milliseconds. Slower pulses in a
+/// file are honoured across the whole `u32` range.
+pub const AI_STATE_PULSE_MS_SETTINGS_RANGE: Bound<u32> = Bound::new(0, 5000);
+/// Desktop notification timeout in seconds, used with the custom timeout mode.
+pub const NOTIFICATION_TIMEOUT_SECS_SETTINGS_RANGE: Bound<u32> = Bound::new(0, 120);
+/// A remote-control listener port (tailnet and LAN alike). The server binds
+/// whatever the file says.
+pub const REMOTE_PORT_SETTINGS_RANGE: Bound<u16> = Bound::new(1024, 65535);
+/// Remote participants per shared window, where `0` stands for no limit.
+pub const REMOTE_PARTICIPANT_LIMIT_SETTINGS_RANGE: Bound<u32> = Bound::new(0, 64);
+
+// ---------------------------------------------------------------------------
 // Top-level config
 // ---------------------------------------------------------------------------
 
@@ -121,28 +231,20 @@ pub struct ScribeConfig {
     reason = "Appearance groups independent user-facing on/off toggles (ligatures, cursor blink, animations), not a state machine that would be cleaner as an enum."
 )]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppearanceConfig {
-    #[serde(default = "default_font")]
     pub font: String,
-    #[serde(default = "default_font_size")]
     pub font_size: f32,
-    #[serde(default = "default_font_weight")]
     pub font_weight: u16,
-    #[serde(default = "default_font_weight_bold")]
     pub font_weight_bold: u16,
-    #[serde(default = "default_true")]
     pub ligatures: bool,
     /// Whether the GPUI client plays UI transitions and smooth scrolling.
     /// Doubles as the reduce-motion user setting; the GPUI client's
     /// `SCRIBE_DISABLE_ANIMATIONS` env override force-disables it for E2E
     /// determinism. Ignored by the legacy client.
-    #[serde(default = "default_true")]
     pub animations: bool,
-    #[serde(default)]
     pub line_padding: u16,
-    #[serde(default)]
     pub cursor_shape: CursorShape,
-    #[serde(default = "default_true")]
     pub cursor_blink: bool,
     /// Whether a pane's settled text is held on the GPU as one texture and
     /// recomposited, instead of re-issuing every glyph each frame.
@@ -153,43 +255,29 @@ pub struct AppearanceConfig {
     /// machine, which is why it can be turned off without a rebuild. Changing
     /// it takes effect on the next repaint; content the prototype does not
     /// support falls back to ordinary painting on its own.
-    #[serde(default = "default_true")]
     pub retained_gpu_bases: bool,
-    #[serde(default = "default_opacity")]
     pub opacity: f32,
-    #[serde(default = "default_theme_name")]
     pub theme: String,
-    #[serde(default = "default_scrollbar_width")]
     pub scrollbar_width: f32,
-    #[serde(default)]
     pub scrollbar_color: Option<String>,
     /// Override color for active pane and workspace focus borders (`#rrggbb`).
     /// Falls back to the theme accent color when `None`.
-    #[serde(default)]
     pub focus_border_color: Option<String>,
-    #[serde(default = "default_focus_border_width")]
     pub focus_border_width: f32,
     /// Vertical padding added to `tab_height` for the effective tab bar row height.
-    #[serde(default = "default_tab_bar_padding")]
     pub tab_bar_padding: f32,
-    #[serde(default = "default_status_bar_height")]
     pub status_bar_height: f32,
-    #[serde(default = "default_tab_height")]
     pub tab_height: f32,
     /// Override color for the second prompt bar row background (`#rrggbb`).
-    #[serde(default, alias = "prompt_bar_bg")]
+    #[serde(alias = "prompt_bar_bg")]
     pub prompt_bar_second_row_bg: Option<String>,
     /// Override color for the first prompt bar row background (`#rrggbb`).
-    #[serde(default)]
     pub prompt_bar_first_row_bg: Option<String>,
     /// Override color for prompt bar text (`#rrggbb`).
-    #[serde(default)]
     pub prompt_bar_text: Option<String>,
     /// Override color for the first prompt icon (`#rrggbb`).
-    #[serde(default)]
     pub prompt_bar_icon_first: Option<String>,
     /// Override color for the latest prompt icon (`#rrggbb`).
-    #[serde(default)]
     pub prompt_bar_icon_latest: Option<String>,
 }
 
@@ -284,20 +372,60 @@ fn default_tab_height() -> f32 {
 // how the reported grid came to be wider than the rendered one.
 
 impl AppearanceConfig {
-    /// Return a copy of this config with all float fields clamped to valid ranges.
-    ///
-    /// - `font_size`: clamped to `[4.0, 72.0]`
-    /// - `opacity`: clamped to `[0.0, 1.0]`
-    /// - `scrollbar_width`: clamped to `[0.0, 20.0]`
+    /// Return a copy with every bounded appearance value held to its
+    /// [`Bound`].
     #[must_use]
     pub fn clamped(self) -> Self {
         Self {
-            font_size: self.font_size.clamp(4.0, 72.0),
-            opacity: self.opacity.clamp(0.0, 1.0),
-            scrollbar_width: self.scrollbar_width.clamp(0.0, 20.0),
-            focus_border_width: self.focus_border_width.clamp(1.0, 10.0),
+            font_size: FONT_SIZE_BOUND.clamp(self.font_size),
+            font_weight: FONT_WEIGHT_BOUND.clamp(self.font_weight),
+            font_weight_bold: FONT_WEIGHT_BOUND.clamp(self.font_weight_bold),
+            line_padding: LINE_PADDING_BOUND.clamp(self.line_padding),
+            opacity: OPACITY_BOUND.clamp(self.opacity),
+            scrollbar_width: SCROLLBAR_WIDTH_BOUND.clamp(self.scrollbar_width),
+            focus_border_width: FOCUS_BORDER_WIDTH_BOUND.clamp(self.focus_border_width),
+            tab_bar_padding: TAB_BAR_PADDING_BOUND.clamp(self.tab_bar_padding),
+            status_bar_height: STATUS_BAR_HEIGHT_BOUND.clamp(self.status_bar_height),
+            tab_height: TAB_HEIGHT_BOUND.clamp(self.tab_height),
             ..self
         }
+    }
+}
+
+impl ScribeConfig {
+    /// Return a copy with every `*_BOUND` applied, plus the two floors the
+    /// runtime itself enforces (the update-check interval and a state timeout).
+    ///
+    /// Every path that reads a config from a file goes through this, so a
+    /// hand-edited value outside a bound is corrected before anything uses it
+    /// rather than at the first place that happens to clamp. The
+    /// `*_SETTINGS_RANGE` values are left alone; see [`Bound`].
+    #[must_use]
+    pub fn clamped(mut self) -> Self {
+        self.appearance = self.appearance.clamped();
+
+        let terminal = &mut self.terminal;
+        terminal.scrollback_lines = SCROLLBACK_LINES_BOUND.clamp(terminal.scrollback_lines);
+        terminal.prompt_bar.font_size =
+            terminal.prompt_bar.font_size.map(|size| PROMPT_BAR_FONT_SIZE_BOUND.clamp(size));
+        terminal.ai_session.indicator_height =
+            INDICATOR_HEIGHT_BOUND.clamp(terminal.ai_session.indicator_height);
+        terminal.clipboard_policy.max_write_bytes =
+            CLIPBOARD_MAX_WRITE_BYTES_BOUND.clamp(terminal.clipboard_policy.max_write_bytes);
+        let states = &mut terminal.ai_session.ai_states;
+        for entry in [
+            &mut states.processing,
+            &mut states.waiting_for_input,
+            &mut states.permission_prompt,
+            &mut states.error,
+            &mut states.waiting_for_background,
+        ] {
+            entry.timeout_secs = entry.timeout_secs.max(AI_STATE_TIMEOUT_SECS_SETTINGS_RANGE.min);
+        }
+
+        self.update.check_interval_secs =
+            self.update.check_interval_secs.max(UPDATE_CHECK_INTERVAL_MIN_SECS);
+        self
     }
 }
 
@@ -426,16 +554,12 @@ fn default_pulse_duration() -> u32 {
 
 /// Configuration for AI indicator states shared by supported coding tools.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AiStateStylesConfig {
-    #[serde(default = "default_processing_entry")]
     pub processing: AiStateEntry,
-    #[serde(default = "default_waiting_for_input_entry")]
     pub waiting_for_input: AiStateEntry,
-    #[serde(default = "default_permission_prompt_entry")]
     pub permission_prompt: AiStateEntry,
-    #[serde(default = "default_error_entry")]
     pub error: AiStateEntry,
-    #[serde(default = "default_waiting_for_background_entry")]
     pub waiting_for_background: AiStateEntry,
 }
 
@@ -480,21 +604,17 @@ pub enum ContextBand {
 /// are accepted (no parse error) so partial overrides remain forgiving; users
 /// who want a Warn band must keep `warn <= danger`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AiContextThresholds {
     /// Percentage at which usage enters the Warn band (default: 70).
-    #[serde(default = "default_warn_threshold")]
     pub warn: u8,
     /// Percentage at which usage enters the Danger band (default: 90).
-    #[serde(default = "default_danger_threshold")]
     pub danger: u8,
     /// Hex color for the Ok band (default: `#5fa05f`).
-    #[serde(default = "default_ok_color")]
     pub ok_color: String,
     /// Hex color for the Warn band (default: `#d4a017`).
-    #[serde(default = "default_warn_color")]
     pub warn_color: String,
     /// Hex color for the Danger band (default: `#c83030`).
-    #[serde(default = "default_danger_color")]
     pub danger_color: String,
 }
 
@@ -615,10 +735,9 @@ fn default_waiting_for_background_entry() -> AiStateEntry {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StatusBarComputeStatsConfig {
-    #[serde(default = "default_true")]
     pub cpu: bool,
-    #[serde(default = "default_true")]
     pub gpu: bool,
 }
 
@@ -629,10 +748,10 @@ impl Default for StatusBarComputeStatsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StatusBarUsageStatsConfig {
     #[serde(default, flatten)]
     pub compute: StatusBarComputeStatsConfig,
-    #[serde(default = "default_true")]
     pub memory: bool,
 }
 
@@ -643,10 +762,10 @@ impl Default for StatusBarUsageStatsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StatusBarStatsConfig {
     #[serde(default, flatten)]
     pub usage: StatusBarUsageStatsConfig,
-    #[serde(default = "default_true")]
     pub network: bool,
 }
 
@@ -657,10 +776,9 @@ impl Default for StatusBarStatsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TerminalClipboardConfig {
-    #[serde(default = "default_true")]
     pub copy_on_select: bool,
-    #[serde(default = "default_true")]
     pub claude_copy_cleanup: bool,
 }
 
@@ -724,12 +842,10 @@ pub enum SmartSelectionActionKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SmartSelectionAction {
-    #[serde(default)]
     pub kind: SmartSelectionActionKind,
-    #[serde(default)]
     pub parameter: String,
-    #[serde(default)]
     pub parameter_mode: SmartSelectionParameterMode,
 }
 
@@ -744,18 +860,13 @@ impl Default for SmartSelectionAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SmartSelectionRule {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub name: String,
-    #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default)]
     pub regex: String,
-    #[serde(default)]
     pub precision: SmartSelectionPrecision,
-    #[serde(default)]
     pub actions: Vec<SmartSelectionAction>,
 }
 
@@ -773,13 +884,10 @@ impl Default for SmartSelectionRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SmartSelectionConfig {
-    #[serde(
-        default = "default_smart_selection_activation",
-        deserialize_with = "deserialize_smart_selection_activation"
-    )]
+    #[serde(deserialize_with = "deserialize_smart_selection_activation")]
     pub activation: SmartSelectionActivation,
-    #[serde(default = "default_smart_selection_rules")]
     pub rules: Vec<SmartSelectionRule>,
 }
 
@@ -928,22 +1036,19 @@ pub struct TerminalAiIntegrationConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TerminalAiSessionConfig {
     /// When `true` (default), block `CSI 3 J` (clear scrollback) from AI
     /// sessions so the user's scrollback history is preserved. When `false`,
     /// the sequence is passed through, matching standard terminal behaviour.
-    #[serde(default = "default_true")]
     pub preserve_ai_scrollback: bool,
     /// Per-state configuration for AI indicators.
-    #[serde(default, alias = "claude_states")]
+    #[serde(alias = "claude_states")]
     pub ai_states: AiStateStylesConfig,
     /// Thresholds and colors for the AI context-window usage indicator.
-    #[serde(default)]
     pub context_thresholds: AiContextThresholds,
     /// Height of the AI state indicator bar in pixels.
-    #[serde(default = "default_indicator_height")]
     pub indicator_height: f32,
-    #[serde(default)]
     pub shell_integration: ShellIntegrationConfig,
 }
 
@@ -974,17 +1079,18 @@ pub struct TerminalScrollConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TerminalPromptBarConfig {
     /// Show first/latest prompt text in AI terminal panes.
-    #[serde(default = "default_true", rename = "prompt_bar")]
+    #[serde(rename = "prompt_bar")]
     pub enabled: bool,
     /// Font size for prompt bar text. `None` — the default — follows
     /// `appearance.font_size`, so the strip reads at the same size as the
     /// terminal text beside it; a value here is an explicit override.
-    #[serde(default, rename = "prompt_bar_font_size")]
+    #[serde(rename = "prompt_bar_font_size")]
     pub font_size: Option<f32>,
     /// Where the prompt bar appears relative to the terminal content.
-    #[serde(default, rename = "prompt_bar_position")]
+    #[serde(rename = "prompt_bar_position")]
     pub position: PromptBarPosition,
 }
 
@@ -1155,23 +1261,20 @@ impl<'de> Deserialize<'de> for ClipboardPolicyConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TerminalConfig {
-    #[serde(default = "default_scrollback_lines")]
     pub scrollback_lines: u32,
     #[serde(default, flatten)]
     pub clipboard: TerminalClipboardConfig,
-    #[serde(default)]
     pub smart_selection: SmartSelectionConfig,
     #[serde(default, flatten)]
     pub ai_integration: TerminalAiIntegrationConfig,
     #[serde(default, flatten)]
     pub ai_session: TerminalAiSessionConfig,
     /// Which system stats are shown in the status bar.
-    #[serde(default)]
     pub status_bar_stats: StatusBarStatsConfig,
     #[serde(default, flatten)]
     pub scroll: TerminalScrollConfig,
-    #[serde(default)]
     pub env_persistence: TerminalEnvPersistenceConfig,
     #[serde(default, flatten)]
     pub prompt_bar: TerminalPromptBarConfig,
@@ -1180,25 +1283,22 @@ pub struct TerminalConfig {
     /// Enable the enhanced (Kitty) keyboard protocol when an application
     /// negotiates it. When `false`, key encoding stays legacy regardless of
     /// negotiation.
-    #[serde(default = "default_true")]
     pub keyboard_protocol_enhanced: bool,
     /// OSC 52 clipboard read/write policy (spec 010). Stored under the
     /// `terminal.clipboard` TOML sub-table; distinct from the flattened
     /// `TerminalClipboardConfig` above whose fields live as top-level
     /// `terminal.*` keys for backward compatibility.
-    #[serde(default, rename = "clipboard")]
+    #[serde(rename = "clipboard")]
     pub clipboard_policy: ClipboardPolicyConfig,
     /// Require confirmation before sending a risky paste (multi-line or
     /// containing control/escape bytes) to the PTY, but only when the focused
     /// application has not enabled bracketed paste (spec 011). Opt-in; defaults
     /// off, so absent configs keep today's unconditional paste behavior.
-    #[serde(default)]
     pub paste_confirmation: bool,
     /// Terminal graphics (Kitty/Sixel) master switch, stored under the
     /// `terminal.images` TOML sub-table (spec 020). Default-on; turning it off
     /// is the rollback path that stops advertising, replying, decoding, and
     /// retaining image data without touching the text pipeline.
-    #[serde(default)]
     pub images: TerminalImagesConfig,
     /// Program Resume Protocol (OSC 7577) policy, stored under the
     /// `terminal.program_resume` TOML sub-table.
@@ -1235,10 +1335,10 @@ impl Default for TerminalConfig {
 /// flattened legacy `terminal.*` keys.
 // @lat: [[terminal-images#Terminal Images#Image Master Switch]]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TerminalImagesConfig {
     /// Whether Scribe may advertise, parse, decode, retain, and render
     /// terminal graphics at all. Off means every session degrades to text.
-    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
@@ -1268,8 +1368,8 @@ impl TerminalConfig {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ShellIntegrationConfig {
-    #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
@@ -1283,6 +1383,13 @@ fn default_scrollback_lines() -> u32 {
     10_000
 }
 
+/// Largest `terminal.scrollback_lines` any grid is built with, to bound memory.
+///
+/// The server's session grids, the client's display grids, and the settings
+/// control all clamp to this one number, so a saved value can never mean a
+/// different history depth on each side.
+pub const MAX_SCROLLBACK_LINES: u32 = 100_000;
+
 fn default_indicator_height() -> f32 {
     2.0
 }
@@ -1292,135 +1399,80 @@ fn default_indicator_height() -> f32 {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct KeybindingsConfig {
     // Panes
-    #[serde(default = "default_split_vertical")]
     pub split_vertical: KeyComboList,
-    #[serde(default = "default_split_horizontal")]
     pub split_horizontal: KeyComboList,
-    #[serde(default = "default_close_pane")]
     pub close_pane: KeyComboList,
-    #[serde(default = "default_cycle_pane")]
     pub cycle_pane: KeyComboList,
-    #[serde(default = "default_focus_left")]
     pub focus_left: KeyComboList,
-    #[serde(default = "default_focus_right")]
     pub focus_right: KeyComboList,
-    #[serde(default = "default_focus_up")]
     pub focus_up: KeyComboList,
-    #[serde(default = "default_focus_down")]
     pub focus_down: KeyComboList,
-    #[serde(default = "default_equalize")]
     pub equalize: KeyComboList,
 
     // Workspaces
-    #[serde(default = "default_workspace_split_vertical")]
     pub workspace_split_vertical: KeyComboList,
-    #[serde(default = "default_workspace_split_horizontal")]
     pub workspace_split_horizontal: KeyComboList,
-    #[serde(default = "default_workspace_focus_left")]
     pub workspace_focus_left: KeyComboList,
-    #[serde(default = "default_workspace_focus_right")]
     pub workspace_focus_right: KeyComboList,
-    #[serde(default = "default_workspace_focus_up")]
     pub workspace_focus_up: KeyComboList,
-    #[serde(default = "default_workspace_focus_down")]
     pub workspace_focus_down: KeyComboList,
 
     // Tabs
-    #[serde(default = "default_new_tab")]
     pub new_tab: KeyComboList,
-    #[serde(default = "default_new_claude_tab")]
     pub new_claude_tab: KeyComboList,
-    #[serde(default = "default_new_claude_resume_tab")]
     pub new_claude_resume_tab: KeyComboList,
-    #[serde(default = "default_new_codex_tab")]
     pub new_codex_tab: KeyComboList,
-    #[serde(default = "default_new_codex_resume_tab")]
     pub new_codex_resume_tab: KeyComboList,
-    #[serde(default = "default_new_pi_tab")]
     pub new_pi_tab: KeyComboList,
-    #[serde(default = "default_close_tab")]
     pub close_tab: KeyComboList,
-    #[serde(default = "default_next_tab")]
     pub next_tab: KeyComboList,
-    #[serde(default = "default_prev_tab")]
     pub prev_tab: KeyComboList,
-    #[serde(default = "default_select_tab_1")]
     pub select_tab_1: KeyComboList,
-    #[serde(default = "default_select_tab_2")]
     pub select_tab_2: KeyComboList,
-    #[serde(default = "default_select_tab_3")]
     pub select_tab_3: KeyComboList,
-    #[serde(default = "default_select_tab_4")]
     pub select_tab_4: KeyComboList,
-    #[serde(default = "default_select_tab_5")]
     pub select_tab_5: KeyComboList,
-    #[serde(default = "default_select_tab_6")]
     pub select_tab_6: KeyComboList,
-    #[serde(default = "default_select_tab_7")]
     pub select_tab_7: KeyComboList,
-    #[serde(default = "default_select_tab_8")]
     pub select_tab_8: KeyComboList,
-    #[serde(default = "default_select_tab_9")]
     pub select_tab_9: KeyComboList,
 
     // Clipboard
-    #[serde(default = "default_copy")]
     pub copy: KeyComboList,
-    #[serde(default = "default_paste")]
     pub paste: KeyComboList,
 
     // Navigation
-    #[serde(default = "default_scroll_up")]
     pub scroll_up: KeyComboList,
-    #[serde(default = "default_scroll_down")]
     pub scroll_down: KeyComboList,
-    #[serde(default = "default_scroll_top")]
     pub scroll_top: KeyComboList,
-    #[serde(default = "default_scroll_bottom")]
     pub scroll_bottom: KeyComboList,
-    #[serde(default = "default_find")]
     pub find: KeyComboList,
-    #[serde(default = "default_prompt_jump_up")]
     pub prompt_jump_up: KeyComboList,
-    #[serde(default = "default_prompt_jump_down")]
     pub prompt_jump_down: KeyComboList,
-    #[serde(default = "default_jump_to_failure")]
     pub jump_to_failure: KeyComboList,
 
     // View
-    #[serde(default = "default_zoom_in")]
     pub zoom_in: KeyComboList,
-    #[serde(default = "default_zoom_out")]
     pub zoom_out: KeyComboList,
-    #[serde(default = "default_zoom_reset")]
     pub zoom_reset: KeyComboList,
 
     // Window
-    #[serde(default = "default_new_window")]
     pub new_window: KeyComboList,
 
     // General
-    #[serde(default = "default_command_palette")]
     pub command_palette: KeyComboList,
-    #[serde(default = "default_settings")]
     pub settings: KeyComboList,
 
     // Terminal shortcuts (send escape sequences to PTY)
-    #[serde(default = "default_word_left")]
     pub word_left: KeyComboList,
-    #[serde(default = "default_word_right")]
     pub word_right: KeyComboList,
-    #[serde(default = "default_delete_word_backward")]
     pub delete_word_backward: KeyComboList,
-    #[serde(default = "default_delete_word_backward_ctrl")]
     pub delete_word_backward_ctrl: KeyComboList,
-    #[serde(default = "default_delete_word_forward")]
     pub delete_word_forward: KeyComboList,
-    #[serde(default = "default_line_start")]
     pub line_start: KeyComboList,
-    #[serde(default = "default_line_end")]
     pub line_end: KeyComboList,
 }
 
@@ -1898,10 +1950,9 @@ fn default_badge_colors() -> Vec<String> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WorkspacesConfig {
-    #[serde(default)]
     pub roots: Vec<String>,
-    #[serde(default = "default_badge_colors")]
     pub badge_colors: Vec<String>,
 }
 
@@ -1970,12 +2021,10 @@ pub enum UpdateChannel {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UpdateConfig {
-    #[serde(default = "default_update_enabled")]
     pub enabled: bool,
-    #[serde(default = "default_update_check_interval_secs")]
     pub check_interval_secs: u64,
-    #[serde(default)]
     pub channel: UpdateChannel,
 }
 
@@ -2028,18 +2077,15 @@ pub enum NotifyTimeoutMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NotificationsConfig {
     /// Enable desktop notifications when an AI session finishes processing.
-    #[serde(default = "default_true")]
     pub enabled: bool,
     /// When notifications should fire relative to window/tab focus.
-    #[serde(default)]
     pub condition: NotifyCondition,
     /// Linux-only timeout mode for desktop notifications.
-    #[serde(default)]
     pub timeout_mode: NotifyTimeoutMode,
     /// Timeout used when `timeout_mode` is `Custom`.
-    #[serde(default = "default_notification_timeout_secs")]
     pub timeout_secs: u32,
 }
 
@@ -2098,27 +2144,16 @@ fn default_agent_activity_dwell_ms() -> u64 {
 /// Default-safe policy and bounded limits for the local agent API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentApiConfig {
-    #[serde(default)]
     pub read_metadata: AgentPolicyMode,
-    #[serde(default)]
     pub read_content: AgentPolicyMode,
-    #[serde(default)]
     pub dispatch_action: AgentPolicyMode,
-    #[serde(default)]
     pub dispatch_destructive_action: AgentPolicyMode,
-    #[serde(default)]
     pub write_input: AgentPolicyMode,
-    #[serde(default = "default_agent_max_response_bytes")]
     pub max_response_bytes: u64,
-    #[serde(default = "default_agent_max_scrollback_lines")]
     pub max_scrollback_lines: u32,
-    #[serde(default = "default_agent_max_input_bytes")]
     pub max_input_bytes: u64,
-    #[serde(default = "default_agent_prompt_timeout_ms")]
     pub prompt_timeout_ms: u64,
-    #[serde(default = "default_agent_burst_window_ms")]
     pub burst_window_ms: u64,
-    #[serde(default = "default_agent_activity_dwell_ms")]
     pub activity_dwell_ms: u64,
 }
 
@@ -2215,40 +2250,35 @@ impl<'de> Deserialize<'de> for AgentApiConfig {
 /// the feature stays fully off — because the field carries `#[serde(default)]`
 /// on [`ScribeConfig`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RemoteConfig {
     /// Whether remote window control is enabled. Default `false`: the TCP
     /// listener exists only while this is `true` (FR-001), and disabling it
     /// severs live remote connections within 2 s (FR-016).
-    #[serde(default)]
     pub enabled: bool,
     /// TCP port for the remote listener, bound on the machine's tailnet
     /// addresses only, never `0.0.0.0` (FR-002). Rebound live on change via the
     /// config-reload path; no server restart.
-    #[serde(default = "default_remote_port")]
     pub port: u16,
     /// The nested `[remote.lan]` sub-table (feature 014 — LAN remote window
     /// control without Tailscale). A separate opt-in from the tailnet
     /// `enabled`/`port` fields above; a missing `[remote.lan]` table
     /// deserializes to [`LanRemoteConfig`] defaults (the LAN transport stays
     /// off).
-    #[serde(default)]
     pub lan: LanRemoteConfig,
     /// Feature 015: how a shared window admits and authorizes remote
     /// participants (FR-004). Default [`SharingMode::SingleController`] keeps
     /// feature 013's exclusive single-writer behavior, so an existing config
     /// file loads with legacy behavior (FR-014). Applied live over the
     /// config-reload path; no server restart.
-    #[serde(default)]
     pub sharing_mode: SharingMode,
     /// How a phone takes control of a session: at once, or after this
     /// machine approves. Default [`ControlAcquisition::FreeClaim`].
-    #[serde(default)]
     pub control_acquisition: ControlAcquisition,
     /// Feature 015: maximum number of REMOTE participants a shared window
     /// admits; the local owner is always exempt (FR-007, FR-018). `None`
     /// (default) means unlimited; an over-limit join is refused with the
     /// existing busy-style refusal.
-    #[serde(default)]
     pub participant_limit: Option<u32>,
 }
 
@@ -2305,20 +2335,19 @@ pub enum ControlAcquisition {
 /// The `[remote.lan]` TOML sub-table (feature 014 — LAN remote window control
 /// without Tailscale). Nested under [`RemoteConfig`]; a missing table
 /// deserializes to these defaults — the LAN transport stays fully off —
-/// because the field carries `#[serde(default)]` on [`RemoteConfig`]. This is a
-/// separate opt-in from the tailnet `[remote]` listener (FR-012).
+/// because [`RemoteConfig`] fills a missing key from its own `Default`. This
+/// is a separate opt-in from the tailnet `[remote]` listener (FR-012).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LanRemoteConfig {
     /// Whether LAN remote window control is enabled. Default `false`: a
     /// separate opt-in from the tailnet `[remote]` listener (FR-012). Even when
     /// `true`, the LAN transport is dormant unless the machine is on a trusted
     /// network (FR-018).
-    #[serde(default)]
     pub enabled: bool,
     /// TCP port for the LAN listener, bound on the physical LAN address only
     /// (distinct from the tailnet `46061`). Rebound live on change via the
     /// config-reload path; no server restart.
-    #[serde(default = "default_lan_port")]
     pub port: u16,
 }
 
@@ -2345,9 +2374,15 @@ pub fn load_config() -> Result<ScribeConfig, ScribeError> {
         return Ok(ScribeConfig::default());
     };
 
-    let config_path = config_dir.join("config.toml");
+    load_config_from(&config_dir.join("config.toml"))
+}
 
-    let content = match std::fs::read_to_string(&config_path) {
+/// [`load_config`] for an explicit file, for a caller that has to name the
+/// file it reads: one that reloads the same path later, or a test.
+///
+/// Returns `ScribeConfig::default()` if the file does not exist.
+pub fn load_config_from(config_path: &Path) -> Result<ScribeConfig, ScribeError> {
+    let content = match std::fs::read_to_string(config_path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::info!(?config_path, "no config file found, using defaults");
@@ -2361,16 +2396,25 @@ pub fn load_config() -> Result<ScribeConfig, ScribeError> {
     };
 
     tracing::info!(?config_path, "loading config");
+    parse_config(&content, config_path)
+}
 
-    let mut config: ScribeConfig = toml::from_str(&content)
+/// Parse the text of a config file, as [`load_config_from`] does once it has
+/// read it. For a caller that has to decide something from the text it read
+/// (whether there is anything in it, say) and must then parse that same
+/// text, not read the file a second time. `config_path` is only named in
+/// logs.
+pub fn parse_config(content: &str, config_path: &Path) -> Result<ScribeConfig, ScribeError> {
+    let mut config: ScribeConfig = toml::from_str(content)
         .map_err(|e| ScribeError::ConfigError { reason: format!("config parse error: {e}") })?;
 
-    config.appearance = config.appearance.clamped();
+    config = config.clamped();
 
     #[cfg(target_os = "macos")]
-    if migrate_legacy_macos_keybindings(&mut config, &content) {
+    if migrate_legacy_macos_keybindings(&mut config, content) {
         tracing::info!(?config_path, "migrated legacy non-mac keybindings to macOS defaults");
     }
+    tracing::debug!(?config_path, "parsed config");
 
     Ok(config)
 }
@@ -2593,6 +2637,366 @@ mod tests {
     };
     use crate::agent::AgentPolicyMode;
     use crate::ai_state::AiProvider;
+
+    /// What a struct holds when its table is present but empty must be what
+    /// `Default` gives when the table is absent, and so must what it holds when
+    /// any one key is left out of an otherwise complete table. Compared through
+    /// `Debug`, which every config struct derives and which shows every field.
+    fn assert_empty_table_is_default<T>(name: &str)
+    where
+        T: Default + std::fmt::Debug + serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let wanted = format!("{:#?}", T::default());
+        let parsed: T = toml::from_str("")
+            .unwrap_or_else(|error| panic!("{name} does not parse from an empty table: {error}"));
+        assert_eq!(
+            format!("{parsed:#?}"),
+            wanted,
+            "{name}: an empty table and an absent one give different defaults"
+        );
+
+        let toml::Value::Table(complete) =
+            toml::Value::try_from(T::default()).expect("a config struct serializes")
+        else {
+            panic!("{name} does not serialize as a table");
+        };
+        for key in complete.keys() {
+            let mut partial = complete.clone();
+            partial.remove(key);
+            let reparsed: T = toml::Value::Table(partial)
+                .try_into()
+                .unwrap_or_else(|error| panic!("{name} without `{key}` does not parse: {error}"));
+            assert_eq!(
+                format!("{reparsed:#?}"),
+                wanted,
+                "{name}: a missing `{key}` is not its default"
+            );
+        }
+    }
+
+    // @lat: [[test#Test Harness#Config bounds#An empty table equals the default]]
+    /// `[keybindings]` as a fresh install writes it off macOS. See
+    /// [`keybindings_keep_their_key_names_and_defaults`].
+    const DEFAULT_KEYBINDINGS: &str = r#"split_vertical = ['ctrl+shift+\']
+split_horizontal = ["ctrl+shift+-"]
+close_pane = ["ctrl+shift+w"]
+cycle_pane = ["ctrl+tab"]
+focus_left = ["shift+ctrl+alt+left"]
+focus_right = ["shift+ctrl+alt+right"]
+focus_up = ["shift+ctrl+alt+up"]
+focus_down = ["shift+ctrl+alt+down"]
+equalize = ["ctrl+shift+e"]
+workspace_split_vertical = ['ctrl+alt+\']
+workspace_split_horizontal = ["ctrl+alt+-"]
+workspace_focus_left = ["ctrl+alt+left"]
+workspace_focus_right = ["ctrl+alt+right"]
+workspace_focus_up = ["ctrl+alt+up"]
+workspace_focus_down = ["ctrl+alt+down"]
+new_tab = ["ctrl+shift+t"]
+new_claude_tab = ["ctrl+alt+c"]
+new_claude_resume_tab = ["ctrl+alt+r"]
+new_codex_tab = ["ctrl+alt+x"]
+new_codex_resume_tab = ["ctrl+alt+e"]
+new_pi_tab = ["ctrl+alt+z"]
+close_tab = ["ctrl+shift+q"]
+next_tab = ["ctrl+pagedown"]
+prev_tab = ["ctrl+pageup"]
+select_tab_1 = ["alt+1"]
+select_tab_2 = ["alt+2"]
+select_tab_3 = ["alt+3"]
+select_tab_4 = ["alt+4"]
+select_tab_5 = ["alt+5"]
+select_tab_6 = ["alt+6"]
+select_tab_7 = ["alt+7"]
+select_tab_8 = ["alt+8"]
+select_tab_9 = ["alt+9"]
+copy = ["ctrl+shift+c"]
+paste = ["ctrl+shift+v"]
+scroll_up = ["shift+pageup"]
+scroll_down = ["shift+pagedown"]
+scroll_top = ["shift+home"]
+scroll_bottom = ["shift+end"]
+find = ["ctrl+shift+f"]
+prompt_jump_up = ["ctrl+shift+z"]
+prompt_jump_down = ["ctrl+shift+x"]
+jump_to_failure = ["ctrl+shift+b"]
+zoom_in = ["ctrl+="]
+zoom_out = ["ctrl+-"]
+zoom_reset = ["ctrl+0"]
+new_window = ["ctrl+shift+n"]
+command_palette = ["ctrl+shift+p"]
+settings = ["ctrl+,"]
+word_left = ["ctrl+left"]
+word_right = ["ctrl+right"]
+delete_word_backward = ["alt+backspace"]
+delete_word_backward_ctrl = ["ctrl+backspace"]
+delete_word_forward = ["ctrl+delete"]
+line_start = ["ctrl+home"]
+line_end = ["ctrl+end"]
+"#;
+
+    /// The key of every `key = value` line of a flat TOML table, in order.
+    fn toml_keys(table: &str) -> Vec<&str> {
+        table.lines().filter_map(|line| line.split_once(" = ")).map(|(key, _)| key).collect()
+    }
+
+    /// `[keybindings]` is a file format. Every key name is one a user's
+    /// `config.toml` may hold, and every default is what a user who never set
+    /// the key has been pressing. Neither may change as a side effect of how
+    /// the code that reads them is organised, so both are written out here.
+    /// The names are pinned everywhere; the defaults off macOS, where they
+    /// differ by design.
+    #[test]
+    fn keybindings_keep_their_key_names_and_defaults() {
+        let text = toml::to_string(&super::KeybindingsConfig::default()).expect("serialize");
+        assert_eq!(toml_keys(&text), toml_keys(DEFAULT_KEYBINDINGS), "{text}");
+        assert_eq!(toml_keys(DEFAULT_KEYBINDINGS).len(), 56);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(text, DEFAULT_KEYBINDINGS);
+    }
+
+    #[test]
+    fn every_config_struct_parses_from_an_empty_table_as_its_default() {
+        assert_empty_table_is_default::<ScribeConfig>("ScribeConfig");
+        assert_empty_table_is_default::<super::AppearanceConfig>("AppearanceConfig");
+        assert_empty_table_is_default::<super::AiStateStylesConfig>("AiStateStylesConfig");
+        assert_empty_table_is_default::<AiContextThresholds>("AiContextThresholds");
+        assert_empty_table_is_default::<super::StatusBarComputeStatsConfig>(
+            "StatusBarComputeStats",
+        );
+        assert_empty_table_is_default::<super::StatusBarUsageStatsConfig>("StatusBarUsageStats");
+        assert_empty_table_is_default::<super::StatusBarStatsConfig>("StatusBarStatsConfig");
+        assert_empty_table_is_default::<super::TerminalClipboardConfig>("TerminalClipboardConfig");
+        assert_empty_table_is_default::<super::SmartSelectionAction>("SmartSelectionAction");
+        assert_empty_table_is_default::<super::SmartSelectionRule>("SmartSelectionRule");
+        assert_empty_table_is_default::<super::SmartSelectionConfig>("SmartSelectionConfig");
+        assert_empty_table_is_default::<super::TerminalAiIntegrationConfig>(
+            "TerminalAiIntegration",
+        );
+        assert_empty_table_is_default::<super::TerminalAiSessionConfig>("TerminalAiSessionConfig");
+        assert_empty_table_is_default::<super::TerminalScrollConfig>("TerminalScrollConfig");
+        assert_empty_table_is_default::<super::TerminalPromptBarConfig>("TerminalPromptBarConfig");
+        assert_empty_table_is_default::<super::TerminalFocusConfig>("TerminalFocusConfig");
+        assert_empty_table_is_default::<super::TerminalEnvPersistenceConfig>(
+            "TerminalEnvPersistence",
+        );
+        assert_empty_table_is_default::<super::ClipboardPolicyConfig>("ClipboardPolicyConfig");
+        assert_empty_table_is_default::<super::TerminalConfig>("TerminalConfig");
+        assert_empty_table_is_default::<super::TerminalImagesConfig>("TerminalImagesConfig");
+        assert_empty_table_is_default::<super::ShellIntegrationConfig>("ShellIntegrationConfig");
+        assert_empty_table_is_default::<super::KeybindingsConfig>("KeybindingsConfig");
+        assert_empty_table_is_default::<super::WorkspacesConfig>("WorkspacesConfig");
+        assert_empty_table_is_default::<super::GithubCiConfig>("GithubCiConfig");
+        assert_empty_table_is_default::<super::UpdateConfig>("UpdateConfig");
+        assert_empty_table_is_default::<super::NotificationsConfig>("NotificationsConfig");
+        assert_empty_table_is_default::<super::AgentApiConfig>("AgentApiConfig");
+        assert_empty_table_is_default::<RemoteConfig>("RemoteConfig");
+        assert_empty_table_is_default::<super::LanRemoteConfig>("LanRemoteConfig");
+    }
+
+    // @lat: [[test#Test Harness#Config bounds#An empty table equals the default]]
+    #[test]
+    fn a_bare_table_header_in_the_file_changes_nothing() {
+        let absent = format!("{:#?}", ScribeConfig::default());
+        for header in [
+            "appearance",
+            "terminal",
+            "terminal.smart_selection",
+            "terminal.ai_states",
+            "terminal.context_thresholds",
+            "terminal.shell_integration",
+            "terminal.status_bar_stats",
+            "terminal.env_persistence",
+            "terminal.clipboard",
+            "terminal.images",
+            "keybindings",
+            "workspaces",
+            "github_ci",
+            "agent_api",
+            "update",
+            "notifications",
+            "remote",
+            "remote.lan",
+        ] {
+            let parsed: ScribeConfig = toml::from_str(&format!("[{header}]\n"))
+                .unwrap_or_else(|error| panic!("[{header}] alone does not parse: {error}"));
+            assert_eq!(format!("{parsed:#?}"), absent, "an empty [{header}] changed a default");
+        }
+    }
+
+    /// The appearance values every bound applies to, as comparable numbers.
+    fn bounded_appearance(config: &ScribeConfig) -> [f64; 10] {
+        let a = &config.appearance;
+        [
+            f64::from(a.font_size),
+            f64::from(a.font_weight),
+            f64::from(a.font_weight_bold),
+            f64::from(a.line_padding),
+            f64::from(a.opacity),
+            f64::from(a.scrollbar_width),
+            f64::from(a.focus_border_width),
+            f64::from(a.tab_bar_padding),
+            f64::from(a.status_bar_height),
+            f64::from(a.tab_height),
+        ]
+    }
+
+    fn assert_close(actual: impl Into<f64>, expected: impl Into<f64>, what: &str) {
+        let (actual, expected) = (actual.into(), expected.into());
+        assert!((actual - expected).abs() < 1e-6, "{what}: {actual} is not {expected}");
+    }
+
+    fn assert_appearance(config: &ScribeConfig, expected: [f64; 10]) {
+        for (index, (actual, wanted)) in
+            bounded_appearance(config).into_iter().zip(expected).enumerate()
+        {
+            assert_close(actual, wanted, &format!("bounded appearance value {index}"));
+        }
+    }
+
+    fn loaded(text: &str) -> ScribeConfig {
+        toml::from_str::<ScribeConfig>(text).expect("parses").clamped()
+    }
+
+    // @lat: [[test#Test Harness#Config bounds#A loaded config is inside every bound]]
+    #[test]
+    fn values_above_a_bound_load_at_its_maximum() {
+        let big = loaded(
+            r#"
+[appearance]
+font_size = 500.0
+font_weight = 5000
+font_weight_bold = 5000
+line_padding = 900
+opacity = 7.0
+scrollbar_width = 500.0
+focus_border_width = 500.0
+tab_bar_padding = 500.0
+status_bar_height = 500.0
+tab_height = 500.0
+
+[terminal]
+scrollback_lines = 4000000000
+prompt_bar_font_size = 500.0
+indicator_height = 500.0
+
+[terminal.ai_states.error]
+color = "ansi:1"
+pulse_ms = 60000
+timeout_secs = 9000.0
+
+[update]
+check_interval_secs = 31536000
+
+[notifications]
+timeout_secs = 9000
+
+[remote]
+port = 80
+participant_limit = 500
+
+[remote.lan]
+port = 443
+"#,
+        );
+        assert_appearance(
+            &big,
+            [
+                f64::from(super::FONT_SIZE_BOUND.max),
+                f64::from(super::FONT_WEIGHT_BOUND.max),
+                f64::from(super::FONT_WEIGHT_BOUND.max),
+                f64::from(super::LINE_PADDING_BOUND.max),
+                f64::from(super::OPACITY_BOUND.max),
+                f64::from(super::SCROLLBAR_WIDTH_BOUND.max),
+                f64::from(super::FOCUS_BORDER_WIDTH_BOUND.max),
+                f64::from(super::TAB_BAR_PADDING_BOUND.max),
+                f64::from(super::STATUS_BAR_HEIGHT_BOUND.max),
+                f64::from(super::TAB_HEIGHT_BOUND.max),
+            ],
+        );
+        assert_eq!(big.terminal.scrollback_lines, super::MAX_SCROLLBACK_LINES);
+        assert_eq!(big.terminal.prompt_bar.font_size, Some(super::PROMPT_BAR_FONT_SIZE_BOUND.max));
+        assert_close(
+            big.terminal.ai_session.indicator_height,
+            super::INDICATOR_HEIGHT_BOUND.max,
+            "indicator height",
+        );
+
+        // What the runtime acts on as given is not narrowed by loading: a slow
+        // pulse, a long timeout or interval, a chosen port, a large limit.
+        let error = &big.terminal.ai_session.ai_states.error;
+        assert_eq!(error.pulse_ms, 60_000);
+        assert_close(error.timeout_secs, 9000.0, "state timeout");
+        assert_eq!(big.update.check_interval_secs, 31_536_000);
+        assert_eq!(big.notifications.timeout_secs, 9000);
+        assert_eq!((big.remote.port, big.remote.lan.port), (80, 443));
+        assert_eq!(big.remote.participant_limit, Some(500));
+    }
+
+    // @lat: [[test#Test Harness#Config bounds#A loaded config is inside every bound]]
+    #[test]
+    fn values_below_a_bound_load_at_its_minimum() {
+        let small = loaded(
+            r#"
+[appearance]
+font_size = 1.0
+font_weight = 1
+font_weight_bold = 1
+opacity = -3.0
+scrollbar_width = -3.0
+focus_border_width = 0.0
+tab_bar_padding = -3.0
+status_bar_height = 1.0
+tab_height = 1.0
+
+[terminal]
+prompt_bar_font_size = 1.0
+indicator_height = 0.0
+
+[terminal.ai_states.error]
+color = "ansi:1"
+timeout_secs = -5.0
+
+[update]
+check_interval_secs = 1
+"#,
+        );
+        assert_appearance(
+            &small,
+            [
+                f64::from(super::FONT_SIZE_BOUND.min),
+                f64::from(super::FONT_WEIGHT_BOUND.min),
+                f64::from(super::FONT_WEIGHT_BOUND.min),
+                f64::from(super::LINE_PADDING_BOUND.min),
+                f64::from(super::OPACITY_BOUND.min),
+                f64::from(super::SCROLLBAR_WIDTH_BOUND.min),
+                f64::from(super::FOCUS_BORDER_WIDTH_BOUND.min),
+                f64::from(super::TAB_BAR_PADDING_BOUND.min),
+                f64::from(super::STATUS_BAR_HEIGHT_BOUND.min),
+                f64::from(super::TAB_HEIGHT_BOUND.min),
+            ],
+        );
+        assert_eq!(
+            small.terminal.prompt_bar.font_size,
+            Some(super::PROMPT_BAR_FONT_SIZE_BOUND.min)
+        );
+        assert_close(
+            small.terminal.ai_session.indicator_height,
+            super::INDICATOR_HEIGHT_BOUND.min,
+            "indicator height",
+        );
+        // The two floors the runtime enforces itself.
+        assert_close(small.terminal.ai_session.ai_states.error.timeout_secs, 0.0, "state timeout");
+        assert_eq!(small.update.check_interval_secs, super::UPDATE_CHECK_INTERVAL_MIN_SECS);
+
+        // An unset prompt-bar size stays unset, and defaults are untouched.
+        let untouched = ScribeConfig::default().clamped();
+        assert_eq!(untouched.terminal.prompt_bar.font_size, None);
+        assert_eq!(
+            toml::to_string(&untouched).expect("serializes"),
+            toml::to_string(&ScribeConfig::default()).expect("serializes")
+        );
+    }
 
     // @lat: [[test#Test Harness#Pi Provider Compatibility#Provider identity and config]]
     // @lat: [[test#Test Harness#Mobile Shared Input]]

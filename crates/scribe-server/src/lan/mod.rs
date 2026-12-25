@@ -12,9 +12,11 @@
 //! — the physical-network trust gate (task T006), [`tls`] — the async
 //! mutual-TLS layer with the SPKI-pinning verifiers (task T007), and [`trust`]
 //! — the trusted-device store plus the approval state machine (task T008).
+//! `private_store` is how both trust stores are written to disk.
 
 pub mod discovery;
 pub mod identity;
 pub mod network;
+mod private_store;
 pub mod tls;
 pub mod trust;

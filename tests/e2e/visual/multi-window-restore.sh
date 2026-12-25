@@ -1,5 +1,7 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 300
+# e2e-config: multi-window-restore-config.toml
 # Scripted E2E: quitting Scribe with several windows open and relaunching brings
 # every one of them back, and a new window opened afterwards is empty.
 #
@@ -24,6 +26,8 @@
 #
 # Requires: visual container; xdotool, scrot.
 set -e
+
+. /tests/visual/lib.bash
 
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 SERVER_LOG="${SCRIBE_SERVER_LOG:-/output/server.log}"
@@ -85,35 +89,6 @@ focus() {
         || xdotool windowfocus --sync "$wid" 2>/dev/null || true
     # Past the X11 focus guard's 300 ms reactivation debounce.
     sleep 0.8
-}
-
-shot() {
-    sleep 0.3
-    scrot -o "$1"
-    echo "captured $1"
-}
-
-send_keys() {
-    xdotool key --clearmodifiers "$@"
-    sleep 0.5
-}
-
-wait_for_client_exit() {
-    local timeout_secs="$1" started
-    started=$(date +%s)
-    while pgrep -f 'scribe-client' >/dev/null 2>&1; do
-        if [ $(( "$(date +%s)" - started )) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
-    return 0
-}
-
-launch_client() {
-    scribe-client >>"$CLIENT_LOG" 2>&1 &
-    xdotool search --sync --name "Scribe" >/dev/null 2>&1 || true
-    sleep 2
 }
 
 snapshot_count() {
@@ -290,8 +265,8 @@ assert_pi_restored_with() {
 }
 
 # The container runs the server as root, where the protocol is off unless the
-# user opts in. The server reads this at every spawn.
-printf '\n[terminal.program_resume]\nallow_root = true\n' >> "$XDG_CONFIG_HOME/scribe/config.toml"
+# user opts in: the seeded config declared above does, from before the server
+# started.
 rm -f "$PI_RECORD" "$PI_RESUME_ID_FILE"
 focus
 send_keys ctrl+alt+z

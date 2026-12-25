@@ -1,7 +1,10 @@
 #!/bin/bash
+# e2e-env: SCRIBE_SHARED_PANE=1
 # @lat: [[test#Visual E2E Tests#Published columns fit one rendered row]]
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
 set -e
+
+. /tests/visual/lib.bash
 
 # Visual E2E: the columns the client publishes must be the columns it paints.
 #
@@ -15,11 +18,18 @@ set -e
 # published width and the painted width are the same number.
 #
 # Oracle: ink ROWS, measured from the probe line's screenshot band and
-# compared against itself. A line of exactly N characters must occupy one row;
-# a line of N+1 must occupy two. Running both in one pass with one threshold
-# makes the check self-calibrating — there is no absolute pixel budget to tune,
-# and the N+1 case is the positive control proving the measurement can see a
-# wrap at all.
+# compared against itself. The band is cut from the grid rect the client logs
+# beside the published size, so the pane card's outline, which runs down every
+# row on both sides, cannot read as ink. A line of exactly N characters must
+# occupy one row; a line of N+1 must occupy two. Running both in one pass with
+# one threshold makes the check self-calibrating — there is no absolute pixel
+# budget to tune, and the N+1 case is the positive control proving the
+# measurement can see a wrap at all.
+#
+# Rows alone cannot see an over-published width: the PTY and the client's own
+# grid both widen with it, so nothing wraps and the last cell is only clipped.
+# Phase 1 therefore also requires the Nth character to paint its own cell, by
+# how much further right the N-character line's ink reaches than the N-1 one's.
 #
 # The probe hides DECTCEM cursor paint, starts on row 6 rather than row 0, and
 # moves the shell prompt below its two-row crop. That keeps cursor blink,
@@ -27,7 +37,7 @@ set -e
 #
 # Phases:
 #   0. read the cols the client published, and confirm the PTY agrees;
-#   1. N-1 and N characters each paint exactly one row;
+#   1. N-1 and N characters each paint exactly one row, and the Nth is on it;
 #   2. N+1 characters paint two — the wrap detector works.
 #
 # Requires: the shared-pane visual rig, which exports SESSION —
@@ -36,20 +46,16 @@ set -e
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 POLL_TICKS="${POLL_TICKS:-20}"
 
-# The bottom status bar is lit whether or not a pane is attached, and the
-# titlebar carries the tab strip; both would read as ink rows.
-STATUS_BAR_INSET_PX="${STATUS_BAR_INSET_PX:-24}"
-TITLE_BAR_INSET_PX="${TITLE_BAR_INSET_PX:-18}"
 CELL_HEIGHT_PX="${CELL_HEIGHT_PX:-19}"
 PROBE_ROW="${PROBE_ROW:-6}"
 PROBE_BAND_ROWS=2
 PROBE_BAND_H=$(( PROBE_BAND_ROWS * CELL_HEIGHT_PX ))
 PROBE_PROMPT_ROW=$(( PROBE_ROW + PROBE_BAND_ROWS + 2 ))
 
-WIN_X=0
-WIN_Y=0
-WIN_W=0
-WIN_H=0
+WID=""
+GRID_X=0
+GRID_Y=0
+GRID_W=0
 
 fail() {
     echo "FAIL: $1" >&2
@@ -59,39 +65,21 @@ fail() {
     exit 1
 }
 
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
-
 focus() {
-    local wid
-    wid=$(find_window)
-    [ -n "$wid" ] || fail "no Scribe window found"
-    xdotool windowactivate --sync "$wid" 2>/dev/null \
-        || xdotool windowfocus --sync "$wid" 2>/dev/null || true
-    xdotool windowraise "$wid" 2>/dev/null || true
+    WID=$(find_window)
+    [ -n "$WID" ] || fail "no Scribe window found"
+    xdotool windowactivate --sync "$WID" 2>/dev/null \
+        || xdotool windowfocus --sync "$WID" 2>/dev/null || true
+    xdotool windowraise "$WID" 2>/dev/null || true
     sleep 0.3
-    eval "$(xdotool getwindowgeometry --shell "$wid")"
-    WIN_X="$X"
-    WIN_Y="$Y"
-    WIN_W="$WIDTH"
-    WIN_H="$HEIGHT"
 }
 
-# Full-screen capture cropped to the client's grid band: Vulkan surfaces may not
-# be readable per-window, and an uncropped shot catches the WM title bar.
-capture_grid() {
-    local out="$1" band
+# The client window itself, not a root crop at the WM-reported origin: under
+# openbox that origin is the frame's, so the crop slid down by its title bar.
+capture_window() {
     focus
     sleep 0.4
-    scrot -o /output/pane-grid-fullscreen.png
-    band=$(( WIN_H - STATUS_BAR_INSET_PX - TITLE_BAR_INSET_PX ))
-    convert /output/pane-grid-fullscreen.png \
-        -crop "${WIN_W}x${WIN_H}+${WIN_X}+${WIN_Y}" +repage \
-        -crop "${WIN_W}x${band}+0+${TITLE_BAR_INSET_PX}" +repage "$out"
+    import -window "$WID" +repage "$1"
 }
 
 # Rows of the probe line's cropped two-row band that hold any ink.
@@ -102,10 +90,17 @@ capture_grid() {
 probe_rows() {
     local image="$1" value
     value=$(convert "$image" \
-        -crop "${WIN_W}x${PROBE_BAND_H}+0+$(( (PROBE_ROW - 1) * CELL_HEIGHT_PX ))" \
+        -crop "${GRID_W}x${PROBE_BAND_H}+${GRID_X}+$(( GRID_Y + (PROBE_ROW - 1) * CELL_HEIGHT_PX ))" \
         +repage -colorspace Gray -threshold 35% \
         -resize "1x!" -threshold 0.2% -format "%[fx:mean*h]" info:)
     printf '%s' "${value%.*}"
+}
+
+# Columns from the grid's left edge to the right end of the probe line's ink.
+probe_ink_right() {
+    convert "$1" \
+        -crop "${GRID_W}x${CELL_HEIGHT_PX}+${GRID_X}+$(( GRID_Y + (PROBE_ROW - 1) * CELL_HEIGHT_PX ))" \
+        +repage -colorspace Gray -threshold 35% -trim -format '%[fx:page.x+w]' info:
 }
 
 # Paint `$1` copies of '#' on an otherwise clean screen and count only the
@@ -118,7 +113,7 @@ render_line_rows() {
     scribe-test send "$SESSION" \
         "tput civis; clear; tput civis; tput cup $probe_line 0; printf '%.0s#' \$(seq 1 $count); tput cup $prompt_line 0\n"
     scribe-test wait-idle "$SESSION" --ms 800
-    capture_grid "/output/pane-grid-${tag}.png"
+    capture_window "/output/pane-grid-${tag}.png"
     rows=$(probe_rows "/output/pane-grid-${tag}.png")
     printf '%s' "$rows"
 }
@@ -128,15 +123,25 @@ render_line_rows() {
 # so the bytes are `ESC[3mcols ESC[0m ESC[2m= ESC[0m 119` and a literal `cols=`
 # never matches. Message text is uncoloured, which is why the plain-prose greps
 # elsewhere in this suite work; field lookups have to strip the escapes first.
+# The rect is the last painted one, so a size published before the first frame
+# carries zeros. Changing the row count makes the client publish again.
 COLS=""
+NUDGED=0
 for _ in $(seq 1 "$POLL_TICKS"); do
-    COLS=$(sed 's/\x1b\[[0-9;]*m//g' "$CLIENT_LOG" \
-        | grep -o "published a pane's grid size.*cols=[0-9]*" \
-        | tail -1 | grep -o 'cols=[0-9]*' | cut -d= -f2)
-    [ -n "$COLS" ] && break
+    read -r COLS GRID_X GRID_Y GRID_W <<<"$(sed 's/\x1b\[[0-9;]*m//g' "$CLIENT_LOG" \
+        | sed -nE "s/.*published a pane's grid size.* cols=([0-9]+) .* grid_x=([0-9]+)[0-9.]* grid_y=([0-9]+)[0-9.]* grid_w=([0-9]+).*/\1 \2 \3 \4/p" \
+        | tail -1)"
+    [ "${GRID_W:-0}" -gt 0 ] && break
+    if [ -n "$COLS" ] && [ "$NUDGED" -eq 0 ]; then
+        focus
+        eval "$(xdotool getwindowgeometry --shell "$WID")"
+        xdotool windowsize --sync "$WID" "$WIDTH" "$(( HEIGHT - 3 * CELL_HEIGHT_PX ))"
+        NUDGED=1
+    fi
     sleep 0.5
 done
 [ -n "$COLS" ] || fail "PHASE 0: the client never published a pane grid size"
+[ "${GRID_W:-0}" -gt 0 ] || fail "PHASE 0: the client never published a painted grid rect"
 # The fallback grid is COLUMNS (120) cells wide at the nominal metrics and must
 # never reach the server; a real measurement lands a column or two under it.
 echo "PHASE 0: the client published cols=$COLS"
@@ -161,7 +166,12 @@ ROWS_EXACT=$(render_line_rows "$COLS" "exact")
 echo "PHASE 1: $(( COLS - 1 )) chars -> $ROWS_SHORT ink row(s); $COLS chars -> $ROWS_EXACT"
 [ "$ROWS_SHORT" -gt 0 ] && [ "$ROWS_SHORT" = "$ROWS_EXACT" ] \
     || fail "PHASE 1: a line of exactly $COLS characters painted $ROWS_EXACT ink rows where $(( COLS - 1 )) painted $ROWS_SHORT — the client publishes more columns than it renders"
-echo "PHASE 1 PASS: a $COLS-character line occupies exactly one rendered row"
+RIGHT_SHORT=$(probe_ink_right /output/pane-grid-short.png)
+RIGHT_EXACT=$(probe_ink_right /output/pane-grid-exact.png)
+echo "PHASE 1: ink ends at ${RIGHT_SHORT}px and ${RIGHT_EXACT}px of ${GRID_W}px"
+[ "$(( 4 * (RIGHT_EXACT - RIGHT_SHORT) * (COLS - 1) ))" -ge "$(( 3 * RIGHT_SHORT ))" ] \
+    || fail "PHASE 1: character $COLS added $(( RIGHT_EXACT - RIGHT_SHORT ))px of ink, under three quarters of a cell — the client publishes more columns than it renders"
+echo "PHASE 1 PASS: a $COLS-character line occupies exactly one rendered row, all of it painted"
 
 # ── Phase 2: N+1 characters must wrap (the detector works) ────────
 ROWS_OVER=$(render_line_rows "$(( COLS + 1 ))" "over")

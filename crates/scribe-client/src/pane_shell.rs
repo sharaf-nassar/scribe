@@ -32,25 +32,36 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use gpui::{App, AppContext as _, Entity};
 use scribe_client::divider::{self, Divider};
-use scribe_client::layout::{
-    FocusDirection, LayoutNode, LayoutTree, PaneEdges, PaneId, Rect, SplitDirection,
-};
+use scribe_client::layout::{FocusDirection, LayoutNode, PaneEdges, PaneId, Rect, SplitDirection};
 use scribe_client::pane_tree::PaneTree;
 use scribe_client::prompt_bar::PromptBarData;
 use scribe_client::restore_replay::{
-    PaneRestore, RebuiltWindow, ReplayLaunch, new_shell_binding, snapshot_window_restore,
+    PaneRestore, RebuiltWindow, ReplayLaunch, TabDraft, TabDrafts, new_shell_binding,
+    snapshot_window_restore,
 };
 use scribe_client::restore_state::{LaunchBinding, WindowRestoreState};
 use scribe_client::tab_session::{TabEntry, TabSessions};
 use scribe_client::workspace_drag::WorkspaceDropZone;
 use scribe_client::workspace_layout::{
-    TabState, WindowLayout, WorkspaceDivider, WorkspaceSlot, pane_tree_to_layout_node,
+    WindowLayout, WorkspaceDivider, WorkspaceSlot, pane_tree_to_layout_node,
 };
 use scribe_client::workspace_tree::WorkspaceTree;
 use scribe_common::{
     ids::{SessionId, WindowId, WorkspaceId},
     protocol::{LayoutDirection, PaneTreeNode, WorkspaceTreeError, WorkspaceTreeNode},
+    workspace_tree::WorkspaceLeaf,
 };
+
+/// Where one region's tabs are painted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TabBarBand {
+    /// In the window's titlebar, over a top-row region: the region's left
+    /// edge and width in grid coordinates. The band's height is the titlebar's.
+    Titlebar { x: f32, width: f32 },
+    /// In the strip a lower region reserves at its own top, in grid
+    /// coordinates.
+    Lower(Rect),
+}
 
 /// Accent used when a region's slot cannot be read back out of the layout,
 /// which only happens if a region is removed between two reads in one frame.
@@ -106,6 +117,19 @@ pub enum ClosedPane {
     LastPane,
 }
 
+/// What retiring the pane of a refused launch changed; see
+/// [`PaneShell::retire_refused_launch`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RefusedLaunch {
+    /// The pane that was waiting on the launch, when one was.
+    pub pane: Option<PaneId>,
+    /// Whether the layout changed: a pane, a tab or a region went away.
+    pub changed: bool,
+    /// A region that collapsed and that the server minted, so it has to be
+    /// closed there too.
+    pub closed_region: Option<WorkspaceId>,
+}
+
 /// Server-owned workspace metadata delivered by `WorkspaceInfo` or
 /// `WorkspaceNamed`.
 ///
@@ -155,7 +179,7 @@ pub struct RetiredPanes {
 /// The two always travel together — a pane record is keyed by the id the layout
 /// minted for it — so they are one parameter rather than two.
 struct SnapshotTarget<'a> {
-    layout: &'a mut WindowLayout,
+    tabs: &'a mut TabDrafts,
     panes: &'a mut HashMap<PaneId, PaneRestore>,
 }
 
@@ -169,17 +193,31 @@ pub struct SnapshotSources<'a> {
     pub prompts: &'a HashMap<SessionId, PromptBarData>,
 }
 
+/// What one strip tab owns: its pane split tree, the region that tree
+/// belongs to, and the pane focused inside it.
+///
+/// The three are one record because they have one lifetime. They used to be
+/// three maps keyed by the tab, which every site that opens, re-keys or drops
+/// a tab had to update together.
+struct TabPanes {
+    /// The tab's pane split tree, anchored by the tab's session.
+    tree: Entity<PaneTree>,
+    /// The workspace the tree belongs to.
+    region: WorkspaceId,
+    /// The focused pane in the tree, so switching tabs restores its own pane
+    /// focus rather than inheriting the tab it replaced.
+    focused: PaneId,
+}
+
 /// The per-tab tables a whole-shell rebuild assembles before installing them.
 ///
 /// Both rebuild paths — the cold-restart replay and the hot-reconnect tree
-/// adoption — fill exactly these four, so they travel as one value rather than
-/// as four parallel locals threaded through two nested loops.
+/// adoption — fill exactly these two, so they travel as one value rather than
+/// as parallel locals threaded through two nested loops.
 #[derive(Default)]
 struct TabTrees {
-    trees: HashMap<SessionId, Entity<PaneTree>>,
-    tab_regions: HashMap<SessionId, WorkspaceId>,
+    tabs: HashMap<SessionId, TabPanes>,
     shown_tabs: HashMap<WorkspaceId, SessionId>,
-    focused: HashMap<SessionId, PaneId>,
 }
 
 impl TabTrees {
@@ -190,9 +228,7 @@ impl TabTrees {
         tree: Entity<PaneTree>,
         focused_pane: PaneId,
     ) {
-        self.tab_regions.insert(tab, workspace_id);
-        self.focused.insert(tab, focused_pane);
-        self.trees.insert(tab, tree);
+        self.tabs.insert(tab, TabPanes { tree, region: workspace_id, focused: focused_pane });
     }
 
     /// Mark `tab` as the tree `workspace_id`'s region renders.
@@ -202,17 +238,10 @@ impl TabTrees {
 
     /// Rebuild one saved tab's tree, keyed by the placeholder session id its
     /// replayed `CreateSession` answer replaces.
-    fn restore_tab(
-        &mut self,
-        workspace_id: WorkspaceId,
-        tab: &mut TabState,
-        shown: bool,
-        cx: &mut App,
-    ) {
+    fn restore_tab(&mut self, workspace_id: WorkspaceId, tab: TabDraft, shown: bool, cx: &mut App) {
         let placeholder = tab.session_id;
-        let wanted_focus = tab.restored_focused_pane;
-        let pane_layout = std::mem::replace(&mut tab.pane_layout, LayoutTree::new());
-        let tree = cx.new(|_| PaneTree::from_tree(pane_layout));
+        let wanted_focus = tab.focused_pane;
+        let tree = cx.new(|_| PaneTree::from_tree(tab.pane_layout));
         let panes = tree.read(cx);
         let focused_pane = if panes.all_pane_ids().contains(&wanted_focus) {
             wanted_focus
@@ -270,19 +299,21 @@ pub struct BoardReservation {
 pub struct PaneShell {
     /// Window-level split into workspace regions.
     workspace: Entity<WorkspaceTree>,
-    /// One pane split tree per strip tab, anchored by that tab's session.
-    trees: HashMap<SessionId, Entity<PaneTree>>,
-    /// The workspace each tab tree belongs to.
-    tab_regions: HashMap<SessionId, WorkspaceId>,
+    /// What each strip tab owns — its pane split tree, region and focused
+    /// pane — keyed by the tab's session.
+    tabs: HashMap<SessionId, TabPanes>,
     /// The tab each region is currently rendering.
     shown_tabs: HashMap<WorkspaceId, SessionId>,
-    /// The focused pane in each tab tree, so switching tabs restores its own
-    /// pane focus rather than inheriting the tab it replaced.
-    focused: HashMap<SessionId, PaneId>,
     /// A region that has not received its first strip-tab session yet.
     pending_regions: HashMap<WorkspaceId, Entity<PaneTree>>,
     /// Restored tab roots waiting for their FIFO `CreateSession` answers.
     pending_tab_roots: HashMap<WorkspaceId, VecDeque<SessionId>>,
+    /// The tab each restored region had active, by the id its tree is keyed
+    /// by: the snapshot's placeholder until the tab's answer re-keys it. A
+    /// replay's answers open their tabs in launch order, so the strip ends on
+    /// the last one; the view takes these once the replay is over to put each
+    /// region back on the tab its snapshot showed.
+    restored_active: HashMap<WorkspaceId, SessionId>,
     /// Which session each live pane is showing.
     sessions: HashMap<PaneId, SessionId>,
     /// Panes waiting for a session. A split (or a new tab) asks the server to
@@ -290,6 +321,31 @@ pub struct PaneShell {
     /// so the pane that asked is queued here and claims the next session the
     /// reconcile pass finds unattached.
     pending: VecDeque<PaneId>,
+    /// The launch id each queued pane is waiting on: a split's, a workspace
+    /// split's seed, and every pane of a cold-restart replay. A session whose
+    /// launch id is known takes the pane queued under it, and a refusal that
+    /// names a launch retires exactly that pane, so neither depends on the
+    /// order the answers arrive in.
+    pending_names: HashMap<PaneId, String>,
+    /// The launch id each restored tab root in `pending_tab_roots` waits on,
+    /// by the placeholder its tree is keyed by.
+    tab_root_names: HashMap<SessionId, String>,
+    /// Restored tab trees whose root launch the server refused while other
+    /// panes of the tab are still expected. No tab answer will ever re-key
+    /// such a tree, so the first session adopted into it becomes the tab.
+    orphaned_tab_roots: HashSet<SessionId>,
+    /// Pane sessions that took over an orphaned restored tab since the view
+    /// last asked, for it to promote in the strip.
+    promoted_tabs: Vec<SessionId>,
+    /// Which launch each live session answers, as last handed over by the
+    /// view; see [`Self::set_launch_reports`].
+    reported_launches: HashMap<SessionId, String>,
+    /// Whether a session or tab with no reported launch may still be paired
+    /// by arrival order. False once the server is known to name its answers.
+    pairs_in_arrival_order: bool,
+    /// Launches the server refused, until the reconcile pass retires what
+    /// they had queued here.
+    refused_launches: Vec<String>,
     /// Whether the root region has adopted the server's real workspace ID.
     adopted_server_workspace: bool,
     /// Regions that asked the server for a workspace and are still showing a
@@ -319,14 +375,20 @@ impl PaneShell {
         let tree = cx.new(|_| PaneTree::new());
         Self {
             workspace,
-            trees: HashMap::new(),
-            tab_regions: HashMap::new(),
+            tabs: HashMap::new(),
             shown_tabs: HashMap::new(),
-            focused: HashMap::new(),
             pending_regions: HashMap::from([(workspace_id, tree)]),
             pending_tab_roots: HashMap::new(),
+            restored_active: HashMap::new(),
             sessions: HashMap::new(),
             pending: VecDeque::new(),
+            pending_names: HashMap::new(),
+            tab_root_names: HashMap::new(),
+            orphaned_tab_roots: HashSet::new(),
+            promoted_tabs: Vec::new(),
+            reported_launches: HashMap::new(),
+            pairs_in_arrival_order: true,
+            refused_launches: Vec::new(),
             adopted_server_workspace: false,
             pending_workspaces: VecDeque::new(),
             server_workspaces: HashSet::new(),
@@ -434,9 +496,9 @@ impl PaneShell {
         if let Some(roots) = self.pending_tab_roots.remove(&old_id) {
             self.pending_tab_roots.insert(new_id, roots);
         }
-        for workspace_id in self.tab_regions.values_mut() {
-            if *workspace_id == old_id {
-                *workspace_id = new_id;
+        for panes in self.tabs.values_mut() {
+            if panes.region == old_id {
+                panes.region = new_id;
             }
         }
         self.server_workspaces.remove(&old_id);
@@ -530,7 +592,7 @@ impl PaneShell {
             .tabs()
             .iter()
             .map(|tab| {
-                let tree = self.trees.get(&tab.session_id)?;
+                let tree = self.tab_tree(tab.session_id)?;
                 pane_node_to_wire(tree.read(cx).tree().root(), &self.sessions)
             })
             .collect()
@@ -602,6 +664,10 @@ impl PaneShell {
 
     /// Whether `rect` hangs below the window's top row of regions, and so
     /// carries its own tab bar instead of a titlebar group.
+    ///
+    /// The one definition of a top-row region: reserving the bar, painting
+    /// it, partitioning the strip and every drag hit-test go through this or
+    /// through [`Self::tab_bar_bands`], which is built from it.
     fn is_lower_region(rect: Rect) -> bool {
         rect.y > 0.5
     }
@@ -740,6 +806,32 @@ impl PaneShell {
         self.workspace.read(cx).layout().compute_workspace_rects(viewport)
     }
 
+    /// Where every region's tabs are painted, in tree order: the span of the
+    /// titlebar over a top-row region, or the strip a lower region reserves at
+    /// its own top.
+    pub fn tab_bar_bands(
+        &self,
+        viewport: Rect,
+        tab_bar_height: f32,
+        cx: &App,
+    ) -> Vec<(WorkspaceId, TabBarBand)> {
+        self.workspace
+            .read(cx)
+            .layout()
+            .compute_workspace_rects(viewport)
+            .into_iter()
+            .map(|(workspace_id, rect)| {
+                let band = if Self::is_lower_region(rect) {
+                    let bar = tab_bar_height.min(rect.height);
+                    TabBarBand::Lower(Rect { x: rect.x, y: rect.y, width: rect.width, height: bar })
+                } else {
+                    TabBarBand::Titlebar { x: rect.x, width: rect.width }
+                };
+                (workspace_id, band)
+            })
+            .collect()
+    }
+
     /// The tab-bar strip each lower region reserves at its top, in region
     /// left-to-right, top-to-bottom order.
     pub fn region_bar_rects(
@@ -748,15 +840,11 @@ impl PaneShell {
         tab_bar_height: f32,
         cx: &App,
     ) -> Vec<(WorkspaceId, Rect)> {
-        self.workspace
-            .read(cx)
-            .layout()
-            .compute_workspace_rects(viewport)
+        self.tab_bar_bands(viewport, tab_bar_height, cx)
             .into_iter()
-            .filter(|(_, rect)| Self::is_lower_region(*rect))
-            .map(|(workspace_id, rect)| {
-                let bar = tab_bar_height.min(rect.height);
-                (workspace_id, Rect { x: rect.x, y: rect.y, width: rect.width, height: bar })
+            .filter_map(|(workspace_id, band)| match band {
+                TabBarBand::Lower(rect) => Some((workspace_id, rect)),
+                TabBarBand::Titlebar { .. } => None,
             })
             .collect()
     }
@@ -784,13 +872,15 @@ impl PaneShell {
                 changed |= self.ensure_tab_tree(region.workspace_id, tab.session_id, cx);
             }
             if let Some(active) = region.active_session()
-                && self.tab_regions.get(&active) == Some(&region.workspace_id)
+                && self.tab_region(active) == Some(region.workspace_id)
                 && self.shown_tabs.insert(region.workspace_id, active) != Some(active)
             {
                 changed = true;
             }
         }
-        self.shown_tabs.retain(|workspace_id, tab| self.tab_regions.get(tab) == Some(workspace_id));
+        self.shown_tabs.retain(|workspace_id, tab| {
+            self.tabs.get(tab).is_some_and(|panes| panes.region == *workspace_id)
+        });
         changed |= self.drop_closed_tab_trees(tabs, cx);
         changed
     }
@@ -802,10 +892,15 @@ impl PaneShell {
     /// root pane has no session for a frame, and a restored tab's tree is still
     /// keyed by the placeholder its `CreateSession` answer will replace.
     fn drop_closed_tab_trees(&mut self, tabs: &TabSessions, cx: &App) -> bool {
-        let restoring: HashSet<SessionId> =
-            self.pending_tab_roots.values().flatten().copied().collect();
+        let restoring: HashSet<SessionId> = self
+            .pending_tab_roots
+            .values()
+            .flatten()
+            .chain(&self.orphaned_tab_roots)
+            .copied()
+            .collect();
         let stale: Vec<SessionId> = self
-            .trees
+            .tabs
             .keys()
             .copied()
             .filter(|tab| {
@@ -815,11 +910,9 @@ impl PaneShell {
             })
             .collect();
         for tab in &stale {
-            self.trees.remove(tab);
-            self.focused.remove(tab);
-            self.tab_regions.remove(tab);
+            self.tabs.remove(tab);
         }
-        self.shown_tabs.retain(|_, tab| self.tab_regions.contains_key(tab));
+        self.shown_tabs.retain(|_, tab| self.tabs.contains_key(tab));
         !stale.is_empty()
     }
 
@@ -853,12 +946,12 @@ impl PaneShell {
 
     /// The focused pane of `workspace_id`'s active tab.
     pub fn region_focused_pane(&self, workspace_id: WorkspaceId) -> Option<PaneId> {
-        self.shown_tabs.get(&workspace_id).and_then(|tab| self.focused.get(tab)).copied()
+        self.shown_tabs.get(&workspace_id).and_then(|tab| self.tab_focused_pane(*tab))
     }
 
     /// The session in `tab`'s focused pane, shown or dormant.
     pub fn tab_focused_session(&self, tab: SessionId) -> Option<SessionId> {
-        self.focused.get(&tab).and_then(|pane| self.sessions.get(pane)).copied()
+        self.tab_focused_pane(tab).and_then(|pane| self.sessions.get(&pane)).copied()
     }
 
     /// The session the focused pane is showing.
@@ -885,7 +978,7 @@ impl PaneShell {
         let pane =
             self.sessions.iter().find_map(|(pane, sid)| (*sid == session_id).then_some(*pane))?;
         let tab = self.tab_for_pane(pane, cx)?;
-        let workspace = self.tab_regions.get(&tab).copied()?;
+        let workspace = self.tab_region(tab)?;
         (self.shown_tabs.get(&workspace) == Some(&tab)).then_some((workspace, pane))
     }
 
@@ -903,10 +996,18 @@ impl PaneShell {
                 })
             && let Some(tree) = self.pending_regions.remove(&workspace_id)
         {
-            self.trees.insert(session_id, tree);
-            self.tab_regions.insert(session_id, workspace_id);
+            // A tab that somehow already had a tree keeps the focus it had.
+            let focused = self.tab_focused_pane(session_id).unwrap_or(pane);
+            self.tabs.insert(session_id, TabPanes { tree, region: workspace_id, focused });
             self.shown_tabs.insert(workspace_id, session_id);
-            self.focused.entry(session_id).or_insert(pane);
+        }
+        // A restored tab whose own root was refused is taken over by the
+        // first session placed in it; the view makes that session its tab.
+        if let Some(tab) = self.tab_for_pane(pane, cx)
+            && self.orphaned_tab_roots.remove(&tab)
+        {
+            self.rekey_tab(tab, session_id);
+            self.promoted_tabs.push(session_id);
         }
         self.sessions.insert(pane, session_id).filter(|prev| *prev != session_id)
     }
@@ -915,7 +1016,7 @@ impl PaneShell {
     pub fn focus_pane(&mut self, workspace_id: WorkspaceId, pane: PaneId, cx: &mut App) {
         if let Some(tab) = self.tab_for_pane(pane, cx) {
             self.shown_tabs.insert(workspace_id, tab);
-            self.focused.insert(tab, pane);
+            self.focus_tab_pane(tab, pane);
         }
         if self.focused_workspace_id(cx) != workspace_id {
             self.workspace.update(cx, |tree, ctx| tree.set_focused_workspace(workspace_id, ctx));
@@ -927,20 +1028,233 @@ impl PaneShell {
         !self.pending.is_empty()
     }
 
+    /// Whether anything here is still waiting to be paired with a session:
+    /// a queued pane, a restored tab root, or an orphaned restored tab.
+    pub fn awaits_sessions(&self) -> bool {
+        !self.pending.is_empty()
+            || !self.orphaned_tab_roots.is_empty()
+            || self.pending_tab_roots.values().any(|roots| !roots.is_empty())
+    }
+
+    /// Hand over which launch each live session answers, as the reader has
+    /// recorded it from the server (`SessionCreated.create_launch_id`, or a
+    /// `SessionList`). Every pairing below prefers it to arrival order.
+    ///
+    /// `names_answers` says the server is known to name every create it
+    /// answers. A session it reports without a launch is then not an answer to
+    /// anything this window queued, and is paired with nothing.
+    pub fn set_launch_reports(
+        &mut self,
+        launches: HashMap<SessionId, String>,
+        names_answers: bool,
+    ) {
+        self.reported_launches = launches;
+        self.pairs_in_arrival_order = !names_answers;
+    }
+
+    /// Whether `pane` is still part of the layout.
+    fn pane_exists(&self, pane: PaneId, cx: &App) -> bool {
+        self.tab_for_pane(pane, cx).is_some()
+            || self
+                .pending_regions
+                .values()
+                .any(|tree| tree.read(cx).all_pane_ids().contains(&pane))
+    }
+
     /// Take the pane at the head of the pending queue, dropping panes that have
     /// been closed while their session was in flight.
     pub fn take_pending(&mut self, cx: &App) -> Option<PaneId> {
         while let Some(pane) = self.pending.pop_front() {
-            if self.tab_for_pane(pane, cx).is_some()
-                || self
-                    .pending_regions
-                    .values()
-                    .any(|tree| tree.read(cx).all_pane_ids().contains(&pane))
-            {
+            self.pending_names.remove(&pane);
+            if self.pane_exists(pane, cx) {
                 return Some(pane);
             }
         }
         None
+    }
+
+    /// Take the pane that was queued for `session_id`.
+    ///
+    /// A session whose launch id the server reported takes the pane queued
+    /// under that launch, wherever it sits, and none when no pane waits on it:
+    /// it is then a new tab or a reattach and must not land in a pane some
+    /// other request queued. A session nothing is known about falls back to
+    /// the head of the queue, as every session once did, unless the server
+    /// names its answers: then it is not an answer and takes none. Launch ids
+    /// are minted per request; should two queued panes share one, the older
+    /// goes first.
+    pub fn take_pending_for(&mut self, session_id: SessionId, cx: &App) -> Option<PaneId> {
+        let Some(launch_id) = self.reported_launches.get(&session_id) else {
+            return if self.pairs_in_arrival_order { self.take_pending(cx) } else { None };
+        };
+        let index =
+            self.pending.iter().position(|pane| self.pending_names.get(pane) == Some(launch_id))?;
+        let pane = self.pending.remove(index)?;
+        self.pending_names.remove(&pane);
+        self.pane_exists(pane, cx).then_some(pane)
+    }
+
+    /// Record that the newest queued pane waits on the session `launch_id`
+    /// asks for. Called right after the split that queued it.
+    pub fn name_pending_launch(&mut self, launch_id: &str) {
+        if let Some(pane) = self.pending.back() {
+            self.pending_names.insert(*pane, launch_id.to_owned());
+        }
+    }
+
+    /// The pane sessions that took over an orphaned restored tab since the
+    /// last call, for the caller to turn into strip tabs.
+    pub fn take_promoted_tabs(&mut self) -> Vec<SessionId> {
+        std::mem::take(&mut self.promoted_tabs)
+    }
+
+    /// Remember launches the server refused, for the next
+    /// [`Self::retire_refused_launches`].
+    pub fn queue_refused_launches(&mut self, launch_ids: Vec<String>) {
+        self.refused_launches.extend(launch_ids);
+    }
+
+    /// Retire what each refused launch had queued here; see
+    /// [`Self::retire_refused_launch`].
+    pub fn retire_refused_launches(&mut self, cx: &mut App) -> Vec<RefusedLaunch> {
+        std::mem::take(&mut self.refused_launches)
+            .iter()
+            .map(|launch_id| self.retire_refused_launch(launch_id, cx))
+            .collect()
+    }
+
+    /// Retire the pane that was waiting on `launch_id`, whose session will
+    /// never arrive because the server refused to create it.
+    ///
+    /// Left queued, the pane would claim some later session, and during a
+    /// replay the tab roots would pair off against one answer fewer than the
+    /// panes do. The pane always stops waiting. What else happens depends on
+    /// what it was:
+    ///
+    /// - beside other panes in its tab, it is closed, exactly as closing it
+    ///   by hand would; when it was a restored tab's root, the tab is left for
+    ///   the first of its surviving panes to take over;
+    /// - a restored tab's only pane takes the tab with it, and a region left
+    ///   without any tab collapses as it does when its last session exits;
+    /// - a workspace split's seed takes the region it was to seed with it;
+    /// - any other tab's only pane stays, simply no longer waiting.
+    pub fn retire_refused_launch(&mut self, launch_id: &str, cx: &mut App) -> RefusedLaunch {
+        let mut retired = RefusedLaunch::default();
+        let queued = self
+            .pending
+            .iter()
+            .position(|pane| self.pending_names.get(pane).map(String::as_str) == Some(launch_id));
+        let Some(pane) = queued.and_then(|index| self.pending.remove(index)) else {
+            return retired;
+        };
+        self.pending_names.remove(&pane);
+        retired.pane = Some(pane);
+        match self.tab_for_pane(pane, cx) {
+            Some(tab) => {
+                // A restored tab's tree is keyed by a placeholder that waits
+                // on its root's launch until the tab answer re-keys it.
+                let was_restored_root =
+                    self.tab_root_names.get(&tab).map(String::as_str) == Some(launch_id);
+                self.retire_refused_tab_pane((tab, pane), was_restored_root, &mut retired, cx);
+            }
+            None => self.retire_refused_seed(pane, &mut retired, cx),
+        }
+        retired
+    }
+
+    /// The tab half of [`Self::retire_refused_launch`]: `pane` sits in `tab`'s
+    /// tree.
+    fn retire_refused_tab_pane(
+        &mut self,
+        (tab, pane): (SessionId, PaneId),
+        was_restored_root: bool,
+        retired: &mut RefusedLaunch,
+        cx: &mut App,
+    ) {
+        let Some(tree) = self.tab_tree(tab).cloned() else { return };
+        if was_restored_root {
+            self.forget_restored_root(tab);
+        }
+        if tree.read(cx).all_pane_ids().len() > 1 {
+            let next = tree.read(cx).next_pane(pane);
+            tree.update(cx, |panes, ctx| panes.close(pane, ctx));
+            if self.tab_focused_pane(tab) == Some(pane) {
+                self.focus_tab_pane(tab, next);
+            }
+            if was_restored_root {
+                self.orphaned_tab_roots.insert(tab);
+            }
+            retired.changed = true;
+        } else if was_restored_root || self.orphaned_tab_roots.remove(&tab) {
+            // The tab's only pane, and nothing will ever answer for the tab:
+            // its root was refused just now, or earlier with this pane as
+            // the last survivor.
+            self.drop_refused_tab(tab, retired, cx);
+        }
+    }
+
+    /// Stop `placeholder` waiting for a tab answer.
+    fn forget_restored_root(&mut self, placeholder: SessionId) {
+        self.tab_root_names.remove(&placeholder);
+        for roots in self.pending_tab_roots.values_mut() {
+            roots.retain(|root| *root != placeholder);
+        }
+    }
+
+    /// Drop a restored tab whose only launch was refused, and collapse its
+    /// region when that was the region's only tab.
+    fn drop_refused_tab(&mut self, tab: SessionId, retired: &mut RefusedLaunch, cx: &mut App) {
+        let removed = self.tabs.remove(&tab);
+        retired.changed = true;
+        let Some(workspace_id) = removed.map(|panes| panes.region) else { return };
+        let sibling = self
+            .pending_tab_roots
+            .get(&workspace_id)
+            .and_then(|roots| roots.front().copied())
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .find_map(|(other, panes)| (panes.region == workspace_id).then_some(*other))
+            });
+        if self.shown_tabs.get(&workspace_id) == Some(&tab) {
+            match sibling {
+                Some(other) => self.shown_tabs.insert(workspace_id, other),
+                None => self.shown_tabs.remove(&workspace_id),
+            };
+        }
+        if sibling.is_some() {
+            return;
+        }
+        retired.closed_region = self.remove_region(workspace_id, cx);
+    }
+
+    /// The seed half of [`Self::retire_refused_launch`]: `pane` is the one
+    /// provisional pane of a region a workspace split opened. Nothing else can
+    /// ever fill that region's first tab, so the region goes with it.
+    fn retire_refused_seed(&mut self, pane: PaneId, retired: &mut RefusedLaunch, cx: &mut App) {
+        let region = self.pending_regions.iter().find_map(|(workspace_id, tree)| {
+            tree.read(cx).all_pane_ids().contains(&pane).then_some(*workspace_id)
+        });
+        let Some(workspace_id) = region else { return };
+        if self.workspace.read(cx).layout().workspace_count() <= 1 {
+            return;
+        }
+        self.pending_regions.remove(&workspace_id);
+        retired.closed_region = self.remove_region(workspace_id, cx);
+        retired.changed = true;
+    }
+
+    /// Remove a region that has nothing left to show, returning its id when
+    /// the server minted it and so has to be told. The window's last region is
+    /// never removed.
+    fn remove_region(&mut self, workspace_id: WorkspaceId, cx: &mut App) -> Option<WorkspaceId> {
+        if !self.workspace.update(cx, |window, ctx| window.remove_workspace(workspace_id, ctx)) {
+            return None;
+        }
+        self.pending_workspaces.retain(|id| *id != workspace_id);
+        self.pending_tab_roots.remove(&workspace_id);
+        self.shown_tabs.remove(&workspace_id);
+        self.server_workspaces.take(&workspace_id)
     }
 
     /// Split the focused pane in its active tab and queue the new pane.
@@ -951,11 +1265,11 @@ impl PaneShell {
     ) -> Option<PaneId> {
         let workspace_id = self.focused_workspace_id(cx);
         let tab = *self.shown_tabs.get(&workspace_id)?;
-        let focused = *self.focused.get(&tab)?;
-        let tree = self.trees.get(&tab)?.clone();
+        let focused = self.tab_focused_pane(tab)?;
+        let tree = self.tab_tree(tab)?.clone();
         let new_pane =
             tree.update(cx, |pane_tree, ctx| pane_tree.split(focused, direction, ctx))?;
-        self.focused.insert(tab, new_pane);
+        self.focus_tab_pane(tab, new_pane);
         self.pending.push_back(new_pane);
         Some(new_pane)
     }
@@ -964,13 +1278,13 @@ impl PaneShell {
     pub fn close_focused_pane(&mut self, cx: &mut App) -> ClosedPane {
         let Some(focused) = self.focused_pane(cx) else { return ClosedPane::LastPane };
         let Some(tab) = self.tab_for_pane(focused, cx) else { return ClosedPane::LastPane };
-        let Some(tree) = self.trees.get(&tab).cloned() else { return ClosedPane::LastPane };
+        let Some(tree) = self.tab_tree(tab).cloned() else { return ClosedPane::LastPane };
         if tree.read(cx).all_pane_ids().len() <= 1 {
             return ClosedPane::LastPane;
         }
         let next = tree.read(cx).next_pane(focused);
         tree.update(cx, |panes, ctx| panes.close(focused, ctx));
-        self.focused.insert(tab, next);
+        self.focus_tab_pane(tab, next);
         ClosedPane::Removed {
             sessions: self.sessions.remove(&focused).into_iter().collect(),
             closed_region: None,
@@ -986,13 +1300,13 @@ impl PaneShell {
     pub fn focus_next_pane(&mut self, cx: &mut App) -> Option<PaneId> {
         let workspace_id = self.focused_workspace_id(cx);
         let tab = *self.shown_tabs.get(&workspace_id)?;
-        let focused = *self.focused.get(&tab)?;
-        let tree = self.trees.get(&tab)?;
+        let focused = self.tab_focused_pane(tab)?;
+        let tree = self.tab_tree(tab)?;
         let next = tree.read(cx).next_pane(focused);
         if next == focused {
             return None;
         }
-        self.focused.insert(tab, next);
+        self.focus_tab_pane(tab, next);
         Some(next)
     }
 
@@ -1006,16 +1320,16 @@ impl PaneShell {
     ) -> Option<PaneId> {
         let workspace_id = self.focused_workspace_id(cx);
         let tab = *self.shown_tabs.get(&workspace_id)?;
-        let focused = *self.focused.get(&tab)?;
+        let focused = self.tab_focused_pane(tab)?;
         let region = self.region_rect(workspace_id, viewport, tab_bar_height, cx)?;
-        let tree = self.trees.get(&tab)?;
+        let tree = self.tab_tree(tab)?;
         let pane_tree = tree.read(cx);
         let rects = pane_tree.compute_rects(region);
         let next = pane_tree.find_pane_in_direction(focused, direction, &rects)?;
         if next == focused {
             return None;
         }
-        self.focused.insert(tab, next);
+        self.focus_tab_pane(tab, next);
         Some(next)
     }
 
@@ -1046,66 +1360,128 @@ impl PaneShell {
     /// [`PaneShell::assign_session`] so the caller can stream it and hand it any
     /// restored prompt history.
     fn ensure_tab_tree(&mut self, workspace_id: WorkspaceId, tab: SessionId, cx: &mut App) -> bool {
-        if self.trees.contains_key(&tab) {
+        if self.tabs.contains_key(&tab) {
             return false;
         }
-        let tree = self
-            .pending_tab_roots
-            .get_mut(&workspace_id)
-            .and_then(VecDeque::pop_front)
-            .and_then(|placeholder| {
-                self.tab_regions.remove(&placeholder);
-                let focus = self.focused.remove(&placeholder);
-                let tree = self.trees.remove(&placeholder)?;
-                if let Some(focus) = focus {
-                    self.focused.insert(tab, focus);
-                }
-                Some(tree)
-            })
-            .or_else(|| self.pending_regions.remove(&workspace_id))
-            .unwrap_or_else(|| cx.new(|_| PaneTree::new()));
-        let root = tree.read(cx).initial_pane_id();
-        self.focused.entry(tab).or_insert(root);
-        self.tab_regions.insert(tab, workspace_id);
-        self.trees.insert(tab, tree);
+        // A restored tree keeps the pane focus it was saved with; its region is
+        // the one the strip files the tab under now.
+        let placeholder = self.take_restored_root(workspace_id, tab);
+        let restored = placeholder.and_then(|placeholder| {
+            self.rekey_restored_active(placeholder, tab);
+            self.tabs.remove(&placeholder)
+        });
+        let panes = restored.map_or_else(
+            || {
+                let tree = self
+                    .pending_regions
+                    .remove(&workspace_id)
+                    .unwrap_or_else(|| cx.new(|_| PaneTree::new()));
+                let focused = tree.read(cx).initial_pane_id();
+                TabPanes { tree, region: workspace_id, focused }
+            },
+            |restored| TabPanes { region: workspace_id, ..restored },
+        );
+        self.tabs.insert(tab, panes);
         true
+    }
+
+    /// Take the restored tab root that `tab` answers, out of the ones still
+    /// waiting in `workspace_id`.
+    ///
+    /// A tab whose launch id the server reported takes the root restored for
+    /// that launch and no other, so a refused or unanswered root cannot shift
+    /// every later tab onto its neighbour's tree. A tab nothing is known about
+    /// takes the oldest, as every tab once did, unless the server names its
+    /// answers.
+    fn take_restored_root(
+        &mut self,
+        workspace_id: WorkspaceId,
+        tab: SessionId,
+    ) -> Option<SessionId> {
+        let roots = self.pending_tab_roots.get_mut(&workspace_id)?;
+        let placeholder = match self.reported_launches.get(&tab) {
+            Some(launch_id) => {
+                let index = roots
+                    .iter()
+                    .position(|root| self.tab_root_names.get(root) == Some(launch_id))?;
+                roots.remove(index)?
+            }
+            None if self.pairs_in_arrival_order => roots.pop_front()?,
+            None => return None,
+        };
+        self.tab_root_names.remove(&placeholder);
+        Some(placeholder)
     }
 
     /// Install the per-tab tables a whole-shell rebuild assembled.
     fn install_tab_trees(&mut self, tab_trees: TabTrees) {
-        self.trees = tab_trees.trees;
-        self.tab_regions = tab_trees.tab_regions;
+        self.tabs = tab_trees.tabs;
         self.shown_tabs = tab_trees.shown_tabs;
-        self.focused = tab_trees.focused;
     }
 
     /// Move a tab's tree, focus, and region from `old` onto `new`.
     fn rekey_tab(&mut self, old: SessionId, new: SessionId) {
-        if let Some(tree) = self.trees.remove(&old) {
-            self.trees.insert(new, tree);
-        }
-        if let Some(focus) = self.focused.remove(&old) {
-            self.focused.insert(new, focus);
-        }
-        if let Some(workspace_id) = self.tab_regions.remove(&old) {
-            self.tab_regions.insert(new, workspace_id);
+        if let Some(panes) = self.tabs.remove(&old) {
+            self.tabs.insert(new, panes);
         }
         for tab in self.shown_tabs.values_mut() {
             if *tab == old {
                 *tab = new;
             }
         }
+        self.rekey_restored_active(old, new);
+    }
+
+    /// Follow a restored active tab from the id its tree was keyed by to the
+    /// one it is keyed by now.
+    fn rekey_restored_active(&mut self, old: SessionId, new: SessionId) {
+        for tab in self.restored_active.values_mut() {
+            if *tab == old {
+                *tab = new;
+            }
+        }
+    }
+
+    /// The tabs a replayed snapshot had active, one per region, for the caller
+    /// to show in the strip now that the replay is over. A tab whose launch
+    /// was refused has no tree and is left out. Empty outside a replay.
+    pub fn take_restored_active_tabs(&mut self) -> Vec<SessionId> {
+        std::mem::take(&mut self.restored_active)
+            .into_values()
+            .filter(|tab| self.tabs.contains_key(tab))
+            .collect()
     }
 
     fn tab_for_pane(&self, pane: PaneId, cx: &App) -> Option<SessionId> {
-        self.trees
-            .iter()
-            .find_map(|(tab, tree)| tree.read(cx).all_pane_ids().contains(&pane).then_some(*tab))
+        self.tabs.iter().find_map(|(tab, panes)| {
+            panes.tree.read(cx).all_pane_ids().contains(&pane).then_some(*tab)
+        })
+    }
+
+    /// The pane split tree `tab` owns.
+    fn tab_tree(&self, tab: SessionId) -> Option<&Entity<PaneTree>> {
+        self.tabs.get(&tab).map(|panes| &panes.tree)
+    }
+
+    /// The workspace `tab`'s tree belongs to.
+    fn tab_region(&self, tab: SessionId) -> Option<WorkspaceId> {
+        self.tabs.get(&tab).map(|panes| panes.region)
+    }
+
+    /// The pane focused inside `tab`'s tree.
+    fn tab_focused_pane(&self, tab: SessionId) -> Option<PaneId> {
+        self.tabs.get(&tab).map(|panes| panes.focused)
+    }
+
+    /// Move `tab`'s pane focus. A tab that owns no tree has none to move.
+    fn focus_tab_pane(&mut self, tab: SessionId, pane: PaneId) {
+        if let Some(panes) = self.tabs.get_mut(&tab) {
+            panes.focused = pane;
+        }
     }
 
     fn tree_sessions(&self, tab: SessionId, cx: &App) -> Vec<SessionId> {
-        self.trees
-            .get(&tab)
+        self.tab_tree(tab)
             .into_iter()
             .flat_map(|tree| tree.read(cx).all_pane_ids())
             .filter_map(|pane| self.sessions.get(&pane).copied())
@@ -1168,14 +1544,14 @@ impl PaneShell {
         cx: &mut App,
     ) {
         let Some(tab) = self.tab_for_pane(pane, cx) else { return };
-        let workspace_id = self.tab_regions.get(&tab).copied();
+        let workspace_id = self.tab_region(tab);
         let exited = self.sessions.remove(&pane);
-        let Some(tree) = self.trees.get(&tab).cloned() else { return };
+        let Some(tree) = self.tab_tree(tab).cloned() else { return };
         if tree.read(cx).all_pane_ids().len() > 1 {
             let next = tree.read(cx).next_pane(pane);
             tree.update(cx, |panes, ctx| panes.close(pane, ctx));
-            if self.focused.get(&tab) == Some(&pane) {
-                self.focused.insert(tab, next);
+            if self.tab_focused_pane(tab) == Some(pane) {
+                self.focus_tab_pane(tab, next);
             }
         }
         // A tab is keyed by the session it was opened with. When that session
@@ -1196,11 +1572,9 @@ impl PaneShell {
         if workspaces_with_tabs.contains(&workspace_id) || !self.tree_sessions(tab, cx).is_empty() {
             return;
         }
-        self.trees.remove(&tab);
-        self.focused.remove(&tab);
-        self.tab_regions.remove(&tab);
+        self.tabs.remove(&tab);
         self.shown_tabs.remove(&workspace_id);
-        if self.tab_regions.values().any(|region| *region == workspace_id)
+        if self.tabs.values().any(|panes| panes.region == workspace_id)
             || self.workspace.read(cx).layout().workspace_count() <= 1
         {
             return;
@@ -1222,8 +1596,7 @@ impl PaneShell {
         self.shown_tabs
             .iter()
             .flat_map(|(workspace_id, tab)| {
-                self.trees
-                    .get(tab)
+                self.tab_tree(*tab)
                     .into_iter()
                     .flat_map(|tree| tree.read(cx).all_pane_ids())
                     .filter(|pane| {
@@ -1267,8 +1640,8 @@ impl PaneShell {
                 self.board_strip(workspace_id),
             );
             let Some(tab) = self.shown_tabs.get(&workspace_id) else { continue };
-            let Some(tree) = self.trees.get(tab) else { continue };
-            let focused_pane = self.focused.get(tab).copied();
+            let Some(panes) = self.tabs.get(tab) else { continue };
+            let (tree, focused_pane) = (&panes.tree, Some(panes.focused));
             for (pane_id, rect, edges) in tree.read(cx).compute_rects(region) {
                 out.push(PanePlacement {
                     workspace_id,
@@ -1302,7 +1675,7 @@ impl PaneShell {
                 );
                 self.shown_tabs
                     .get(&workspace_id)
-                    .and_then(|tab| self.trees.get(tab))
+                    .and_then(|tab| self.tab_tree(*tab))
                     .into_iter()
                     .flat_map(move |tree| {
                         divider::collect_dividers(tree.read(cx).tree().root(), region)
@@ -1355,11 +1728,18 @@ impl PaneShell {
         })
     }
 
-    /// Set the split ratio containing `pane_id` and report whether it changed.
-    pub fn set_pane_ratio(&mut self, pane_id: PaneId, ratio: f32, cx: &mut App) -> bool {
-        let Some(tab) = self.tab_for_pane(pane_id, cx) else { return false };
-        let Some(tree) = self.trees.get(&tab).cloned() else { return false };
-        tree.update(cx, |pane_tree, ctx| pane_tree.set_ratio(pane_id, ratio, ctx))
+    /// Set the ratio of the pane split between `first` and `second` (a pane
+    /// from each side of its divider) and report whether it changed.
+    pub fn set_pane_ratio(
+        &mut self,
+        first: PaneId,
+        second: PaneId,
+        ratio: f32,
+        cx: &mut App,
+    ) -> bool {
+        let Some(tab) = self.tab_for_pane(first, cx) else { return false };
+        let Some(tree) = self.tab_tree(tab).cloned() else { return false };
+        tree.update(cx, |pane_tree, ctx| pane_tree.set_ratio(first, second, ratio, ctx))
     }
 
     /// Reset every workspace-region and pane split so all surfaces share the
@@ -1367,8 +1747,8 @@ impl PaneShell {
     /// and the titlebar equalize icon.
     pub fn equalize_all(&mut self, cx: &mut App) {
         self.workspace.update(cx, WorkspaceTree::equalize_ratios);
-        for tree in self.trees.values() {
-            tree.update(cx, PaneTree::equalize);
+        for panes in self.tabs.values() {
+            panes.tree.update(cx, PaneTree::equalize);
         }
     }
 
@@ -1376,7 +1756,7 @@ impl PaneShell {
     pub fn pane_count(&self, cx: &App) -> usize {
         self.shown_tabs
             .values()
-            .filter_map(|tab| self.trees.get(tab))
+            .filter_map(|tab| self.tab_tree(*tab))
             .map(|tree| tree.read(cx).all_pane_ids().len())
             .sum()
     }
@@ -1385,7 +1765,7 @@ impl PaneShell {
     pub fn focused_region_pane_count(&self, cx: &App) -> usize {
         self.shown_tabs
             .get(&self.focused_workspace_id(cx))
-            .and_then(|tab| self.trees.get(tab))
+            .and_then(|tab| self.tab_tree(*tab))
             .map_or(0, |tree| tree.read(cx).all_pane_ids().len())
     }
 
@@ -1410,11 +1790,10 @@ impl PaneShell {
     /// Serialise this window's live regions and panes into a cold-restart
     /// snapshot.
     ///
-    /// The shell keeps panes in [`PaneTree`] entities rather than in the
-    /// workspace model's tab list, while the ported snapshot format is written
-    /// against [`WindowLayout`] — so a scratch layout is filled from the live
-    /// trees (one region → one tab whose pane tree is the region's whole split,
-    /// the same shape [`Self::wire_tree`] reports to the server) and handed to
+    /// The regions come straight from the live [`WindowLayout`]. The tabs do
+    /// not live there, so each strip tab's pane tree is lowered into a
+    /// [`TabDrafts`] entry, through the same [`pane_node_to_wire`] lowering
+    /// [`Self::wire_tree`] reports to the server with, and both are handed to
     /// [`snapshot_window_restore`]. Panes still waiting for a session are
     /// pruned, exactly as they are on the wire: replaying a pane whose session
     /// never existed would recreate a launch the user never made.
@@ -1430,28 +1809,21 @@ impl PaneShell {
         sources: &SnapshotSources<'_>,
         cx: &App,
     ) -> WindowRestoreState {
-        let workspace = self.workspace.read(cx);
-        let mut layout = WindowLayout::from_tree(&workspace.to_tree());
+        let layout = self.workspace.read(cx).layout();
+        let mut tabs = TabDrafts::default();
         let mut panes: HashMap<PaneId, PaneRestore> = HashMap::new();
-        for workspace_id in workspace.layout().workspace_ids_in_order() {
-            if let (Some(live), Some(target)) =
-                (workspace.find_workspace(workspace_id), layout.find_workspace_mut(workspace_id))
-            {
-                target.name.clone_from(&live.name);
-                target.accent_color = live.accent_color;
-            }
+        for workspace_id in layout.workspace_ids_in_order() {
             self.snapshot_region(
                 workspace_id,
-                &mut SnapshotTarget { layout: &mut layout, panes: &mut panes },
+                &mut SnapshotTarget { tabs: &mut tabs, panes: &mut panes },
                 sources,
                 cx,
             );
         }
-        layout.set_focused_workspace(workspace.focused_workspace_id());
-        snapshot_window_restore(window_id, &layout, &panes)
+        snapshot_window_restore(window_id, layout, &tabs, &panes)
     }
 
-    /// Copy every tab's pane tree into the scratch layout and record its panes.
+    /// Copy every tab's pane tree into the drafts and record its panes.
     fn snapshot_region(
         &self,
         workspace_id: WorkspaceId,
@@ -1463,7 +1835,7 @@ impl PaneShell {
         for tab in region.tabs() {
             self.snapshot_tab(tab, target, sources, cx);
         }
-        target.layout.set_active_tab(
+        target.tabs.set_active_tab(
             workspace_id,
             region
                 .active_session()
@@ -1472,7 +1844,7 @@ impl PaneShell {
         );
     }
 
-    /// Copy one tab's pane tree into the scratch layout as its own saved tab.
+    /// Copy one tab's pane tree into the drafts as its own saved tab.
     fn snapshot_tab(
         &self,
         entry: &TabEntry,
@@ -1481,14 +1853,13 @@ impl PaneShell {
         cx: &App,
     ) {
         let (workspace_id, tab) = (entry.workspace_id, entry.session_id);
-        let SnapshotTarget { layout, panes } = target;
-        let Some(tree) = self.trees.get(&tab) else { return };
+        let SnapshotTarget { tabs, panes } = target;
+        let Some(tree) = self.tab_tree(tab) else { return };
         let Some(wire) = pane_node_to_wire(tree.read(cx).tree().root(), &self.sessions) else {
             return;
         };
-        let Some(pairs) = layout.add_tab_with_pane_tree(workspace_id, tab, &wire) else { return };
-        let focused_session =
-            self.focused.get(&tab).and_then(|pane| self.sessions.get(pane)).copied();
+        let Some(pairs) = tabs.add_tab(workspace_id, tab, &wire) else { return };
+        let focused_session = self.tab_focused_session(tab);
         let mut focused_pane = None;
         for (session_id, pane_id) in pairs {
             if Some(session_id) == focused_session {
@@ -1511,10 +1882,8 @@ impl PaneShell {
                 },
             );
         }
-        if let (Some(pane), Some(saved_tab)) =
-            (focused_pane, layout.active_tab_for_workspace_mut(workspace_id))
-        {
-            saved_tab.restored_focused_pane = pane;
+        if let (Some(pane), Some(saved_tab)) = (focused_pane, tabs.active_tab_mut(workspace_id)) {
+            saved_tab.focused_pane = pane;
         }
     }
 
@@ -1532,17 +1901,21 @@ impl PaneShell {
         mut rebuilt: RebuiltWindow,
         cx: &mut App,
     ) -> Vec<ReplayLaunch> {
-        let topology = rebuilt.layout.to_tree(&HashMap::new());
+        let topology = rebuilt.layout.to_tree();
         let focused_workspace = rebuilt.layout.focused_workspace_id();
         let region_ids = rebuilt.layout.workspace_ids_in_order();
         let mut tab_trees = TabTrees::default();
         let mut pending_tab_roots: HashMap<WorkspaceId, VecDeque<SessionId>> = HashMap::new();
+        let mut restored_active = HashMap::new();
         let mut slots = Vec::new();
         for workspace_id in &region_ids {
-            let Some(slot) = rebuilt.layout.find_workspace_mut(*workspace_id) else { continue };
+            let Some(slot) = rebuilt.layout.find_workspace(*workspace_id) else { continue };
             slots.push((*workspace_id, slot.name.clone(), slot.accent_color));
-            let active = slot.active_tab;
-            for (index, tab) in slot.tabs.iter_mut().enumerate() {
+            let region = rebuilt.tabs.take_region(*workspace_id);
+            let active = region.active_tab;
+            restored_active
+                .extend(region.tabs.get(active).map(|tab| (*workspace_id, tab.session_id)));
+            for (index, tab) in region.tabs.into_iter().enumerate() {
                 // The snapshot's session ids are placeholders the replay's own
                 // `CreateSession` answers replace; each tab's tree is keyed by
                 // one until `sync_tabs` sees that tab in the strip.
@@ -1561,8 +1934,27 @@ impl PaneShell {
         self.install_tab_trees(tab_trees);
         self.pending_regions.clear();
         self.pending_tab_roots = pending_tab_roots;
+        self.restored_active = restored_active;
         self.sessions.clear();
         self.pending = rebuilt.launches.iter().map(|launch| launch.pane_id).collect();
+        // Every restored pane is named by the launch it waits on, and every
+        // restored tab root by its first pane's, so the answers pair by name
+        // where the server gives one.
+        self.pending_names = rebuilt
+            .launches
+            .iter()
+            .map(|launch| (launch.pane_id, launch.launch_id.clone()))
+            .collect();
+        self.tab_root_names = rebuilt
+            .launches
+            .iter()
+            .filter(|launch| launch.is_tab)
+            .filter_map(|launch| {
+                Some((self.tab_for_pane(launch.pane_id, cx)?, launch.launch_id.clone()))
+            })
+            .collect();
+        self.orphaned_tab_roots.clear();
+        self.promoted_tabs.clear();
         // The snapshot's regions are the ids the replay's own `CreateSession`
         // frames name, so the server knows them from the first launch onward and
         // nothing here is waiting on a `WorkspaceInfo` to be re-keyed.
@@ -1604,8 +1996,7 @@ impl PaneShell {
         cx: &mut App,
     ) -> Vec<SessionId> {
         let Some(pruned) = prune_workspace_node(tree, live) else { return Vec::new() };
-        let mut leaves = Vec::new();
-        wire_leaf_display_tabs(&pruned, &mut leaves);
+        let leaves = wire_leaf_display_tabs(&pruned);
         let mut tab_trees = TabTrees::default();
         let mut sessions = HashMap::new();
         let mut visible = Vec::new();
@@ -1620,7 +2011,7 @@ impl PaneShell {
                 tab_trees.shown_tabs.extend(shown.then_some((*workspace_id, *tab)));
             }
         }
-        if tab_trees.trees.is_empty() {
+        if tab_trees.tabs.is_empty() {
             return Vec::new();
         }
         // Keep each surviving region's previous project until its inventory
@@ -1635,8 +2026,13 @@ impl PaneShell {
         self.install_tab_trees(tab_trees);
         self.pending_regions.clear();
         self.pending_tab_roots.clear();
+        self.restored_active.clear();
         self.sessions = sessions;
         self.pending.clear();
+        self.pending_names.clear();
+        self.tab_root_names.clear();
+        self.orphaned_tab_roots.clear();
+        self.promoted_tabs.clear();
         self.pending_workspaces.clear();
         // Every region id comes out of the tree the server itself persisted,
         // so all of them may be named in a `MoveSession` or `CloseWorkspace`
@@ -1648,7 +2044,7 @@ impl PaneShell {
 
     /// The region containing `pane`, or `None` once the pane has been closed.
     fn region_of(&self, pane: PaneId, cx: &App) -> Option<WorkspaceId> {
-        self.tab_for_pane(pane, cx).and_then(|tab| self.tab_regions.get(&tab).copied())
+        self.tab_for_pane(pane, cx).and_then(|tab| self.tab_region(tab))
     }
 
     /// The content rect `workspace_id` occupies inside `viewport`, minus a
@@ -1703,15 +2099,6 @@ fn pane_node_to_wire(
     }
 }
 
-/// The session of the first leaf of a serialized pane tree, which is the tab's
-/// own identity on the wire.
-fn first_session(node: &PaneTreeNode) -> SessionId {
-    match node {
-        PaneTreeNode::Leaf { session_id } => *session_id,
-        PaneTreeNode::Split { first, .. } => first_session(first),
-    }
-}
-
 /// Lower a client split direction onto its protocol twin.
 const fn wire_direction(direction: SplitDirection) -> LayoutDirection {
     match direction {
@@ -1720,9 +2107,6 @@ const fn wire_direction(direction: SplitDirection) -> LayoutDirection {
     }
 }
 
-/// The pane split one persisted tab displays: its stored split tree, or a
-/// single-pane leaf when the tab was serialized without one (the `None`
-/// convention `node_to_tree` writes for unsplit tabs).
 /// One region's wire payload: its ordered tabs, their pane trees, and which of
 /// them is active.
 pub struct RegionTabs {
@@ -1742,13 +2126,8 @@ fn region_tab_payload(
         return RegionTabs { session_ids: Vec::new(), pane_trees: Vec::new(), active_tab_index: 0 };
     };
     let session_ids: Vec<SessionId> = region.tabs().iter().map(|tab| tab.session_id).collect();
-    let pane_trees = trees
-        .into_iter()
-        .map(|tree| match tree {
-            Some(PaneTreeNode::Split { .. }) => tree,
-            Some(PaneTreeNode::Leaf { .. }) | None => None,
-        })
-        .collect();
+    let pane_trees =
+        trees.into_iter().map(|tree| tree.and_then(PaneTreeNode::into_stored)).collect();
     let active_tab_index = region
         .active_session()
         .and_then(|active| session_ids.iter().position(|session_id| *session_id == active))
@@ -1762,28 +2141,7 @@ fn region_tab_payload(
 /// is the only record of how the user arranged their tabs.
 #[must_use]
 pub fn wire_tree_tab_order(node: &WorkspaceTreeNode) -> Vec<SessionId> {
-    let mut out = Vec::new();
-    collect_wire_tab_order(node, &mut out);
-    out
-}
-
-fn collect_wire_tab_order(node: &WorkspaceTreeNode, out: &mut Vec<SessionId>) {
-    match node {
-        WorkspaceTreeNode::Leaf { session_ids, .. } => out.extend(session_ids.iter().copied()),
-        WorkspaceTreeNode::Split { first, second, .. } => {
-            collect_wire_tab_order(first, out);
-            collect_wire_tab_order(second, out);
-        }
-    }
-}
-
-fn wire_tab_pane_tree(
-    session_ids: &[SessionId],
-    pane_trees: &[Option<PaneTreeNode>],
-    index: usize,
-) -> Option<PaneTreeNode> {
-    let session_id = *session_ids.get(index)?;
-    Some(pane_trees.get(index).cloned().flatten().unwrap_or(PaneTreeNode::Leaf { session_id }))
+    node.tab_sessions()
 }
 
 /// One region of a wire tree, lowered for adoption: every tab paired with its
@@ -1791,29 +2149,17 @@ fn wire_tab_pane_tree(
 type WireRegionTabs = (WorkspaceId, Vec<(SessionId, PaneTreeNode)>, SessionId);
 
 /// Collect every tab's pane tree and its active tab for each leaf, left to
-/// right. Inactive trees remain dormant until their strip tab is selected.
-fn wire_leaf_display_tabs(node: &WorkspaceTreeNode, out: &mut Vec<WireRegionTabs>) {
-    match node {
-        WorkspaceTreeNode::Leaf { workspace_id, session_ids, pane_trees, active_tab_index } => {
-            let tabs = session_ids
-                .iter()
-                .enumerate()
-                .filter_map(|(index, session_id)| {
-                    wire_tab_pane_tree(session_ids, pane_trees, index)
-                        .map(|tree| (*session_id, tree))
-                })
-                .collect::<Vec<_>>();
-            let index = (*active_tab_index).min(tabs.len().saturating_sub(1));
-            let active = tabs.get(index).map(|(active, _)| *active);
-            if let Some(active) = active {
-                out.push((*workspace_id, tabs, active));
-            }
-        }
-        WorkspaceTreeNode::Split { first, second, .. } => {
-            wire_leaf_display_tabs(first, out);
-            wire_leaf_display_tabs(second, out);
-        }
-    }
+/// right. Inactive trees remain dormant until their strip tab is selected. A
+/// leaf with no tabs has no active tab and is left out.
+fn wire_leaf_display_tabs(node: &WorkspaceTreeNode) -> Vec<WireRegionTabs> {
+    node.leaves()
+        .into_iter()
+        .filter_map(|leaf| {
+            let active = leaf.active_tab()?;
+            let tabs = leaf.tabs().map(|tab| (tab.session_id, tab.display_tree())).collect();
+            Some((leaf.workspace_id(), tabs, active))
+        })
+        .collect()
 }
 
 /// Sessions that occur only inside a pane tree, paired with their workspace.
@@ -1825,15 +2171,11 @@ fn wire_leaf_display_tabs(node: &WorkspaceTreeNode, out: &mut Vec<WireRegionTabs
 /// rather than to the strip.
 #[must_use]
 pub fn wire_tree_pane_sessions(node: &WorkspaceTreeNode) -> Vec<(SessionId, WorkspaceId)> {
-    let mut leaves = Vec::new();
-    wire_leaf_display_tabs(node, &mut leaves);
     let mut panes = Vec::new();
-    for (workspace_id, tabs, _) in leaves {
+    for (workspace_id, tabs, _) in wire_leaf_display_tabs(node) {
         for (tab, tree) in tabs {
-            let mut sessions = Vec::new();
-            collect_pane_sessions(&tree, &mut sessions);
             panes.extend(
-                sessions
+                tree.sessions()
                     .into_iter()
                     .filter(|session_id| *session_id != tab)
                     .map(|session_id| (session_id, workspace_id)),
@@ -1843,103 +2185,47 @@ pub fn wire_tree_pane_sessions(node: &WorkspaceTreeNode) -> Vec<(SessionId, Work
     panes
 }
 
-fn collect_pane_sessions(node: &PaneTreeNode, out: &mut Vec<SessionId>) {
-    match node {
-        PaneTreeNode::Leaf { session_id } => out.push(*session_id),
-        PaneTreeNode::Split { first, second, .. } => {
-            collect_pane_sessions(first, out);
-            collect_pane_sessions(second, out);
-        }
-    }
-}
-
-/// Drop dead sessions from one persisted pane split. A split with one dead
-/// side collapses to the survivor — the same rule [`pane_node_to_wire`]
-/// applies to panes without sessions — and a fully dead subtree prunes to
-/// `None`.
-fn prune_pane_node(node: &PaneTreeNode, live: &HashSet<SessionId>) -> Option<PaneTreeNode> {
-    match node {
-        PaneTreeNode::Leaf { session_id } => {
-            live.contains(session_id).then_some(PaneTreeNode::Leaf { session_id: *session_id })
-        }
-        PaneTreeNode::Split { direction, ratio, first, second } => {
-            let first = prune_pane_node(first, live);
-            let second = prune_pane_node(second, live);
-            match (first, second) {
-                (Some(first), Some(second)) => Some(PaneTreeNode::Split {
-                    direction: *direction,
-                    ratio: *ratio,
-                    first: Box::new(first),
-                    second: Box::new(second),
-                }),
-                (Some(only), None) | (None, Some(only)) => Some(only),
-                (None, None) => None,
-            }
-        }
-    }
-}
-
 /// Drop dead sessions, emptied tabs, and emptied workspaces from a persisted
 /// workspace tree.
 ///
-/// Mirrors [`prune_pane_node`]'s collapse rule one level up: a workspace
-/// split with one emptied side collapses to the survivor, and a tree that
-/// prunes away entirely yields `None`. A surviving leaf keeps its displayed
-/// tab when that tab survives, else falls back to its first surviving tab.
+/// The collapse rule is the wire tree's own
+/// ([`WorkspaceTreeNode::filter_map_leaves`], and
+/// [`PaneTreeNode::retain_sessions`] one level down): a split with one
+/// emptied side collapses to the survivor, and a tree that prunes away
+/// entirely yields `None`.
 fn prune_workspace_node(
     node: &WorkspaceTreeNode,
     live: &HashSet<SessionId>,
 ) -> Option<WorkspaceTreeNode> {
-    match node {
-        WorkspaceTreeNode::Leaf { workspace_id, session_ids, pane_trees, active_tab_index } => {
-            let mut kept_sessions = Vec::new();
-            let mut kept_trees = Vec::new();
-            let mut kept_active = 0;
-            for (index, &session_id) in session_ids.iter().enumerate() {
-                let Some(tab) = wire_tab_pane_tree(session_ids, pane_trees, index) else {
-                    continue;
-                };
-                let Some(kept) = prune_pane_node(&tab, live) else { continue };
-                if index == *active_tab_index {
-                    kept_active = kept_sessions.len();
-                }
-                // A live tab's identity is its `session_ids` entry, not the
-                // split tree's leftmost pane. Replacing an active split tab
-                // with `first_session` shifts its pane tree and active index
-                // on reconnect (and would make a tear-out re-report a
-                // different tree than the server committed).
-                kept_sessions.push(if live.contains(&session_id) {
-                    session_id
-                } else {
-                    first_session(&kept)
-                });
-                kept_trees.push(match kept {
-                    PaneTreeNode::Leaf { .. } => None,
-                    split @ PaneTreeNode::Split { .. } => Some(split),
-                });
-            }
-            (!kept_sessions.is_empty()).then_some(WorkspaceTreeNode::Leaf {
-                workspace_id: *workspace_id,
-                session_ids: kept_sessions,
-                pane_trees: kept_trees,
-                active_tab_index: kept_active,
-            })
+    node.filter_map_leaves(|leaf| prune_workspace_leaf(leaf, live))
+}
+
+/// One leaf with its dead sessions and emptied tabs dropped, or `None` when no
+/// tab is left. A surviving leaf keeps its displayed tab when that tab
+/// survives, else falls back to its first surviving tab.
+fn prune_workspace_leaf(
+    leaf: WorkspaceLeaf<'_>,
+    live: &HashSet<SessionId>,
+) -> Option<WorkspaceTreeNode> {
+    let mut kept = Vec::new();
+    let mut kept_active = 0;
+    for (index, tab) in leaf.tabs().enumerate() {
+        let Some(tree) = tab.display_tree().retain_sessions(|id| live.contains(&id)) else {
+            continue;
+        };
+        if index == leaf.reported_active_index() {
+            kept_active = kept.len();
         }
-        WorkspaceTreeNode::Split { direction, ratio, first, second } => {
-            let first = prune_workspace_node(first, live);
-            let second = prune_workspace_node(second, live);
-            match (first, second) {
-                (Some(first), Some(second)) => Some(WorkspaceTreeNode::Split {
-                    direction: *direction,
-                    ratio: *ratio,
-                    first: Box::new(first),
-                    second: Box::new(second),
-                }),
-                (Some(only), None) | (None, Some(only)) => Some(only),
-                (None, None) => None,
-            }
-        }
+        // A live tab's identity is its `session_ids` entry, not the split
+        // tree's leftmost pane. Replacing an active split tab with the first
+        // pane's session shifts its pane tree and active index on reconnect
+        // (and would make a tear-out re-report a different tree than the
+        // server committed).
+        let session_id =
+            if live.contains(&tab.session_id) { tab.session_id } else { tree.first_session() };
+        kept.push((session_id, Some(tree)));
     }
+    (!kept.is_empty()).then(|| WorkspaceTreeNode::leaf_of(leaf.workspace_id(), kept, kept_active))
 }
 
 #[cfg(test)]
@@ -2004,6 +2290,46 @@ mod tests {
         shell.assign_session(pane, session_id, cx);
         settle(shell, strip, cx);
         session_id
+    }
+
+    /// A queued pane goes to the session that answers its launch. A session
+    /// with no reported launch takes the head of the queue only while the
+    /// server is not known to name its answers.
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[gpui::test]
+    fn a_queued_pane_is_taken_by_name_and_by_order_only_from_a_server_that_names_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let (mut shell, _strip, _workspace_id, _tab) = seeded_shell(cx);
+            let pane = shell.split_focused_pane(SplitDirection::Vertical, cx).unwrap();
+            shell.name_pending_launch("split");
+            let (answer, new_tab, stranger) =
+                (SessionId::new(), SessionId::new(), SessionId::new());
+            let reports =
+                || HashMap::from([(answer, "split".to_owned()), (new_tab, "tab".to_owned())]);
+
+            // A naming server: neither a tab that answers another launch nor a
+            // session it reports no launch for may take the split's pane.
+            shell.set_launch_reports(reports(), true);
+            assert_eq!(shell.take_pending_for(new_tab, cx), None);
+            assert_eq!(shell.take_pending_for(stranger, cx), None);
+            assert!(shell.has_pending());
+
+            // A server that has named nothing yet: arrival order, as before.
+            shell.set_launch_reports(reports(), false);
+            assert_eq!(
+                shell.take_pending_for(new_tab, cx),
+                None,
+                "a known launch never falls back"
+            );
+            assert_eq!(shell.take_pending_for(answer, cx), Some(pane));
+            assert!(!shell.has_pending());
+
+            let other = shell.split_focused_pane(SplitDirection::Vertical, cx).unwrap();
+            shell.name_pending_launch("other");
+            assert_eq!(shell.take_pending_for(stranger, cx), Some(other));
+        });
     }
 
     /// The bug this shell shape exists to fix: `ctrl+shift+\` must add a pane to
@@ -2176,6 +2502,85 @@ mod tests {
     /// while a stacked region cedes the resolved tab-bar height at its top, and
     /// a region shorter than the bar cannot go negative.
     // @lat: [[test#GPUI Client Headless Suites#Lower regions reserve their tab bar]]
+    /// A snapshot written from the live shell and replayed into a fresh one
+    /// keeps each tab's split, the tab its region shows, and the pane focused
+    /// inside a split, also when that is not the split's first pane and the
+    /// tab is not the one shown.
+    // @lat: [[client#GPUI Client Spike#Cold Restart Restore#A split tab survives snapshot and replay]]
+    #[gpui::test]
+    fn a_split_tab_with_a_later_pane_focused_survives_snapshot_and_replay(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let (mut shell, mut strip, workspace_id, first_tab) = seeded_shell(cx);
+            let split = split_shown_tab(&mut shell, &mut strip, workspace_id, cx);
+            assert_eq!(shell.tab_focused_session(first_tab), Some(split), "the new pane has focus");
+            let second_tab = SessionId::new();
+            strip.insert_active(TabEntry::new(second_tab, workspace_id, "bash".to_owned()));
+            settle(&mut shell, &strip, cx);
+
+            let binding = |launch_id: &str| LaunchBinding {
+                launch_id: launch_id.to_owned(),
+                kind: LaunchKind::Shell,
+                fallback_cwd: None,
+                resume: None,
+            };
+            let bindings = HashMap::from([
+                (first_tab, binding("first")),
+                (split, binding("split")),
+                (second_tab, binding("second")),
+            ]);
+            let sources =
+                SnapshotSources { tabs: &strip, bindings: &bindings, prompts: &HashMap::new() };
+            let snapshot = shell.restore_snapshot(WindowId::new(), &sources, cx);
+
+            let [region] = snapshot.workspaces.as_slice() else {
+                panic!("one region is saved: {:?}", snapshot.workspaces)
+            };
+            assert_eq!(region.active_tab_index, 1, "the second tab is the one shown");
+            let [saved_split, saved_plain] = region.tabs.as_slice() else {
+                panic!("both tabs are saved: {:?}", region.tabs)
+            };
+            let PaneSnapshot::Split { first, second, .. } = &saved_split.pane_tree else {
+                panic!("the first tab keeps its split: {:?}", saved_split.pane_tree)
+            };
+            assert!(matches!(&**first, PaneSnapshot::Leaf { launch_id } if launch_id == "first"));
+            assert!(matches!(&**second, PaneSnapshot::Leaf { launch_id } if launch_id == "split"));
+            assert_eq!(saved_split.focused_launch_id, "split");
+            assert!(
+                matches!(&saved_plain.pane_tree, PaneSnapshot::Leaf { launch_id } if launch_id == "second")
+            );
+            assert_eq!(saved_plain.focused_launch_id, "second");
+            let saved: Vec<&str> =
+                snapshot.launches.iter().map(|launch| launch.launch_id.as_str()).collect();
+            assert_eq!(saved, ["first", "split", "second"]);
+
+            let mut replayed = PaneShell::new([0.1, 0.2, 0.3, 1.0], cx);
+            let launches = replayed.adopt_restored(prepare_replay(&snapshot), cx);
+            let [root, later, plain] = launches.as_slice() else {
+                panic!("every saved pane is queued: {launches:?}")
+            };
+            assert_eq!(
+                [&root.launch_id, &later.launch_id, &plain.launch_id],
+                ["first", "split", "second"]
+            );
+            assert_eq!([root.is_tab, later.is_tab, plain.is_tab], [true, false, true]);
+            assert_eq!(
+                replayed.region_shown_session(workspace_id),
+                Some(plain.placeholder_session_id),
+                "the region shows the tab that was shown"
+            );
+            let split_tab = &replayed.tabs[&root.placeholder_session_id];
+            assert_eq!(
+                split_tab.tree.read(cx).all_pane_ids(),
+                [root.pane_id, later.pane_id],
+                "the split comes back in pane order"
+            );
+            assert_eq!(split_tab.focused, later.pane_id, "focus returns to the later pane");
+            assert_eq!(replayed.tabs[&plain.placeholder_session_id].focused, plain.pane_id);
+        });
+    }
+
     #[test]
     fn lower_regions_reserve_their_tab_bar() {
         let tab_bar_height = 80.0;
@@ -2409,7 +2814,12 @@ mod tests {
         assert_eq!(carried.session_ids, [first, second, third]);
         assert_eq!(carried.active_tab_index, 2);
         assert_eq!(
-            wire_tab_pane_tree(&carried.session_ids, &carried.pane_trees, carried.active_tab_index),
+            scribe_common::workspace_tree::WireTab::at(
+                &carried.session_ids,
+                &carried.pane_trees,
+                carried.active_tab_index
+            )
+            .map(|tab| tab.display_tree()),
             Some(split),
             "the report round-trips back to the same split"
         );

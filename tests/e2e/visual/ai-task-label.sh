@@ -1,5 +1,6 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 180
 # Visual E2E: an AI provider's task label is the fallback tab label, while a
 # native OSC 0 title owns the tab until the application resets it.
 #
@@ -31,6 +32,8 @@
 # SESSION, SCRIBE_CLIENT_PID and SCRIBE_CLIENT_LOG.
 set -e
 
+. /tests/visual/lib.bash
+
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 HOOK_SOCK="${SCRIBE_RUNTIME_DIR:-/run/user/$(id -u)/scribe}/server.sock"
 
@@ -55,13 +58,6 @@ CLEARED_DELTA_MAX="${CLEARED_DELTA_MAX:-2}"
 # Stop exactly at their shared bottom edge so the terminal cursor cannot blink
 # into a comparison that is meant to cover only the tab strip.
 TAB_BAND_HEIGHT=54
-
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
 
 focus() {
     local wid
@@ -127,25 +123,12 @@ hook() {
     sleep 1.0
 }
 
-# Count matching lines in the client log (0 when the log does not exist yet).
-count_log() {
-    grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true
-}
-
-# Wait until the client log holds more copies of a pattern than `baseline`.
-wait_for_log_growth() {
-    local pattern="$1" baseline="$2" timeout_secs="${3:-15}" started now
-    started=$(date +%s)
-    while true; do
-        now=$(count_log "$pattern")
-        if [ "$now" -gt "$baseline" ]; then
-            return 0
-        fi
-        if [ $(("$(date +%s)" - started)) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
+# Set a task label the way the adapters do: the label rides a JSON document
+# on the helper's stdin, never its argv. $1 provider id, $2 label text (which
+# must need no JSON escaping).
+hook_label() {
+    printf '{"label":"%s"}' "$2" \
+        | hook --provider="$1" --event=task_label_changed --payload-stdin
 }
 
 fail() {
@@ -166,7 +149,7 @@ run_label_cycle() {
     crop_tab_band "/output/${prefix}-00-before.png" "/output/${prefix}-band-before.png"
 
     baseline=$(count_log "tab task label updated")
-    hook --provider="$provider" --event=task_label_changed --label="$label"
+    hook_label "$provider" "$label"
     if ! wait_for_log_growth "tab task label updated" "$baseline"; then
         fail "FAIL ($provider): the client never took a task-label notice"
     fi
@@ -207,7 +190,7 @@ run_native_title_precedence() {
     crop_tab_band /output/03-title-00-shell.png /output/03-title-band-shell.png
 
     baseline=$(count_log "tab task label updated")
-    hook --provider=claude_code --event=task_label_changed --label="$CLAUDE_LABEL"
+    hook_label claude_code "$CLAUDE_LABEL"
     if ! wait_for_log_growth "tab task label updated" "$baseline"; then
         fail "FAIL (title): the client never took the fallback task label"
     fi

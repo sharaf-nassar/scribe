@@ -16,6 +16,11 @@
 
 // @lat: [[server#Handoff#Defuse Strategy]]
 
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use scribe_common::ids::SessionId;
+use tracing::{info, warn};
+
 /// Per-boot identity token for a live PID.
 ///
 /// Linux: the `starttime` field of `/proc/<pid>/stat`, in clock ticks since
@@ -66,6 +71,29 @@ pub fn read_child_identity(pid: u32) -> Option<ChildIdentity> {
 /// handed out — is rejected here.
 pub fn check_child_identity(pid: u32, recorded: Option<ChildIdentity>) -> IdentityCheck {
     classify(recorded, read_child_identity(pid))
+}
+
+/// Send `SIGHUP` to a child this process inherited through a handoff, but only
+/// once `pid` is proven to still name that child.
+///
+/// Anything short of an identity match logs and signals nothing: a recycled
+/// PID, a child that already exited, or a payload from a sender that predates
+/// the identity field.
+pub fn hang_up_inherited_child(session_id: SessionId, pid: u32, recorded: Option<ChildIdentity>) {
+    let raw_pid = pid.cast_signed();
+    let identity = check_child_identity(pid, recorded);
+    if !identity.may_signal() {
+        if identity == IdentityCheck::Recycled {
+            warn!(%session_id, pid = raw_pid, "skipping SIGHUP: PID now names a different process");
+        } else {
+            info!(%session_id, pid = raw_pid, ?identity, "skipping SIGHUP: child identity unproven");
+        }
+        return;
+    }
+    info!(%session_id, pid = raw_pid, "sending SIGHUP to handoff-restored session");
+    if let Err(err) = kill(Pid::from_raw(raw_pid), Signal::SIGHUP) {
+        warn!(%session_id, pid = raw_pid, %err, "failed to send SIGHUP to child");
+    }
 }
 
 fn classify(recorded: Option<ChildIdentity>, observed: Option<ChildIdentity>) -> IdentityCheck {

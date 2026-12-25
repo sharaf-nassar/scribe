@@ -59,8 +59,11 @@ pub enum CommandStatus {
 /// A command boundary the scrollbar renders as a tick, anchored to an absolute
 /// scrollback row.
 ///
-/// `abs_pos` is "lines since the very top of scrollback" (0 = oldest), the
-/// stable identifier a `TrimScrollback` shifts; `status` selects the tick hue.
+/// `abs_pos` is "lines since the very top of scrollback" (0 = oldest). It is
+/// not stable by itself: every row that leaves the top lowers it by one. The
+/// prompt-mark store shifts it for a `TrimScrollback` and for the rows the
+/// display ring evicts or a rebuild drops, so it keeps naming the same row.
+/// `status` selects the tick hue.
 /// This is the single record type for a command boundary: the binary's
 /// prompt-mark store re-exports it and populates it from the server's OSC 133
 /// `PromptMark` stream, so the ticks are the very rows the jumps land on.

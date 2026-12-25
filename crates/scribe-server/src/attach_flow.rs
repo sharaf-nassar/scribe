@@ -1,8 +1,6 @@
 use std::collections::HashSet;
-use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
-use alacritty_terminal::grid::Dimensions;
 use futures_util::future::join_all;
 use tokio::sync::{Mutex, Semaphore};
 use tracing::{info, warn};
@@ -12,10 +10,10 @@ use scribe_common::protocol::{ServerMessage, TerminalSize};
 use scribe_common::screen_replay::{SessionReplay, build_session_replay};
 
 use crate::ipc_server::{
-    AttachSessionData, AttachedSessionIds, ClientWriter, LiveSessionRegistry, SessionAttachment,
-    SessionCommit, SessionImageState, SharedImageSharing, SharedWriter, TermCommit,
-    TerminalGridTarget, begin_sink_attach, drain_image_replay_debt, finish_sink_attach,
-    note_unpaced_resize_apply, resize_term, send_message, set_pty_winsize,
+    AttachAuthority, AttachSessionData, LiveSessionRegistry, SharedWriter, TermCommit,
+    TerminalGridTarget, drain_image_replay_debt, finish_sink_attach, lock_sinks,
+    note_unpaced_resize_apply, refresh_focus_soon, resize_term_while, send_message,
+    set_pty_winsize,
 };
 use crate::session_manager::snapshot_term;
 
@@ -37,62 +35,16 @@ const MAX_CONCURRENT_REPLAY_BUILDS: usize = 8;
 /// in a build that has torn the runtime down under us.
 static REPLAY_BUILD_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_REPLAY_BUILDS);
 
-/// Per-session data carried through the attach pipeline.
-///
-/// The pipeline no longer needs to fan out stored metadata (title, cwd,
-/// AI state, git branch, workspace info): those fields travel on the
-/// `SessionList`/`SessionInfo` response the client consumed before sending
-/// `AttachSessions`, so the attach reply collapses to `SessionCreated` +
-/// `SessionReplay` per session.
-#[derive(Clone)]
-struct AttachEntry {
-    session_id: SessionId,
-    input_authority: crate::session_control::SharedAuthority,
-    workspace_id: scribe_common::ids::WorkspaceId,
-    shell_name: String,
-    ai_launch_origin: Option<bool>,
-    client_writer: ClientWriter,
-    attachment: SessionAttachment,
-    term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
-    term_commit: SessionCommit,
-    terminal_images: SessionImageState,
-    image_sharing: SharedImageSharing,
-    resize_fd: Arc<OwnedFd>,
-    target_dims: Option<TerminalSize>,
-    has_handoff_snapshot: bool,
-    exit_gate: Arc<crate::session_exit::SessionExitGate>,
-}
-
-impl From<AttachSessionData> for AttachEntry {
-    fn from(data: AttachSessionData) -> Self {
-        Self {
-            session_id: data.session_id,
-            input_authority: data.input_authority,
-            workspace_id: data.workspace_id,
-            shell_name: data.shell_name,
-            ai_launch_origin: data.ai_launch_origin,
-            client_writer: data.client_writer,
-            attachment: data.attachment,
-            term: data.term,
-            term_commit: data.term_commit,
-            terminal_images: data.terminal_images,
-            image_sharing: data.image_sharing,
-            resize_fd: data.resize_fd,
-            target_dims: data.target_dims,
-            has_handoff_snapshot: data.has_handoff_snapshot,
-            exit_gate: data.exit_gate,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct AttachClientContext<'a> {
     pub writer: &'a SharedWriter,
-    pub attached_ids: &'a AttachedSessionIds,
     /// Feature 015 (T012): add this connection's sink to each session's set
     /// additively (a shared-mode viewer joins) rather than replacing it (the
     /// `SingleController` / legacy takeover re-point).
     pub additive: bool,
+    /// What the attach was authorized against, asked again as each session's
+    /// sink goes in.
+    pub authority: &'a AttachAuthority,
 }
 
 pub async fn attach_sessions(
@@ -104,14 +56,7 @@ pub async fn attach_sessions(
     // A shared attach reports a viewport, never an unconditional PTY resize.
     let dimensions = if client.additive { &[] } else { dimensions };
     let entries = prepare_attach_entries(session_ids, dimensions, live_sessions).await;
-    attach_prepared_entries(
-        entries,
-        client.writer,
-        live_sessions,
-        client.attached_ids,
-        client.additive,
-    )
-    .await
+    attach_prepared_entries(entries, live_sessions, client).await
 }
 
 /// Collapse an `AttachSessions` request to one (session, geometry) pair per
@@ -146,14 +91,14 @@ async fn prepare_attach_entries(
     session_ids: &[SessionId],
     dimensions: &[TerminalSize],
     live_sessions: &LiveSessionRegistry,
-) -> Vec<AttachEntry> {
+) -> Vec<AttachSessionData> {
     let targets = distinct_attach_targets(session_ids, dimensions);
     let mut sessions = live_sessions.write().await;
     let mut entries = Vec::with_capacity(targets.len());
 
     for (session_id, target_dims) in targets {
         if let Some(session) = sessions.get_mut(&session_id) {
-            entries.push(AttachEntry::from(session.prepare_attach_data(session_id, target_dims)));
+            entries.push(session.prepare_attach_data(session_id, target_dims));
         } else {
             warn!(%session_id, "AttachSessions: session not found");
         }
@@ -174,20 +119,19 @@ async fn prepare_attach_entries(
 /// shared IPC writer is a `tokio::sync::Mutex`, which naturally serializes the
 /// final wire writes without blocking the parallel snapshot work.
 async fn attach_prepared_entries(
-    entries: Vec<AttachEntry>,
-    writer: &SharedWriter,
+    entries: Vec<AttachSessionData>,
     live_sessions: &LiveSessionRegistry,
-    attached_ids: &AttachedSessionIds,
-    additive: bool,
+    client: AttachClientContext<'_>,
 ) -> HashSet<SessionId> {
+    let additive = client.additive;
     let mut handles = Vec::with_capacity(entries.len());
     for entry in entries {
-        let writer = Arc::clone(writer);
+        let writer = Arc::clone(client.writer);
         let live_sessions = Arc::clone(live_sessions);
-        let attached_ids = Arc::clone(attached_ids);
+        let authority = client.authority.clone();
         handles.push(tokio::spawn(async move {
             let session_id = entry.session_id;
-            attach_one_session(&entry, &writer, &live_sessions, &attached_ids, additive)
+            attach_one_session(&entry, &writer, &live_sessions, (additive, &authority))
                 .await
                 .then_some(session_id)
         }));
@@ -225,13 +169,19 @@ async fn attach_prepared_entries(
 /// already contains everything emitted during it — with the one exception the
 /// exit-gate check below covers.
 ///
-/// Returns whether the session ended up attached.
+/// The wait is also long enough for the connection to lose the window, or the
+/// window the session, after the request was authorized. So the sink goes in
+/// through [`AttachAuthority::begin_sink_attach`], which asks again and
+/// installs nothing for a connection that may no longer attach.
+///
+/// Returns whether the session's sink was installed and released. The
+/// connection is attached once its handler admits the batch
+/// ([`AttachedSinks::admit`](crate::ipc_server::AttachedSinks)).
 async fn attach_one_session(
-    entry: &AttachEntry,
+    entry: &AttachSessionData,
     writer: &SharedWriter,
     live_sessions: &LiveSessionRegistry,
-    attached_ids: &AttachedSessionIds,
-    additive: bool,
+    (additive, authority): (bool, &AttachAuthority),
 ) -> bool {
     let order = Arc::clone(&crate::ipc_server::lock_sinks(&entry.client_writer).replay_order);
     let _order = order.lock().await;
@@ -248,13 +198,28 @@ async fn attach_one_session(
         info!(session_id = %entry.session_id, "session exited while attach queued; not attaching");
         return false;
     }
-    begin_sink_attach(&entry.client_writer, writer, additive).await;
-    // Sharing has no exclusive phone lease. Advancing the epoch on a join
-    // would invalidate other desktops' keys until the replay finishes.
-    if !additive {
-        entry.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner).revoke();
+    let Some(began) = authority.begin_sink_attach(entry, writer, additive).await else {
+        info!(
+            session_id = %entry.session_id,
+            "connection lost the session while its attach was queued; not attaching"
+        );
+        return false;
+    };
+    if began.claim_ended {
+        refresh_focus_soon(live_sessions, entry.session_id);
     }
-    let snapshot_commit = send_attach_replay(entry, writer, live_sessions).await;
+    let snapshot_commit = if resize_for_attach(entry, writer, live_sessions, began.restore).await {
+        send_attach_replay(entry, writer).await
+    } else {
+        None
+    };
+    let Some(snapshot_commit) = snapshot_commit else {
+        info!(
+            session_id = %entry.session_id,
+            "connection lost the session while its attach was in flight; nothing more was sent"
+        );
+        return false;
+    };
     finish_sink_attach(&entry.client_writer, writer, snapshot_commit, entry.session_id);
     // The text replay this sink just received carries no images, and on a quiet
     // pane the commit path's drain may never run again — so the debt this
@@ -266,48 +231,114 @@ async fn attach_one_session(
         &entry.image_sharing,
     )
     .await;
-    install_session_attachment(entry, attached_ids).await;
+    info!(session_id = %entry.session_id, "session attached to new client");
     true
 }
 
-/// Resize, announce, snapshot and send the session's replay; returns the commit
-/// cursor value the snapshot was taken at.
+/// Whether the sink this attach installed is still on the session.
+///
+/// The gate that installed it holds its locks only for the install. A
+/// takeover, a mode change, the owner leaving or a re-home can come right
+/// behind it and take the sink out again, and from then on this attach is
+/// working for a connection that has lost the session: it must not resize the
+/// session to that connection's geometry or send it the screen. Each of those
+/// asks here first. Ending a phone's claim does not need to: the gate does it
+/// in the step that installs the sink.
+fn still_installed(entry: &AttachSessionData, writer: &SharedWriter) -> bool {
+    lock_sinks(&entry.client_writer).contains(writer)
+}
+
+/// Put the session at the size this attach asked for, before its snapshot.
+/// Returns whether the connection still has the session ([`still_installed`]).
+///
+/// `restore` is the desktop size a phone's own size had replaced, if this
+/// attach ended that. The size asked for wins over it. It is applied when the
+/// attach named no grid, as a pane repair does, and when the connection lost
+/// the session before its size went in: the phone's control has ended either
+/// way, and nothing later would take the session off the phone's size. The
+/// caller holds the replay order, so the next attach's size comes after it.
+///
+/// A phone can take control and set its size again while this waits. The size
+/// then becomes the one its control will restore, and the connection attaches
+/// to the session as the phone has it.
+async fn resize_for_attach(
+    entry: &AttachSessionData,
+    writer: &SharedWriter,
+    live_sessions: &LiveSessionRegistry,
+    restore: Option<TerminalSize>,
+) -> bool {
+    let mut attached = true;
+    if let Some(size) = entry.target_dims.filter(|size| size.has_grid()) {
+        // Asked with the Term held, so a sever that lands while this waits
+        // for it leaves the grid and the PTY at the size they had.
+        attached = apply_attach_size(entry, size, live_sessions, || still_installed(entry, writer))
+            .await
+            .is_some();
+        if attached {
+            return true;
+        }
+    }
+    if let Some(size) = restore {
+        apply_attach_size(entry, size, live_sessions, || true).await;
+    }
+    attached
+}
+
+/// Resize the grid and the PTY to `size` if `still` says so with the Term
+/// held, and `None` if it does not. A size that a phone's own size defers is
+/// recorded for its end and counts as taken care of.
+async fn apply_attach_size(
+    entry: &AttachSessionData,
+    size: TerminalSize,
+    live_sessions: &LiveSessionRegistry,
+    still: impl FnOnce() -> bool,
+) -> Option<()> {
+    let session_id = entry.session_id;
+    let target = TerminalGridTarget {
+        session_id,
+        term: Arc::clone(&entry.term),
+        images: Arc::clone(&entry.terminal_images),
+        client_writer: Arc::clone(&entry.client_writer),
+        sharing: Arc::clone(&entry.image_sharing),
+    };
+    let mut deferred = false;
+    let may_resize = || {
+        if !still() {
+            return false;
+        }
+        let mut input =
+            entry.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        deferred = input.defer_desktop_resize(size, std::time::Instant::now());
+        !deferred
+    };
+    let resized = resize_term_while(&target, size, may_resize).await;
+    if deferred {
+        return Some(());
+    }
+    resized?;
+    if let Err(error) = set_pty_winsize(entry.resize_fd.as_ref(), size) {
+        warn!(%session_id, "pre-snapshot TIOCSWINSZ failed: {error}");
+    }
+    // This apply bypasses the session's pacer, so the pacer has to be
+    // told: a size a previous client's drag left armed must not mature
+    // over the geometry this client just attached at, and the report
+    // this client sends next belongs in the window that starts here.
+    note_unpaced_resize_apply(session_id, live_sessions).await;
+    Some(())
+}
+
+/// Announce, snapshot and send the session's replay; returns the commit
+/// cursor value the snapshot was taken at, or `None` when the connection lost
+/// the session on the way ([`still_installed`]) and the attach stops.
 ///
 /// A failed replay build reports cursor 0 so the flush replays everything it
 /// buffered — the client is better served by live output than by silence.
-async fn send_attach_replay(
-    entry: &AttachEntry,
-    writer: &SharedWriter,
-    live_sessions: &LiveSessionRegistry,
-) -> u64 {
+async fn send_attach_replay(entry: &AttachSessionData, writer: &SharedWriter) -> Option<u64> {
     let session_id = entry.session_id;
 
-    if let Some(size) = entry.target_dims
-        && !entry.has_handoff_snapshot
-    {
-        // Handoff-restored sessions replay the preserved pre-upgrade snapshot
-        // first; resizing before that replay can make a live foreground
-        // process redraw and overwrite the restored history immediately.
-        if size.has_grid() {
-            let target = TerminalGridTarget {
-                session_id,
-                term: Arc::clone(&entry.term),
-                images: Arc::clone(&entry.terminal_images),
-                client_writer: Arc::clone(&entry.client_writer),
-                sharing: Arc::clone(&entry.image_sharing),
-            };
-            resize_term(&target, size).await;
-            if let Err(error) = set_pty_winsize(entry.resize_fd.as_ref(), size) {
-                warn!(%session_id, "pre-snapshot TIOCSWINSZ failed: {error}");
-            }
-            // This apply bypasses the session's pacer, so the pacer has to be
-            // told: a size a previous client's drag left armed must not mature
-            // over the geometry this client just attached at, and the report
-            // this client sends next belongs in the window that starts here.
-            note_unpaced_resize_apply(session_id, live_sessions).await;
-        }
+    if !still_installed(entry, writer) {
+        return None;
     }
-
     send_message(
         writer,
         &ServerMessage::SessionCreated {
@@ -315,87 +346,58 @@ async fn send_attach_replay(
             workspace_id: entry.workspace_id,
             shell_name: entry.shell_name.clone(),
             ai_launch_origin: entry.ai_launch_origin,
+            // An attach acknowledgement answers no `CreateSession`.
+            create_launch_id: None,
         },
     )
     .await;
 
-    match take_session_replay(session_id, &entry.term, &entry.term_commit, live_sessions).await {
+    match take_session_replay(&entry.term, &entry.term_commit).await {
+        // The build waits for the Term and then runs for tens of
+        // milliseconds: long enough to lose the session, and this is the
+        // screen itself.
+        Ok(_) if !still_installed(entry, writer) => None,
         Ok((replay, snapshot_commit)) => {
             send_message(writer, &ServerMessage::SessionReplay { session_id, replay }).await;
-            snapshot_commit
+            Some(snapshot_commit)
         }
         Err(error) => {
             warn!(%session_id, "build_session_replay failed: {error}");
-            0
+            Some(0)
         }
     }
-}
-
-/// Point the session at the attaching connection's attached-session set, the
-/// last step of a completed attach.
-async fn install_session_attachment(entry: &AttachEntry, attached_ids: &AttachedSessionIds) {
-    *entry.attachment.lock().await = Some(Arc::clone(attached_ids));
-    info!(session_id = %entry.session_id, "session attached to new client");
 }
 
 /// Produce a `SessionReplay` for a live session — the unified primitive that
 /// both hot-reload handoff (server-to-server) and client reattach use.
 ///
-/// Drains any legacy v4 handoff snapshot into the Term exactly once, then
-/// snapshots the Term and zstd-compresses its ANSI replay. After this call,
-/// subsequent attaches and server-side grid reads see the same content — the
-/// Term is the durable source of truth.
-///
-/// The v4 legacy drain path takes a short write lock on the live-session
-/// registry to extract the `handoff_snapshot` field; the common v5 case does
-/// not need to touch the registry at all and keeps this pipeline lock-free
-/// against other parallel attaches.
+/// Snapshots the Term and zstd-compresses its ANSI replay. The Term is the
+/// durable source of truth — a handoff restore has already fed the
+/// predecessor's replay into it — so every attach and every server-side grid
+/// read sees the same content, and this pipeline never touches the
+/// live-session registry.
 ///
 /// Returns the replay together with the commit-cursor value it was taken at,
 /// read inside the same `Term` critical section as the snapshot — the single
 /// atom that lets a buffering sink tell the frames this replay already contains
 /// from the frames it is missing.
 ///
-/// Everything after the registry lock runs on the blocking pool: the grid copy,
+/// The build itself runs on the blocking pool: the grid copy,
 /// the ANSI encode and the zstd pass are tens of milliseconds of pure CPU at
 /// realistic geometries, and leaving them on a runtime worker stalled every
 /// other session's I/O on that thread for the duration. The `Term` lock is
 /// still acquired asynchronously and simply carried into the blocking task, so
 /// the lock ordering and the snapshot/commit atomicity are unchanged.
 pub async fn take_session_replay(
-    session_id: SessionId,
     term: &Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
     term_commit: &TermCommit,
-    live_sessions: &LiveSessionRegistry,
 ) -> std::io::Result<(SessionReplay, u64)> {
-    let legacy_snapshot = {
-        let mut registry = live_sessions.write().await;
-        registry
-            .get_mut(&session_id)
-            .and_then(crate::ipc_server::LiveSession::take_handoff_snapshot)
-    };
-
-    let mut guard = Arc::clone(term).lock_owned().await;
-    // Safe to read here rather than after the drain below: only the owning PTY
-    // reader advances the cursor, and it cannot while this guard is held.
+    let guard = Arc::clone(term).lock_owned().await;
+    // Only the owning PTY reader advances the cursor, and it cannot while this
+    // guard is held, so this value is exactly what the snapshot below reflects.
     let commit = term_commit.get();
 
     tokio::task::spawn_blocking(move || {
-        if let Some(snapshot) = legacy_snapshot {
-            let ansi = scribe_common::screen_replay::snapshot_to_ansi(&snapshot);
-            let mut processor: vte::ansi::Processor = vte::ansi::Processor::new();
-            processor.advance(&mut *guard, &ansi);
-
-            // This branch can drain a snapshot through replay bytes produced by
-            // the previous server. Normalize any pre-RIS ED-2 history to the
-            // snapshot's authoritative count, then restore the configured cap.
-            let scrollback_cap = guard.grid().history_size();
-            let kept = (snapshot.scrollback_rows as usize).min(scrollback_cap);
-            let grid = guard.grid_mut();
-            grid.update_history(kept);
-            grid.update_history(scrollback_cap);
-        }
-
         let snapshot = snapshot_term(&guard);
         drop(guard);
         build_session_replay(&snapshot).map(|replay| (replay, commit))
@@ -453,8 +455,8 @@ mod tests {
         Term::new(build_term_config(1), &TestDimensions, listener)
     }
 
-    fn sample_entry(session_id: SessionId, workspace_id: WorkspaceId) -> AttachEntry {
-        AttachEntry {
+    fn sample_entry(session_id: SessionId, workspace_id: WorkspaceId) -> AttachSessionData {
+        AttachSessionData {
             session_id,
             input_authority: Arc::default(),
             workspace_id,
@@ -463,7 +465,6 @@ mod tests {
             client_writer: Arc::new(std::sync::Mutex::new(
                 crate::ipc_server::AttachedSinks::default(),
             )),
-            attachment: Arc::new(Mutex::new(None)),
             term: Arc::new(Mutex::new(make_term(session_id))),
             term_commit: Arc::new(TermCommit::default()),
             terminal_images: Arc::new(Mutex::new(
@@ -476,14 +477,12 @@ mod tests {
             )),
             resize_fd: Arc::new(std::fs::File::open("/dev/null").unwrap().into()),
             target_dims: None,
-            has_handoff_snapshot: false,
             exit_gate: Arc::new(crate::session_exit::SessionExitGate::new()),
         }
     }
 
     #[tokio::test]
     async fn send_attach_replay_emits_session_created_then_session_replay() {
-        let live_sessions = crate::ipc_server::new_live_session_registry();
         let workspace_id = WorkspaceId::new();
         let session_id = SessionId::new();
         let entry = sample_entry(session_id, workspace_id);
@@ -493,9 +492,13 @@ mod tests {
         let (mut client_read, _client_write) = tokio::io::split(client);
         let writer: SharedWriter = crate::ipc_server::test_shared_writer(server_write);
 
-        send_attach_replay(&entry, &writer, &live_sessions).await;
-
+        // With no sink of this connection on the session the attach has
+        // nothing to announce: the connection lost the session on the way.
+        assert_eq!(send_attach_replay(&entry, &writer).await, None);
         assert!(crate::ipc_server::lock_sinks(&entry.client_writer).is_empty());
+
+        crate::ipc_server::begin_sink_attach(&entry.client_writer, &writer, false).await;
+        assert!(send_attach_replay(&entry, &writer).await.is_some());
 
         let msg1 = read_message::<ServerMessage, _>(&mut client_read).await.unwrap();
         let ServerMessage::SessionCreated {
@@ -503,11 +506,13 @@ mod tests {
             workspace_id: got_ws,
             shell_name,
             ai_launch_origin,
+            create_launch_id,
         } = msg1
         else {
             panic!("expected SessionCreated, got {msg1:?}");
         };
         assert_eq!(ai_launch_origin, Some(true));
+        assert_eq!(create_launch_id, None, "an attach acknowledgement answers no create");
         assert_eq!(got_id, session_id);
         assert_eq!(got_ws, workspace_id);
         assert_eq!(shell_name, "zsh");
@@ -537,10 +542,11 @@ mod tests {
         let (server, _client) = unix_stream_pair();
         let (_read, write) = tokio::io::split(server);
         let writer: SharedWriter = crate::ipc_server::test_shared_writer(write);
-        let attached_ids = Arc::new(Mutex::new(HashSet::new()));
 
-        let attached =
-            attach_prepared_entries(entries, &writer, &live_sessions, &attached_ids, false).await;
+        let authority = AttachAuthority::sole_controller(&writer);
+        let client =
+            AttachClientContext { writer: &writer, additive: false, authority: &authority };
+        let attached = attach_prepared_entries(entries, &live_sessions, client).await;
 
         assert_eq!(attached, expected_ids);
     }
@@ -577,10 +583,12 @@ mod tests {
         let (server, _client) = unix_stream_pair();
         let (_read, write) = tokio::io::split(server);
         let writer: SharedWriter = crate::ipc_server::test_shared_writer(write);
-        let attached_ids: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
 
         let mut fan_out = tokio::spawn(async move {
-            attach_prepared_entries(entries, &writer, &live_sessions, &attached_ids, false).await
+            let authority = AttachAuthority::sole_controller(&writer);
+            let client =
+                AttachClientContext { writer: &writer, additive: false, authority: &authority };
+            attach_prepared_entries(entries, &live_sessions, client).await
         });
 
         // Deterministic, not a race: with every slot held the attach cannot
@@ -608,11 +616,11 @@ mod tests {
         let (server, _client) = unix_stream_pair();
         let (_read, write) = tokio::io::split(server);
         let writer: SharedWriter = crate::ipc_server::test_shared_writer(write);
-        let attached_ids: AttachedSessionIds = Arc::new(Mutex::new(HashSet::new()));
 
-        let attached =
-            attach_prepared_entries(vec![entry], &writer, &live_sessions, &attached_ids, false)
-                .await;
+        let authority = AttachAuthority::sole_controller(&writer);
+        let client =
+            AttachClientContext { writer: &writer, additive: false, authority: &authority };
+        let attached = attach_prepared_entries(vec![entry], &live_sessions, client).await;
 
         assert!(attached.is_empty(), "an exited session must not report as attached");
         assert!(

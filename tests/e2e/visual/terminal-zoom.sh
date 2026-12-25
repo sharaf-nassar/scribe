@@ -1,5 +1,8 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 180
+# e2e-env: SCRIBE_SHARED_PANE=1
+# e2e-env: SCRIBE_SHARE_TAP=1
 # Scripted + visual E2E: the three zoom chords in the running GPUI client.
 #
 # `zoom.rs` is pure arithmetic over an integer point delta, so a `#[gpui::test]`
@@ -23,6 +26,8 @@
 # Requires the shared-pane rig plus the wire tap:
 #   just e2e-visual-terminal-zoom
 set -e
+
+. /tests/visual/lib.bash
 
 RECORD="${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
@@ -68,13 +73,6 @@ fail() {
     exit 1
 }
 
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
-
 focus() {
     local wid
     wid=$(find_window)
@@ -100,14 +98,6 @@ capture() {
         -crop "${WIN_W}x${WIN_H}+${WIN_X}+${WIN_Y}" +repage "$1"
 }
 
-window_ink() {
-    local value
-    value=$(convert "$1" \
-        -gravity North -crop "${WIN_W}x$(( WIN_H - STATUS_BAR_INSET_PX ))+0+0" +repage \
-        -colorspace Gray -threshold 35% -format "%[fx:mean*w*h]" info:)
-    printf '%s' "${value%.*}"
-}
-
 # Differing pixels inside the terminal grid only. The status bar's sparklines
 # resample on a timer, so a whole-window diff carries noise that would swamp
 # the restore assertion.
@@ -119,38 +109,6 @@ grid_diff() {
         \( "$2" -crop "${WIN_W}x${h}+0+${GRID_TOP_INSET_PX}" +repage \) \
         null: 2>&1 || true)
     printf '%s' "${value%%.*}"
-}
-
-send_keys() {
-    xdotool key --clearmodifiers "$@"
-    sleep 0.5
-}
-
-count_log() {
-    grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true
-}
-
-# Wait until the client log holds more copies of a pattern than `baseline`.
-wait_for_log_growth() {
-    local pattern="$1" baseline="$2" timeout_secs="${3:-15}" now started
-    started=$(date +%s)
-    while true; do
-        now=$(count_log "$pattern")
-        if [ "$now" -gt "$baseline" ]; then
-            return 0
-        fi
-        if [ $(( "$(date +%s)" - started )) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
-}
-
-# The most recent client log line containing $1, with the tracing formatter's
-# ANSI colour codes stripped — they sit between the field name and its value
-# (`level\e[0m=\e[0m-1`), so an unstripped line matches no `field=value` test.
-last_log_line() {
-    grep -F "$1" "$CLIENT_LOG" 2>/dev/null | tail -1 | sed -e 's/\x1b\[[0-9;]*m//g'
 }
 
 # Recorded client→server `Resize` frames for this session.

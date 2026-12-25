@@ -229,6 +229,29 @@ fn an_unreachable_peer_is_described_by_the_route_dialed() {
     assert!(picker.view().rows.iter().any(|r| r.text.contains("on the local network")));
 }
 
+/// A dial that failed on this machine sent the peer nothing. Both surfaces
+/// once said the peer "may be offline" for a locked keyring here.
+// @lat: [[test#GPUI Client Headless Suites#GPUI remote connect picker]]
+#[test]
+fn a_dial_that_never_left_this_machine_does_not_blame_the_peer() {
+    let mut picker = RemoteConnect::new();
+    picker.open();
+    picker.set_peers(vec![tailnet_peer("alpha", true)]);
+    picker.handle_key(PickerKey::Enter);
+    picker.on_local_dial_failure();
+    let view = picker.view();
+    assert_eq!(view.title, "Couldn't connect");
+    assert!(view.rows.iter().any(|r| r.text.contains("on this machine")));
+    assert!(!view.rows.iter().any(|r| r.text.contains("offline")));
+    assert_eq!(picker.handle_key(PickerKey::Enter), RemoteConnectAction::RequestPeers);
+
+    let settled = ReconnectOverlay::settled_local("alpha".to_owned());
+    assert!(settled.is_settled());
+    let copy = settled.view().subtitle.unwrap();
+    assert!(copy.contains("on this machine") && !copy.contains("offline"), "{copy}");
+    assert_eq!(settled.key_action(PickerKey::Enter), ReconnectAction::Reconnect);
+}
+
 // @lat: [[test#GPUI Client Headless Suites#GPUI remote connect picker]]
 #[test]
 fn awaiting_approval_swaps_loading_note_until_settled() {
@@ -245,16 +268,14 @@ fn awaiting_approval_swaps_loading_note_until_settled() {
 
 // @lat: [[test#GPUI Client Headless Suites#GPUI remote connect picker]]
 #[test]
-fn reconnect_overlay_key_and_click_actions() {
-    let mut overlay = ReconnectOverlay::reconnecting("alpha".to_owned(), 1);
+fn reconnect_overlay_key_actions() {
+    let overlay = ReconnectOverlay::reconnecting("alpha".to_owned(), 4);
     assert_eq!(overlay.key_action(PickerKey::Escape), ReconnectAction::Cancel);
-    assert_eq!(overlay.click_action(), ReconnectAction::None);
-    overlay.set_attempt(4);
+    assert_eq!(overlay.key_action(PickerKey::Enter), ReconnectAction::None);
     assert!(overlay.view().rows[0].text.contains("Attempt 4"));
 
     let settled = ReconnectOverlay::settled_unreachable("alpha".to_owned(), PeerTransport::Lan);
     assert!(settled.is_settled());
     assert_eq!(settled.key_action(PickerKey::Enter), ReconnectAction::Reconnect);
     assert_eq!(settled.key_action(PickerKey::Escape), ReconnectAction::Close);
-    assert_eq!(settled.click_action(), ReconnectAction::Reconnect);
 }

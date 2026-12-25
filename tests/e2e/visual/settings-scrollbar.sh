@@ -1,5 +1,8 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 240
+# e2e-env: SCRIBE_VISUAL_APP=settings
+# e2e-env: SCRIBE_DISABLE_ANIMATIONS=0
 # @lat: [[test#Visual E2E Tests#The settings scrollbar is a control]]
 # Scripted E2E: the settings content pane's overlay scrollbar is a control.
 #
@@ -57,7 +60,7 @@ SETTINGS_INK_MIN="${SETTINGS_INK_MIN:-500}"
 # and the sidebar crop are carved out of; both are settings/window.rs constants
 # and a change to either fails a phase here rather than silently shifting a
 # measurement onto the wrong pixels.
-TITLEBAR_H=38
+TITLEBAR_H=44
 NAV_WIDTH=232
 
 # Width of the right-edge strip the thumb is read out of. The thumb is 6px wide
@@ -66,11 +69,11 @@ NAV_WIDTH=232
 # 44px right padding, which is what keeps page content out of the strip.
 STRIP_W="${STRIP_W:-32}"
 
-# Mean channel value a strip pixel needs to count as thumb. The page ground is
-# `page_bg` (#141518, mean ~22) and the thumb is a white wash at 24% alpha over
-# it, which lands far above this in either blend space; a half-covered edge
-# column still clears it.
-THUMB_GRAY_MIN="${THUMB_GRAY_MIN:-45}"
+# How far above the strip's own ground a pixel's mean channel value must sit to
+# count as thumb. The ground is measured (the strip's most common value) rather
+# than assumed, because the page's palette is not what this script tests. The
+# thumb is an 8% white wash, 19 levels up; antialiasing and dither stay under 8.
+THUMB_LIFT_MIN="${THUMB_LIFT_MIN:-8}"
 
 # Strip pixels a painted thumb must hold. The resting thumb is 6px wide and at
 # least 20px tall, so even the shortest possible thumb is over 100px.
@@ -211,14 +214,20 @@ probe_thumb() {
         -crop "${STRIP_W}x$(( WIN_H - TITLEBAR_H ))+$(( WIN_X + x0 ))+$(( WIN_Y + TITLEBAR_H ))" \
         +repage -depth 8 -alpha off txt:- \
         | sed -n 's/^\([0-9]*\),\([0-9]*\): (\([0-9]*\),\([0-9]*\),\([0-9]*\)).*/\1 \2 \3 \4 \5/p' \
-        | awk -v min="$THUMB_GRAY_MIN" -v x0="$x0" -v top="$TITLEBAR_H" '
-            ($3 + $4 + $5) / 3 >= min {
-                n++
-                if (n == 1 || $1 < lo) lo = $1
-                if (n == 1 || $1 > hi) hi = $1
-                if (n == 1 || $2 < ty) ty = $2
+        | awk -v min="$THUMB_LIFT_MIN" -v x0="$x0" -v top="$TITLEBAR_H" '
+            {
+                gray = ($3 + $4 + $5) / 3
+                xs[NR] = $1; ys[NR] = $2; grays[NR] = gray
+                if (++seen[gray] > seen[ground]) ground = gray
             }
             END {
+                for (i = 1; i <= NR; i++) {
+                    if (grays[i] < ground + min) continue
+                    n++
+                    if (n == 1 || xs[i] < lo) lo = xs[i]
+                    if (n == 1 || xs[i] > hi) hi = xs[i]
+                    if (n == 1 || ys[i] < ty) ty = ys[i]
+                }
                 if (n == 0) { print "0 0 0 0"; exit }
                 printf "%d %d %d %d\n", n, hi - lo + 1, top + ty, x0 + int((lo + hi) / 2)
             }'

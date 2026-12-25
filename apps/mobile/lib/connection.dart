@@ -27,9 +27,13 @@ typedef FoundHost = ({String name, SavedHost host});
 /// attached session's frames, control and the ordered input queue. Screens
 /// listen to it and never talk to the bridge themselves.
 class Connection extends ChangeNotifier with WidgetsBindingObserver {
-  Connection() {
+  /// [dial] makes the dialer of each attempt. A test hands in one that
+  /// answers as told, which is how a failing link is reached without one.
+  Connection({Dial Function() dial = Dial.new}) : _newDial = dial {
     WidgetsBinding.instance.addObserver(this);
   }
+
+  final Dial Function() _newDial;
 
   final saved = SavedState();
 
@@ -141,7 +145,11 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   int _retries = 0;
   Dial? _dial;
   RemoteSession? _remote;
+  // The next read of the open session's screen, and nothing else.
   Timer? _timer;
+  // The wait before a dropped link is redialled. It is a handle of its own:
+  // the screen left up while it runs still scrolls, which re-reads the screen.
+  Timer? _retryTimer;
   Timer? _listTimer;
   Timer? _projectTimer;
   bool _boardOpen = false;
@@ -189,6 +197,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     _locked = 0;
     _generation++;
     _timer?.cancel();
+    _retryTimer?.cancel();
     _listTimer?.cancel();
     _projectTimer?.cancel();
     _retrying = false;
@@ -291,7 +300,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       final credential = demo ? null : await _credential();
       final name = demo ? '' : await device.deviceName();
       if (_disposed || generation != _generation || !_foreground) return;
-      final dial = Dial();
+      final dial = _newDial();
       _dial = dial;
       _set(() {
         status = demo
@@ -323,6 +332,10 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       if (_disposed || generation != _generation) return;
       if (!demo) await saved.remember(target);
       if (_disposed || generation != _generation) return;
+      // The dial has made its link. Holding it no longer is what tells a
+      // dial still being made from one that is done.
+      dial.dispose();
+      _dial = null;
       _set(() {
         sessions = rows;
         windows = layout ?? [];
@@ -338,7 +351,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
             selected = null;
             _dropFrame();
             _forgetProject();
-            error = 'That session has ended. Choose another one.';
+            error = _sessionEnded;
           });
         } else {
           await open(matching.first);
@@ -423,6 +436,9 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
             status = 'Disconnected';
           });
           _retry(failure.code);
+          return;
+        } catch (fault, stack) {
+          _faulted(fault, stack, current: identical(remote, _remote));
           return;
         } finally {
           _watching = false;
@@ -526,14 +542,22 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
         await _poll(generation);
       }
     } on Failure catch (failure) {
-      if (!_disposed && generation == _generation) {
-        _cancelConnection();
-        _set(() {
-          error = failure.message;
-          status = 'Disconnected';
-        });
-        _retry(failure.code);
+      if (_disposed || generation != _generation) return;
+      if (failure.code == FailureCode.sessionEnded) {
+        busy = false;
+        await _leaveSession(ended: true);
+        return;
       }
+      _cancelConnection();
+      _set(() {
+        error = failure.message;
+        status = 'Disconnected';
+      });
+      _retry(failure.code);
+    } catch (fault, stack) {
+      // Left to escape, this would leave the link busy for good: nothing
+      // could be opened and the list would stop being read.
+      _faulted(fault, stack, current: !_disposed && generation == _generation);
     }
   }
 
@@ -610,15 +634,45 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       );
     } on Failure catch (failure) {
       if (_disposed || generation != _generation) return;
+      if (failure.code == FailureCode.sessionEnded) {
+        await _leaveSession(ended: true);
+        return;
+      }
       _cancelConnection();
       _set(() {
         error = failure.message;
         status = 'Disconnected';
       });
       _retry(failure.code);
+    } catch (fault, stack) {
+      _faulted(fault, stack, current: !_disposed && generation == _generation);
     } finally {
       if (generation == _generation) _polling = false;
     }
+  }
+
+  /// Not an answer from the computer but a fault on this side of the link:
+  /// the bridge panicking on generated code older than the Rust it calls,
+  /// say. The loop that met it reads nothing more, so a link still in use is
+  /// given up like a lost one, since a screen that has stopped updating must
+  /// not pass for a live one. It is not redialled, as the fault would only
+  /// repeat, and it is reported and not swallowed: it is a bug to be seen.
+  void _faulted(Object fault, StackTrace stack, {required bool current}) {
+    if (current) {
+      _cancelConnection();
+      _set(() {
+        error = 'Scribe ran into a problem and closed the connection.';
+        status = 'Disconnected';
+      });
+    }
+    FlutterError.reportError(
+      FlutterErrorDetails(
+        exception: fault,
+        stack: stack,
+        library: 'scribe connection',
+        context: ErrorDescription('while reading from a computer'),
+      ),
+    );
   }
 
   /// Keep what the open session's project shows current while the session
@@ -667,6 +721,9 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
         } on Failure {
           // A lost link is the screen poll's to report and retry, and a
           // refusal leaves what was last shown.
+        } catch (fault, stack) {
+          _faulted(fault, stack, current: current());
+          return;
         }
         if (current() && selected != null) _watchProject(remote);
       },
@@ -928,6 +985,8 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _pollNow() {
+    // With no link there is nothing to read, and nothing of this to cancel.
+    if (_remote == null) return;
     _timer?.cancel();
     unawaited(_poll(_generation));
   }
@@ -951,7 +1010,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     }
     final delay = Duration(milliseconds: 500 * (1 << _retries++));
     _set(() => _retrying = true);
-    _timer = Timer(delay, () {
+    _retryTimer = Timer(delay, () {
       _retrying = false;
       if (!_disposed && _foreground && host != null) {
         unawaited(connect(host!, resume: true));
@@ -969,13 +1028,33 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Leave the open session and return to the list. The session itself keeps
   /// running on the computer.
-  Future<void> backToSessions() async {
+  Future<void> backToSessions() => _leaveSession();
+
+  /// What the user reads when the session they had open is gone.
+  static const _sessionEnded = 'That session has ended. Choose another one.';
+
+  /// Return to the list on the link that is up. [ended] is for a session
+  /// the computer says is gone, which is the session's end and not the
+  /// link's: the computer goes on answering, so nothing is redialled and the
+  /// user is told why they are back at the list.
+  Future<void> _leaveSession({bool ended = false}) async {
     final remote = _remote;
     final target = host;
-    final held = control?.yours == true || control?.pending == true;
+    // A session that ended took its control with it: asking to give that
+    // back would be refused, and a refusal here replaces the link.
+    final held = !ended && (control?.yours == true || control?.pending == true);
     _timer?.cancel();
+    // A dial that has its link but has not yet said so is given up with the
+    // view it was for, and made again for the list: its own end would find
+    // the view gone, and leave the link busy and unwatched.
+    final dialling = _dial != null;
     final generation = ++_generation;
     _polling = false;
+    // An open or a send still crossing the link was the view's being left.
+    // Its answer is ignored from here on, so it can never say it is done:
+    // that is said for it, or the link would stay busy for good.
+    busy = false;
+    _sendingInput = false;
     _strokes.clear();
     _mods = 0;
     _locked = 0;
@@ -988,10 +1067,10 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       _dropFrame();
       _boardOpen = false;
       _offset = 0;
-      error = null;
+      error = ended ? _sessionEnded : null;
       status = remote == null ? 'Disconnected' : 'Connected';
     });
-    if (remote == null) {
+    if (remote == null || dialling) {
       if (target != null) await connect(target);
       return;
     }
@@ -1004,6 +1083,10 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       // A link that cannot detach cleanly is replaced, never reused.
       if (!_disposed && generation == _generation && target != null) {
         await connect(target);
+        // The new link says nothing of the session the old one lost.
+        if (ended && !_disposed && online && error == null) {
+          _set(() => error = _sessionEnded);
+        }
       }
     }
   }

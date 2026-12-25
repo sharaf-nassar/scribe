@@ -1,0 +1,8 @@
+# Root-level dotted keys define the features table.
+model = "gpt-5"
+features.web_search = true
+features.codex_hooks = true  # old alias
+approval_policy = "on-request"
+
+[tui]
+notifications = true

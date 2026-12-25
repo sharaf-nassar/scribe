@@ -16,12 +16,14 @@
 //! input from its one owner, [`crate::beads_board::BeadsBoards`]
 //! (`collapsed_lane_state`); this module never tracks or mutates it.
 //!
-//! Geometry constants below are mirrored from
-//! `.impeccable/mocks/a2a3-contract.json`'s `geometry.a2` block (the
-//! generated machine contract `scribe-zwtv.2` landed) rather than
-//! re-transcribed from the mock by hand; `tests::manifest` deserializes that
+//! Geometry and type-size constants below are mirrored from
+//! `.impeccable/mocks/a2a3-contract.json`'s `geometry` and `typography`
+//! blocks (the generated machine contract `scribe-zwtv.2` landed) rather than
+//! re-transcribed from the mock by hand. `tests::manifest` reads that
 //! committed JSON with `include_str!` and asserts every constant still
-//! matches it, so the two cannot silently drift apart.
+//! matches it. It also requires every geometry key and every typography role
+//! in the manifest to be either checked against a constant or listed with the
+//! reason it is not, so a value the mock gains cannot go unowned in Rust.
 
 use std::ops::Range;
 
@@ -47,6 +49,8 @@ pub const ROW_PRIORITY_GAP: f32 = 6.0;
 pub const EPIC_SEPARATION_MIN: f32 = 12.0;
 /// A collapsed Blocked/Done rail tab's fixed width (A2-G7).
 pub const TAB_W: f32 = 36.0;
+/// One glyph's line box in a collapsed tab's stacked spine (A2-G7).
+pub const TAB_SPINE_LINE_H: f32 = 10.5;
 /// The hover/focus drawer's own bounds (A2-G8): an overlay laid over the
 /// lanes rather than a track that joins their flex row, so opening it never
 /// reflows them (A2-I1). `top`/`bottom` leave it short of the strip's own
@@ -122,6 +126,54 @@ pub const FLOW_CHIP_PAD_H: f32 = 7.0;
 pub const FLOW_CHIP_RADIUS: f32 = 2.0;
 pub const FLOW_BAND_PAD_LEFT: f32 = 14.0;
 pub const FLOW_BAND_GAP: f32 = 10.0;
+/// The band's tally progress bar's own height (A3-G1).
+pub const FLOW_PROGRESS_HEIGHT: f32 = 2.0;
+
+// ---- Type sizes, mirrored from `a2a3-contract.json`'s `typography` block ----
+//
+// One constant per manifest role, named for the role rather than shared by
+// value: most of these are 9.5px today, and a role the mock moves has to be
+// able to move here on its own.
+
+/// A lane or drawer head's queue name (`qname`).
+pub const QNAME_SIZE: f32 = 9.5;
+/// A lane or drawer head's count (`qcount`).
+pub const QCOUNT_SIZE: f32 = 11.0;
+/// A row's title (`row_title`).
+pub const ROW_TITLE_SIZE: f32 = 12.0;
+/// A row's priority mark (`row_pri`).
+pub const ROW_PRIORITY_SIZE: f32 = 9.5;
+/// A row's issue id (`row_id`).
+pub const ROW_ID_SIZE: f32 = 9.5;
+/// A row's relative age (`row_age`).
+pub const ROW_AGE_SIZE: f32 = 9.5;
+/// An epic name, on a row's sub line or hoisted to a lane head (`row_epic`).
+pub const EPIC_SIZE: f32 = 9.5;
+/// A collapsed tab's count (`tab_count`).
+pub const TAB_COUNT_SIZE: f32 = 11.0;
+/// One glyph of a collapsed tab's spine (`tab_spine`).
+pub const TAB_SPINE_SIZE: f32 = 9.5;
+/// A text-size stepper's glyph (`zoom_glyph`).
+pub const ZOOM_GLYPH_SIZE: f32 = 11.0;
+/// The Flow band's exit controls (`back`).
+pub const FLOW_BACK_SIZE: f32 = 9.0;
+/// The Flow band's mode pair (`modes`).
+pub const FLOW_MODES_SIZE: f32 = 9.0;
+/// The Flow band's epic title (`epic`) and the chevron beside it
+/// (`epic_chevron`).
+pub const FLOW_EPIC_SIZE: f32 = 9.5;
+pub const FLOW_EPIC_CHEVRON_SIZE: f32 = 10.0;
+/// The Flow band's closed count (`tally`).
+pub const FLOW_TALLY_SIZE: f32 = 17.0;
+/// A rank ruler label (`rank_label`).
+pub const FLOW_RANK_LABEL_SIZE: f32 = 9.5;
+/// A traced node's floating count chip (`chip`).
+pub const FLOW_CHIP_SIZE: f32 = 9.5;
+/// A Flow node's priority mark, id and title (`node_pri`, `node_id`,
+/// `node_title`).
+pub const FLOW_NODE_PRIORITY_SIZE: f32 = 9.5;
+pub const FLOW_NODE_ID_SIZE: f32 = 9.5;
+pub const FLOW_NODE_TITLE_SIZE: f32 = 12.0;
 /// Narrowest region that keeps the fixed drawer to the right of the fixed
 /// text-control gutter: `44 + 452 + 96` (A2-G2, A2-G8). Tests use this
 /// derived floor for the all-state narrow matrix rather than inventing a
@@ -129,9 +181,8 @@ pub const FLOW_BAND_GAP: f32 = 10.0;
 pub const MIN_BOARD_W: f32 = LANES_PADDING_LEFT + DRAWER_W + DRAWER_RIGHT;
 /// A pinned Blocked/Done lane's share of an active lane's width, from
 /// `specs/028-beads-board-contract.md`'s "Narrow-region allocation" closed
-/// decision (corroborated by the mock's own `.85fr` pinned-state track). Not
-/// part of the generated machine contract: `gen-contract.py` extracts no
-/// per-state `grid-template-columns` values, only structural CSS.
+/// decision and the mock's own `.85fr` pinned-state track, which the
+/// generated contract carries as `geometry.a2.pinned_lane_share`.
 const PINNED_LANE_SHARE: f32 = 0.85;
 
 /// The rail always has exactly 5 tracks -- Backlog, Ready, In progress, and
@@ -541,6 +592,76 @@ pub(crate) fn queue_items(
         BeadsIssueQueue::Blocked => &snapshot.blocked,
         BeadsIssueQueue::Done => &snapshot.done,
     }
+}
+
+/// [`queue_items`]'s mutable twin, for the optimistic drop that moves a card
+/// between two queues before the server's own snapshot lands.
+pub(crate) fn queue_items_mut(
+    snapshot: &mut BeadsBoardSnapshot,
+    queue: BeadsIssueQueue,
+) -> &mut Vec<BeadsBoardItem> {
+    match queue {
+        BeadsIssueQueue::Backlog => &mut snapshot.backlog,
+        BeadsIssueQueue::Ready => &mut snapshot.ready,
+        BeadsIssueQueue::InProgress => &mut snapshot.in_progress,
+        BeadsIssueQueue::Blocked => &mut snapshot.blocked,
+        BeadsIssueQueue::Done => &mut snapshot.done,
+    }
+}
+
+/// The count one queue's head shows, which can exceed the rows the snapshot
+/// carries for it.
+pub(crate) fn queue_total_mut(
+    snapshot: &mut BeadsBoardSnapshot,
+    queue: BeadsIssueQueue,
+) -> &mut u32 {
+    match queue {
+        BeadsIssueQueue::Backlog => &mut snapshot.backlog_total,
+        BeadsIssueQueue::Ready => &mut snapshot.ready_total,
+        BeadsIssueQueue::InProgress => &mut snapshot.in_progress_total,
+        BeadsIssueQueue::Blocked => &mut snapshot.blocked_total,
+        BeadsIssueQueue::Done => &mut snapshot.done_total,
+    }
+}
+
+/// The five queues in rail order, left to right.
+///
+/// Every loop over "each lane" and every step to a neighbouring lane walks
+/// this, so the order is written once. [`queue_position`] is its inverse.
+pub(crate) const QUEUES: [BeadsIssueQueue; 5] = [
+    BeadsIssueQueue::Backlog,
+    BeadsIssueQueue::Ready,
+    BeadsIssueQueue::InProgress,
+    BeadsIssueQueue::Blocked,
+    BeadsIssueQueue::Done,
+];
+
+/// `queue`'s place in [`QUEUES`], counted from Backlog at zero.
+///
+/// An exhaustive match rather than a search of the array, so a new queue is
+/// a compile error here before it can be missing from the rail.
+pub(crate) const fn queue_position(queue: BeadsIssueQueue) -> usize {
+    match queue {
+        BeadsIssueQueue::Backlog => 0,
+        BeadsIssueQueue::Ready => 1,
+        BeadsIssueQueue::InProgress => 2,
+        BeadsIssueQueue::Blocked => 3,
+        BeadsIssueQueue::Done => 4,
+    }
+}
+
+/// The card `issue_id` names and the queue holding it, if this snapshot
+/// carries it at all.
+pub(crate) fn find_card<'a>(
+    snapshot: &'a BeadsBoardSnapshot,
+    issue_id: &str,
+) -> Option<(BeadsIssueQueue, &'a BeadsBoardItem)> {
+    QUEUES.into_iter().find_map(|queue| {
+        queue_items(snapshot, queue)
+            .iter()
+            .find(|card| card.id == issue_id)
+            .map(|card| (queue, card))
+    })
 }
 
 /// A lane's shared epic (A2-S8): `Some` only when every item shares one
@@ -1036,6 +1157,13 @@ mod tests {
         let fixed = LANES_PADDING_LEFT + LANES_PADDING_RIGHT + RAIL_GAPS + TAB_W * 2.0;
         let pool = 1200.0 - fixed - widths.backlog - widths.ready;
         assert!(close(widths.in_progress, pool));
+    }
+
+    #[test]
+    fn queues_are_listed_in_rail_position_order() {
+        for (position, queue) in QUEUES.into_iter().enumerate() {
+            assert_eq!(queue_position(queue), position, "{queue:?}");
+        }
     }
 
     #[test]
@@ -1634,199 +1762,263 @@ mod tests {
     // ---- manifest consistency: consume the generated contract -------------
 
     mod manifest {
-        use serde::Deserialize;
+        use std::collections::{BTreeMap, BTreeSet};
 
-        use super::{
-            BEADS_BOARD_HEIGHT, CHEV_BOTTOM, CHEV_RIGHT, CHEV_SIZE, DRAG_SOURCE_OPACITY,
-            DRAWER_BORDER_W, DRAWER_BOTTOM, DRAWER_PAD_H, DRAWER_RADIUS, DRAWER_RIGHT, DRAWER_TOP,
-            DRAWER_W, EPIC_SEPARATION_MIN, FLOOR_GRIP_H, FLOOR_GRIP_TOP, FLOOR_GRIP_W, FLOOR_H,
-            FLOW_BAND_GAP, FLOW_BAND_HEIGHT, FLOW_BAND_PAD_LEFT, FLOW_CHIP_GAP_Y,
-            FLOW_CHIP_OFFSET_X, FLOW_CHIP_PAD_H, FLOW_CHIP_PAD_V, FLOW_CHIP_RADIUS, FLOW_DOT_SIZE,
-            FLOW_FADE_WIDTH, FLOW_GRAPH_HEIGHT, FLOW_GRAPH_TOP, FLOW_HBAR_HEIGHT, FLOW_HBAR_TOP,
-            FLOW_NODE_GAP, FLOW_NODE_GUTTER, FLOW_NODE_HEIGHT, FLOW_NODE_LEFT_PAD, FLOW_NODE_PAD_H,
-            FLOW_NODE_ROW_GAP, FLOW_NODE_WIDTH, FLOW_PROGRESS_WIDTH, FLOW_RULER_HEIGHT, GHOST_H,
-            GHOST_PAD_LEFT, GHOST_PAD_RIGHT, GHOST_RADIUS, GHOST_W, HEAD_H, HEADBAND_H,
-            LANES_PADDING_BOTTOM, LANES_PADDING_LEFT, LANES_PADDING_RIGHT, LANES_PADDING_TOP,
-            ROW_H, ROW_INTERLINE_GAP, ROW_PRIORITY_GAP, ROW_PRIORITY_W, ROW_SUB_H, ROW_TITLE_H,
-            SEAM_H, TAB_W, TRACK_GAP, ZOOM_GAP, ZOOM_GLYPH_H, ZOOM_GLYPH_W, ZOOM_LEFT, ZOOM_TOP,
-            visible_row_count,
-        };
+        use serde::Deserialize;
+        use serde_json::Value;
+
+        use super::*;
 
         const MANIFEST_JSON: &str = include_str!("../../../.impeccable/mocks/a2a3-contract.json");
 
         #[derive(Deserialize)]
         struct Manifest {
-            geometry: Geometry,
+            geometry: Sections,
+            typography: Sections,
         }
 
+        /// One manifest block's A2 and A3 halves, keyed as the generator
+        /// wrote them. Read as open maps rather than into a struct with one
+        /// field per key, so the key set itself can be checked: a struct
+        /// would silently ignore a key the generator adds.
         #[derive(Deserialize)]
-        struct Geometry {
-            a2: A2Geometry,
-            a3: A3Geometry,
+        struct Sections {
+            a2: BTreeMap<String, Value>,
+            a3: BTreeMap<String, Value>,
         }
 
-        #[derive(Deserialize)]
-        struct A2Geometry {
-            strip_h: f32,
-            lanes_padding_top: f32,
-            lanes_padding_right: f32,
-            lanes_padding_bottom: f32,
-            lanes_padding_left: f32,
-            track_gap: f32,
-            headband_h: f32,
-            head_h: f32,
-            seam_h: f32,
-            row_h: f32,
-            row_title_h: f32,
-            row_sub_h: f32,
-            row_interline_gap: f32,
-            row_priority_w: f32,
-            row_priority_gap: f32,
-            body_rows: usize,
-            tab_w: f32,
-            epic_separation_min: f32,
-            floor_h: f32,
-            drawer_top: f32,
-            drawer_bottom: f32,
-            drawer_right: f32,
-            drawer_w: f32,
-            drawer_pad_h: f32,
-            drawer_border_w: f32,
-            drawer_radius: f32,
-            ghost_w: f32,
-            ghost_h: f32,
-            ghost_pad_left: f32,
-            ghost_pad_right: f32,
-            ghost_radius: f32,
-            drag_source_opacity: f32,
-            zoom_left: f32,
-            zoom_top: f32,
-            zoom_glyph_w: f32,
-            zoom_glyph_h: f32,
-            zoom_gap: f32,
-            chev_size: f32,
-            chev_right: f32,
-            chev_bottom: f32,
-            floor_grip_w: f32,
-            floor_grip_h: f32,
-            floor_grip_top: f32,
+        /// Every numeric `geometry.a2` key and the constant that restates it.
+        const A2_GEOMETRY: &[(&str, f32)] = &[
+            ("strip_h", BEADS_BOARD_HEIGHT),
+            ("lanes_padding_top", LANES_PADDING_TOP),
+            ("lanes_padding_right", LANES_PADDING_RIGHT),
+            ("lanes_padding_bottom", LANES_PADDING_BOTTOM),
+            ("lanes_padding_left", LANES_PADDING_LEFT),
+            ("track_gap", TRACK_GAP),
+            ("headband_h", HEADBAND_H),
+            ("head_h", HEAD_H),
+            ("seam_h", SEAM_H),
+            ("row_h", ROW_H),
+            ("row_title_h", ROW_TITLE_H),
+            ("row_sub_h", ROW_SUB_H),
+            ("row_interline_gap", ROW_INTERLINE_GAP),
+            ("row_priority_w", ROW_PRIORITY_W),
+            ("row_priority_gap", ROW_PRIORITY_GAP),
+            ("tab_w", TAB_W),
+            ("tab_spine_line_h", TAB_SPINE_LINE_H),
+            ("pinned_lane_share", PINNED_LANE_SHARE),
+            ("epic_separation_min", EPIC_SEPARATION_MIN),
+            ("floor_h", FLOOR_H),
+            ("drawer_top", DRAWER_TOP),
+            ("drawer_bottom", DRAWER_BOTTOM),
+            ("drawer_right", DRAWER_RIGHT),
+            ("drawer_w", DRAWER_W),
+            ("drawer_pad_h", DRAWER_PAD_H),
+            ("drawer_border_w", DRAWER_BORDER_W),
+            ("drawer_radius", DRAWER_RADIUS),
+            ("ghost_w", GHOST_W),
+            ("ghost_h", GHOST_H),
+            ("ghost_pad_left", GHOST_PAD_LEFT),
+            ("ghost_pad_right", GHOST_PAD_RIGHT),
+            ("ghost_radius", GHOST_RADIUS),
+            ("drag_source_opacity", DRAG_SOURCE_OPACITY),
+            ("zoom_left", ZOOM_LEFT),
+            ("zoom_top", ZOOM_TOP),
+            ("zoom_glyph_w", ZOOM_GLYPH_W),
+            ("zoom_glyph_h", ZOOM_GLYPH_H),
+            ("zoom_gap", ZOOM_GAP),
+            ("chev_size", CHEV_SIZE),
+            ("chev_right", CHEV_RIGHT),
+            ("chev_bottom", CHEV_BOTTOM),
+            ("floor_grip_w", FLOOR_GRIP_W),
+            ("floor_grip_h", FLOOR_GRIP_H),
+            ("floor_grip_top", FLOOR_GRIP_TOP),
+        ];
+
+        /// `geometry.a2` keys with no constant of their own, and why.
+        const A2_GEOMETRY_UNMIRRORED: &[(&str, &str)] = &[
+            ("body_rows", "a count, checked against visible_row_count below"),
+            ("body_h", "derived: row_h * body_rows, checked below"),
+            ("lane_epic_margin_left", "a CSS keyword, which flex layout expresses directly"),
+            ("qcount_margin_left", "a CSS keyword, which flex layout expresses directly"),
+            ("sub_columns", "a CSS grid template, which flex layout expresses directly"),
+        ];
+
+        /// Every numeric `geometry.a3` key and the constant that restates it.
+        /// The strip height and floor are the A2 strip's own: Flow paints
+        /// inside the same board.
+        const A3_GEOMETRY: &[(&str, f32)] = &[
+            ("strip_h", BEADS_BOARD_HEIGHT),
+            ("floor_h", FLOOR_H),
+            ("floor_grip_w", FLOOR_GRIP_W),
+            ("floor_grip_h", FLOOR_GRIP_H),
+            ("floor_grip_top", FLOOR_GRIP_TOP),
+            ("band_h", FLOW_BAND_HEIGHT),
+            ("ruler_h", FLOW_RULER_HEIGHT),
+            ("graph_h", FLOW_GRAPH_HEIGHT),
+            ("graph_top", FLOW_GRAPH_TOP),
+            ("hbar_top", FLOW_HBAR_TOP),
+            ("hbar_h", FLOW_HBAR_HEIGHT),
+            ("progress_w", FLOW_PROGRESS_WIDTH),
+            ("progress_h", FLOW_PROGRESS_HEIGHT),
+            ("fade_w", FLOW_FADE_WIDTH),
+            ("chip_offset_x", FLOW_CHIP_OFFSET_X),
+            ("chip_gap_y", FLOW_CHIP_GAP_Y),
+            ("node_w", FLOW_NODE_WIDTH),
+            ("node_h", FLOW_NODE_HEIGHT),
+            ("gutter", FLOW_NODE_GUTTER),
+            ("row_gap", FLOW_NODE_ROW_GAP),
+            ("left_pad", FLOW_NODE_LEFT_PAD),
+            ("node_pad_h", FLOW_NODE_PAD_H),
+            ("node_gap", FLOW_NODE_GAP),
+            ("dot_size", FLOW_DOT_SIZE),
+            ("chip_pad_v", FLOW_CHIP_PAD_V),
+            ("chip_pad_h", FLOW_CHIP_PAD_H),
+            ("chip_radius", FLOW_CHIP_RADIUS),
+            ("band_pad_left", FLOW_BAND_PAD_LEFT),
+            ("band_gap", FLOW_BAND_GAP),
+        ];
+
+        /// `geometry.a3` keys with no constant of their own, and why.
+        const A3_GEOMETRY_UNMIRRORED: &[(&str, &str)] = &[
+            ("gap", "implied by the strip budget, checked below"),
+            ("rank_pitch", "derived: node_w + gutter, checked below"),
+            ("row_pitch", "derived: node_h + row_gap, checked below"),
+            ("row_capacity", "a per-scale table the Flow layout's own tests pin"),
+            ("viewport_w", "the mock's own canvas width, not a board dimension"),
+            (
+                "band_pad_right",
+                "NOT honoured: the band pads both sides with band_pad_left (14, the mock says 10)",
+            ),
+        ];
+
+        /// Each `typography.a2` role's font size and the constant paint uses.
+        const A2_TYPE_SIZES: &[(&str, f32)] = &[
+            ("qname", QNAME_SIZE),
+            ("qcount", QCOUNT_SIZE),
+            ("row_title", ROW_TITLE_SIZE),
+            ("row_pri", ROW_PRIORITY_SIZE),
+            ("row_id", ROW_ID_SIZE),
+            ("row_age", ROW_AGE_SIZE),
+            ("row_epic", EPIC_SIZE),
+            ("tab_count", TAB_COUNT_SIZE),
+            ("tab_spine", TAB_SPINE_SIZE),
+            ("zoom_glyph", ZOOM_GLYPH_SIZE),
+        ];
+
+        /// Each `typography.a3` role's font size and the constant paint uses.
+        const A3_TYPE_SIZES: &[(&str, f32)] = &[
+            ("back", FLOW_BACK_SIZE),
+            ("modes", FLOW_MODES_SIZE),
+            ("epic", FLOW_EPIC_SIZE),
+            ("epic_chevron", FLOW_EPIC_CHEVRON_SIZE),
+            ("tally", FLOW_TALLY_SIZE),
+            ("rank_label", FLOW_RANK_LABEL_SIZE),
+            ("chip", FLOW_CHIP_SIZE),
+            ("node_pri", FLOW_NODE_PRIORITY_SIZE),
+            ("node_id", FLOW_NODE_ID_SIZE),
+            ("node_title", FLOW_NODE_TITLE_SIZE),
+        ];
+
+        fn manifest() -> Manifest {
+            serde_json::from_str(MANIFEST_JSON).expect("valid a2a3-contract.json")
         }
 
-        #[derive(Deserialize)]
-        struct A3Geometry {
-            band_h: f32,
-            ruler_h: f32,
-            graph_h: f32,
-            graph_top: f32,
-            hbar_top: f32,
-            hbar_h: f32,
-            progress_w: f32,
-            fade_w: f32,
-            chip_offset_x: f32,
-            chip_gap_y: f32,
-            node_w: f32,
-            node_h: f32,
-            gutter: f32,
-            row_gap: f32,
-            left_pad: f32,
-            node_pad_h: f32,
-            node_gap: f32,
-            dot_size: f32,
-            chip_pad_v: f32,
-            chip_pad_h: f32,
-            chip_radius: f32,
-            band_pad_left: f32,
-            band_gap: f32,
+        /// A manifest value as a number. Compared in `f64`, the width JSON
+        /// numbers parse to, against the constant widened from `f32`: every
+        /// contract value is a short decimal, so a tight epsilon absorbs the
+        /// widening and is as strict as equality in practice.
+        fn number(label: &str, value: Option<&Value>) -> f64 {
+            value
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| panic!("{label}: the manifest has no number here"))
         }
 
-        /// `assert_eq!` on two `f32`s trips `clippy::float_cmp`; every field
-        /// here is a whole/half-integer pixel constant exactly representable
-        /// in `f32`, so a tight epsilon is both lint-clean and as strict as
-        /// exact equality in practice.
-        fn assert_matches(label: &str, manifest_value: f32, constant: f32) {
+        fn assert_matches(label: &str, manifest_value: f64, constant: f32) {
             assert!(
-                (manifest_value - constant).abs() < 1e-6,
+                (manifest_value - f64::from(constant)).abs() < 1e-6,
                 "{label}: manifest={manifest_value} constant={constant}"
             );
         }
 
+        /// Assert each mirrored key against its constant, and that mirrored
+        /// plus unmirrored names exactly the keys the manifest block has.
+        fn assert_block(
+            label: &str,
+            block: &BTreeMap<String, Value>,
+            mirrored: &[(&str, f32)],
+            unmirrored: &[(&str, &str)],
+        ) {
+            for (key, constant) in mirrored {
+                let name = format!("{label}.{key}");
+                assert_matches(&name, number(&name, block.get(*key)), *constant);
+            }
+            let accounted: BTreeSet<&str> = mirrored
+                .iter()
+                .map(|(key, _)| *key)
+                .chain(unmirrored.iter().map(|(key, _)| *key))
+                .collect();
+            let present: BTreeSet<&str> = block.keys().map(String::as_str).collect();
+            assert_eq!(
+                accounted, present,
+                "{label}: every manifest key needs a constant or a stated reason it has none"
+            );
+            assert_eq!(
+                accounted.len(),
+                mirrored.len() + unmirrored.len(),
+                "{label}: a key is listed twice"
+            );
+        }
+
+        /// Assert each role's `font_size` against its constant, and that the
+        /// table names exactly the roles the manifest block has.
+        fn assert_type_sizes(label: &str, block: &BTreeMap<String, Value>, sizes: &[(&str, f32)]) {
+            for (role, constant) in sizes {
+                let name = format!("{label}.{role}.font_size");
+                let size = block.get(*role).and_then(|metrics| metrics.get("font_size"));
+                assert_matches(&name, number(&name, size), *constant);
+            }
+            let listed: BTreeSet<&str> = sizes.iter().map(|(role, _)| *role).collect();
+            let present: BTreeSet<&str> = block.keys().map(String::as_str).collect();
+            assert_eq!(listed, present, "{label}: every typography role needs a size constant");
+        }
+
         #[test]
         fn constants_match_the_generated_contract() {
-            let manifest: Manifest =
-                serde_json::from_str(MANIFEST_JSON).expect("valid a2a3-contract.json");
-            let a2 = manifest.geometry.a2;
-            let a3 = manifest.geometry.a3;
+            let geometry = manifest().geometry;
+            assert_block("a2", &geometry.a2, A2_GEOMETRY, A2_GEOMETRY_UNMIRRORED);
+            assert_block("a3", &geometry.a3, A3_GEOMETRY, A3_GEOMETRY_UNMIRRORED);
+        }
 
-            assert_matches("strip_h", a2.strip_h, BEADS_BOARD_HEIGHT);
-            assert_matches("lanes_padding_top", a2.lanes_padding_top, LANES_PADDING_TOP);
-            assert_matches("lanes_padding_right", a2.lanes_padding_right, LANES_PADDING_RIGHT);
-            assert_matches("lanes_padding_bottom", a2.lanes_padding_bottom, LANES_PADDING_BOTTOM);
-            assert_matches("lanes_padding_left", a2.lanes_padding_left, LANES_PADDING_LEFT);
-            assert_matches("track_gap", a2.track_gap, TRACK_GAP);
-            assert_matches("headband_h", a2.headband_h, HEADBAND_H);
-            assert_matches("head_h", a2.head_h, HEAD_H);
-            assert_matches("seam_h", a2.seam_h, SEAM_H);
-            assert_matches("row_h", a2.row_h, ROW_H);
-            assert_matches("row_title_h", a2.row_title_h, ROW_TITLE_H);
-            assert_matches("row_sub_h", a2.row_sub_h, ROW_SUB_H);
-            assert_matches("row_interline_gap", a2.row_interline_gap, ROW_INTERLINE_GAP);
-            assert_matches("row_priority_w", a2.row_priority_w, ROW_PRIORITY_W);
-            assert_matches("row_priority_gap", a2.row_priority_gap, ROW_PRIORITY_GAP);
-            assert_matches("tab_w", a2.tab_w, TAB_W);
-            assert_matches("epic_separation_min", a2.epic_separation_min, EPIC_SEPARATION_MIN);
-            assert_matches("floor_h", a2.floor_h, FLOOR_H);
-            assert_matches("drawer_top", a2.drawer_top, DRAWER_TOP);
-            assert_matches("drawer_bottom", a2.drawer_bottom, DRAWER_BOTTOM);
-            assert_matches("drawer_right", a2.drawer_right, DRAWER_RIGHT);
-            assert_matches("drawer_w", a2.drawer_w, DRAWER_W);
-            assert_matches("drawer_pad_h", a2.drawer_pad_h, DRAWER_PAD_H);
-            assert_matches("drawer_border_w", a2.drawer_border_w, DRAWER_BORDER_W);
-            assert_matches("drawer_radius", a2.drawer_radius, DRAWER_RADIUS);
-            assert_matches("ghost_w", a2.ghost_w, GHOST_W);
-            assert_matches("ghost_h", a2.ghost_h, GHOST_H);
-            assert_matches("ghost_pad_left", a2.ghost_pad_left, GHOST_PAD_LEFT);
-            assert_matches("ghost_pad_right", a2.ghost_pad_right, GHOST_PAD_RIGHT);
-            assert_matches("ghost_radius", a2.ghost_radius, GHOST_RADIUS);
-            assert_matches("drag_source_opacity", a2.drag_source_opacity, DRAG_SOURCE_OPACITY);
-            assert_matches("zoom_left", a2.zoom_left, ZOOM_LEFT);
-            assert_matches("zoom_top", a2.zoom_top, ZOOM_TOP);
-            assert_matches("zoom_glyph_w", a2.zoom_glyph_w, ZOOM_GLYPH_W);
-            assert_matches("zoom_glyph_h", a2.zoom_glyph_h, ZOOM_GLYPH_H);
-            assert_matches("zoom_gap", a2.zoom_gap, ZOOM_GAP);
-            assert_matches("chev_size", a2.chev_size, CHEV_SIZE);
-            assert_matches("chev_right", a2.chev_right, CHEV_RIGHT);
-            assert_matches("chev_bottom", a2.chev_bottom, CHEV_BOTTOM);
-            assert_matches("floor_grip_w", a2.floor_grip_w, FLOOR_GRIP_W);
-            assert_matches("floor_grip_h", a2.floor_grip_h, FLOOR_GRIP_H);
-            assert_matches("floor_grip_top", a2.floor_grip_top, FLOOR_GRIP_TOP);
-            assert_matches("a3.band_h", a3.band_h, FLOW_BAND_HEIGHT);
-            assert_matches("a3.ruler_h", a3.ruler_h, FLOW_RULER_HEIGHT);
-            assert_matches("a3.graph_h", a3.graph_h, FLOW_GRAPH_HEIGHT);
-            assert_matches("a3.graph_top", a3.graph_top, FLOW_GRAPH_TOP);
-            assert_matches("a3.hbar_top", a3.hbar_top, FLOW_HBAR_TOP);
-            assert_matches("a3.hbar_h", a3.hbar_h, FLOW_HBAR_HEIGHT);
-            assert_matches("a3.progress_w", a3.progress_w, FLOW_PROGRESS_WIDTH);
-            assert_matches("a3.fade_w", a3.fade_w, FLOW_FADE_WIDTH);
-            assert_matches("a3.chip_offset_x", a3.chip_offset_x, FLOW_CHIP_OFFSET_X);
-            assert_matches("a3.chip_gap_y", a3.chip_gap_y, FLOW_CHIP_GAP_Y);
-            assert_matches("a3.node_w", a3.node_w, FLOW_NODE_WIDTH);
-            assert_matches("a3.node_h", a3.node_h, FLOW_NODE_HEIGHT);
-            assert_matches("a3.gutter", a3.gutter, FLOW_NODE_GUTTER);
-            assert_matches("a3.row_gap", a3.row_gap, FLOW_NODE_ROW_GAP);
-            assert_matches("a3.left_pad", a3.left_pad, FLOW_NODE_LEFT_PAD);
-            assert_matches("a3.node_pad_h", a3.node_pad_h, FLOW_NODE_PAD_H);
-            assert_matches("a3.node_gap", a3.node_gap, FLOW_NODE_GAP);
-            assert_matches("a3.dot_size", a3.dot_size, FLOW_DOT_SIZE);
-            assert_matches("a3.chip_pad_v", a3.chip_pad_v, FLOW_CHIP_PAD_V);
-            assert_matches("a3.chip_pad_h", a3.chip_pad_h, FLOW_CHIP_PAD_H);
-            assert_matches("a3.chip_radius", a3.chip_radius, FLOW_CHIP_RADIUS);
-            assert_matches("a3.band_pad_left", a3.band_pad_left, FLOW_BAND_PAD_LEFT);
-            assert_matches("a3.band_gap", a3.band_gap, FLOW_BAND_GAP);
-            assert_eq!(a2.body_rows, 3);
+        #[test]
+        fn type_sizes_match_the_generated_contract() {
+            let typography = manifest().typography;
+            assert_type_sizes("typography.a2", &typography.a2, A2_TYPE_SIZES);
+            assert_type_sizes("typography.a3", &typography.a3, A3_TYPE_SIZES);
+        }
+
+        /// The keys with no constant of their own that Rust still depends on:
+        /// each is a sum or product of constants above, so it is checked as
+        /// one rather than restated.
+        #[test]
+        fn derived_contract_values_follow_from_the_constants() {
+            let geometry = manifest().geometry;
+            let a2 = |key: &str| number(key, geometry.a2.get(key));
+            let a3 = |key: &str| number(key, geometry.a3.get(key));
+
+            assert_matches("a2.body_h", a2("body_h"), ROW_H * 3.0);
+            assert_matches("a2.body_rows", a2("body_rows"), 3.0);
             assert_eq!(
-                visible_row_count(a2.strip_h, 1.0),
-                a2.body_rows,
+                visible_row_count(BEADS_BOARD_HEIGHT, 1.0),
+                3,
                 "visible_row_count's fixed-chrome/scaled-row split must reproduce the contract's default row count"
+            );
+            assert_matches("a3.rank_pitch", a3("rank_pitch"), FLOW_NODE_WIDTH + FLOW_NODE_GUTTER);
+            assert_matches("a3.row_pitch", a3("row_pitch"), FLOW_NODE_HEIGHT + FLOW_NODE_ROW_GAP);
+            assert_matches(
+                "a3 strip budget",
+                a3("gap"),
+                BEADS_BOARD_HEIGHT - FLOW_HBAR_TOP - FLOW_HBAR_HEIGHT - FLOOR_H,
             );
         }
     }

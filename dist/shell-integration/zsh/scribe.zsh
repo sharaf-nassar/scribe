@@ -66,9 +66,6 @@ __scribe_precmd() {
 	# OSC 1337 — report remote host/tmux context
 	__scribe_emit_context
 
-	# Clear any stale provider task label once control returns to the shell.
-	printf '\e]1337;CodexTaskLabelCleared\e\\'
-
 	# OSC 2 — window title
 	printf '\e]2;%s\e\\' "${PWD:t}"
 
@@ -202,7 +199,9 @@ __scribe_json_escape() {
 			$'\r') out+='\r' ;;
 			$'\t') out+='\t' ;;
 			*)
-				hex=$(printf '%d' "'$c")
+				# `#c` is the character's code. A `$(printf '%d' "'$c")`
+				# here forked once per ordinary character of every value.
+				(( hex = #c ))
 				if (( hex < 0x20 )); then
 					out+=$(printf '\\u%04x' "$hex")
 				else

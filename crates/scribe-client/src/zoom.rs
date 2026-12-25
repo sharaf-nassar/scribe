@@ -15,7 +15,7 @@ const ZOOM_MAX: i8 = 7;
 
 /// Smallest font size (points) the terminal will render at, matching the
 /// legacy client's floor so extreme zoom-out still produces legible cells.
-const MIN_FONT_SIZE: f32 = 6.0;
+const MIN_FONT_SIZE: f32 = scribe_common::config::FONT_SIZE_BOUND.min;
 
 /// Runtime zoom state: a signed point delta over the configured font size.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -1,23 +1,11 @@
 use super::*;
 
 fn hello(window_id: WindowId) -> ClientMessage {
-    ClientMessage::Hello {
-        window_id: Some(window_id),
-        clipboard_gating: false,
-        takeover: false,
-        join_window: false,
-        terminal_images: TerminalImageCapabilities::default(),
-        ci_run_bar: true,
-        pi_provider: false,
-        agent_api: false,
-        workspace_transfer: false,
-        workspace_move: false,
-        tab_transfer: false,
-        ai_background_wait: false,
-        lan_approval_dismiss: false,
-        binary_output: false,
-        program_resume: false,
+    let mut hello = ClientMessage::bare_hello(Some(window_id));
+    if let ClientMessage::Hello { ci_run_bar, .. } = &mut hello {
+        *ci_run_bar = true;
     }
+    hello
 }
 
 fn server_for_root(window: WindowId, root: &Path) -> IpcServerState {
@@ -58,8 +46,7 @@ async fn ci_replay_between_welcome_and_session_list_restores_the_exact_stack() {
     }
     for _ in 0..2 {
         let (writer, mut client) = ci_test_writer();
-        let attached_ids = Arc::default();
-        let conn = ConnState { server: &server, writer: &writer, attached_ids: &attached_ids };
+        let conn = ConnState { server: &server, writer: &writer };
         assert_eq!(
             claim_hello_window(hello(window), conn, &ControllerIdentity::Local, None).await,
             Some(window)
@@ -167,11 +154,9 @@ async fn tab_selection_replaces_the_region_project_and_replays_its_ci() {
     server.window_shares.write().await.insert(window, ci_share(&writer, false));
     server.ci_views.write().await.shown.insert(other.to_owned(), vec![ci_state("new")]);
     ci_replay::attach(&server, window, &writer).await;
-    let attached_ids = Arc::default();
     let context = ClientDispatchContext {
         server: &server,
         writer: &writer,
-        attached_ids: &attached_ids,
         window_id: window,
         is_remote: false,
     };

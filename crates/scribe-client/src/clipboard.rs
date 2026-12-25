@@ -230,21 +230,51 @@ pub fn prompt_response(request_id: PromptId, decision: ClipboardDecision) -> Cli
     ClientMessage::ClipboardPromptResponse { request_id, decision }
 }
 
+/// Which window an OSC 52 prompt was answered in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnsweredIn {
+    /// A window of this machine's own server.
+    LocalWindow,
+    /// A window onto another machine's sessions.
+    RemoteWindow,
+}
+
+/// The mode an answer settles in THIS machine's `terminal.clipboard.*`, if
+/// it settles one.
+///
+/// Only a sticky choice does, and only for this machine's own sessions. An
+/// answer given in a remote window is about a session on another machine.
+/// That machine keeps the answer, for this device. This machine's
+/// `terminal.clipboard.*` is its policy as a host, for its own sessions, and
+/// writing a remote answer there would change what programs in those may do
+/// with the clipboard, for good and with nobody having asked for it.
+#[must_use]
+pub const fn settled_mode(
+    decision: ClipboardDecision,
+    answered_in: AnsweredIn,
+) -> Option<scribe_common::config::ClipboardMode> {
+    use scribe_common::config::ClipboardMode;
+
+    match (answered_in, decision) {
+        (AnsweredIn::RemoteWindow, _)
+        | (_, ClipboardDecision::AllowOnce | ClipboardDecision::DenyOnce) => None,
+        (AnsweredIn::LocalWindow, ClipboardDecision::AlwaysAllow) => Some(ClipboardMode::Allow),
+        (AnsweredIn::LocalWindow, ClipboardDecision::AlwaysDeny) => Some(ClipboardMode::Deny),
+    }
+}
+
 /// Spec 010 T042 — persist the policy axis an `Always*` decision settled.
 ///
-/// `AllowOnce` / `DenyOnce` are a no-op: only the sticky choices write config.
+/// `AllowOnce` / `DenyOnce` are a no-op: only the sticky choices write config,
+/// and only those made in a local window ([`settled_mode`]).
 /// The server flips its own in-memory snapshot the moment the response lands,
 /// so this write is what makes the choice survive a restart — and the config
 /// watcher's `ConfigReloaded` round trip re-applies the identical value, which
 /// is why a failed save is a warning rather than an error.
-pub fn persist_policy_axis(op: ClipboardOp, decision: ClipboardDecision) {
-    use scribe_common::config::{ClipboardMode, load_config, save_config};
+pub fn persist_policy_axis(op: ClipboardOp, decision: ClipboardDecision, answered_in: AnsweredIn) {
+    use scribe_common::config::{load_config, save_config};
 
-    let new_mode = match decision {
-        ClipboardDecision::AlwaysAllow => ClipboardMode::Allow,
-        ClipboardDecision::AlwaysDeny => ClipboardMode::Deny,
-        ClipboardDecision::AllowOnce | ClipboardDecision::DenyOnce => return,
-    };
+    let Some(new_mode) = settled_mode(decision, answered_in) else { return };
     let mut config = match load_config() {
         Ok(config) => config,
         Err(error) => {
@@ -317,12 +347,6 @@ impl ArboardClipboard {
             .map_err(|error| tracing::warn!("clipboard unavailable: {error}"))
             .ok();
         Self { inner }
-    }
-
-    /// Whether a live arboard handle is present.
-    #[must_use]
-    pub fn is_available(&self) -> bool {
-        self.inner.is_some()
     }
 }
 

@@ -282,23 +282,14 @@ path = "src/main.rs"
 name = "agent_api"
 harness = false
 
-[package.metadata.cargo-machete]
-ignored = [
-  "rmp-serde",
-  "serde",
-  "thiserror",
-  "uuid",
-  "reqwest",
-  "semver",
-  "serde_json",
-  "minisign-verify",
-]
-
 [dependencies]
 scribe-common.workspace = true
-scribe-remote-core = { workspace = true, features = ["tls"] }
+scribe-remote-core = { workspace = true, features = ["tls", "identity"] }
 scribe-image-decode.workspace = true
+scribe-png-decoder.workspace = true
 icy-sixel-decoder = { path = "../../third_party/icy-sixel-decoder" }
+base64.workspace = true
+flate2.workspace = true
 alacritty_terminal.workspace = true
 cursor-icon.workspace = true
 unicode-width.workspace = true
@@ -334,7 +325,6 @@ serde_json.workspace = true
 plist = "1"
 minisign-verify.workspace = true
 sha2 = "0.10"
-base64.workspace = true
 sysinfo.workspace = true
 keyring = { workspace = true }
 chacha20poly1305 = { workspace = true }

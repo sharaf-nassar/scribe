@@ -42,11 +42,11 @@ async fn seed_device_session(
     let (images, term) = {
         let mut sessions = fixture.server.live_sessions.write().await;
         let session = sessions.get_mut(&fixture.left_session).unwrap();
-        session.title = Some("Mobile fixture".into());
-        let mut sharing = lock_image_sharing(&session.image_sharing);
+        session.meta.title = Some("Mobile fixture".into());
+        let mut sharing = lock_image_sharing(&session.handles.image_sharing);
         sharing.set_master_enabled(true);
         sharing.latch(TerminalImageCapabilities::V1);
-        (Arc::clone(&session.terminal_images), Arc::clone(&session.term))
+        (Arc::clone(&session.handles.terminal_images), Arc::clone(&session.handles.term))
     };
     {
         let mut terminal = term.lock().await;
@@ -194,7 +194,7 @@ async fn device_listener(fixture: &TransferFixture) -> (TcpListener, RemoteAccep
     } else {
         Transport::Lan
     };
-    let control = RemoteControl::new();
+    let control = RemoteControl::in_memory();
     control.transport_control(transport).enabled.store(true, Ordering::SeqCst);
     let accept = RemoteAccept {
         transport,
@@ -283,7 +283,7 @@ async fn mobile_device_fixture() {
     let sessions = fixture.server.live_sessions.read().await;
     assert_eq!(sessions.len(), 2);
     assert!(crate::session_control::permits_legacy(
-        &sessions.get(&fixture.left_session).unwrap().input_authority
+        &sessions.get(&fixture.left_session).unwrap().handles.input_authority
     ));
     assert_eq!(fixture.server.window_shares.read().await.len(), 1);
 }
@@ -301,20 +301,30 @@ async fn queued_desktop_input_rechecks_authority_at_the_pty_write_boundary() {
     let (authority, handoff) = {
         let mut sessions = fixture.server.live_sessions.write().await;
         let session = sessions.get_mut(&fixture.left_session).unwrap();
-        session.pty_write = Arc::clone(&writer);
-        session.ai_state = Some(AiProcessState::new(AiState::WaitingForInput));
-        (Arc::clone(&session.input_authority), Arc::clone(&session.input_handoff))
+        session.handles.pty_write = Arc::clone(&writer);
+        session.meta.ai_state = Some(AiProcessState::new(AiState::WaitingForInput));
+        (Arc::clone(&session.handles.input_authority), Arc::clone(&session.handles.input_handoff))
     };
     let held = handoff.lock().await;
     let sessions = Arc::clone(&fixture.server.live_sessions);
-    let attached = Arc::clone(&fixture.attached_ids);
+    let sender = Arc::clone(&fixture.writer);
     let target = fixture.left_session;
     let queued = tokio::spawn(async move {
-        handle_key_input(target, (b"stale command\r", None), true, &sessions, &attached).await;
+        handle_key_input(target, (b"stale command\r", None), true, &sessions, &sender).await;
     });
     // Attention dismissal proves the first authorization check already passed.
     let attention_cleared = async {
-        while fixture.server.live_sessions.read().await.get(&target).unwrap().ai_state.is_some() {
+        while fixture
+            .server
+            .live_sessions
+            .read()
+            .await
+            .get(&target)
+            .unwrap()
+            .meta
+            .ai_state
+            .is_some()
+        {
             tokio::task::yield_now().await;
         }
     };
@@ -342,14 +352,8 @@ async fn queued_desktop_input_rechecks_authority_at_the_pty_write_boundary() {
         let _write = writer.lock().await;
         authority.lock().unwrap().revoke();
     }
-    handle_key_input(
-        target,
-        (b"ok", None),
-        false,
-        &fixture.server.live_sessions,
-        &fixture.attached_ids,
-    )
-    .await;
+    handle_key_input(target, (b"ok", None), false, &fixture.server.live_sessions, &fixture.writer)
+        .await;
     let mut bytes = [0u8; 2];
     peer.read_exact(&mut bytes).unwrap();
     assert_eq!(&bytes, b"ok");
@@ -361,7 +365,7 @@ async fn desktop_session_control_opt_in_and_reclaim_are_window_scoped() {
     let (writer, authority) = {
         let sessions = fixture.server.live_sessions.read().await;
         let session = sessions.get(&fixture.left_session).unwrap();
-        (Arc::clone(&session.pty_write), Arc::clone(&session.input_authority))
+        (Arc::clone(&session.handles.pty_write), Arc::clone(&session.handles.input_authority))
     };
     let phone = crate::session_control::ConnectionId(1);
     let epoch = {
@@ -371,7 +375,6 @@ async fn desktop_session_control_opt_in_and_reclaim_are_window_scoped() {
     let mut context = ClientDispatchContext {
         server: &fixture.server,
         writer: &fixture.writer,
-        attached_ids: &fixture.attached_ids,
         window_id: fixture.source_window,
         is_remote: false,
     };
@@ -423,8 +426,8 @@ async fn desktop_paste_holds_handoff_barrier_through_the_closing_marker() {
     let (handoff, term) = {
         let mut sessions = fixture.server.live_sessions.write().await;
         let session = sessions.get_mut(&fixture.left_session).unwrap();
-        session.pty_write = Arc::clone(&writer);
-        (Arc::clone(&session.input_handoff), Arc::clone(&session.term))
+        session.handles.pty_write = Arc::clone(&writer);
+        (Arc::clone(&session.handles.input_handoff), Arc::clone(&session.handles.term))
     };
     {
         let mut terminal = term.lock().await;
@@ -434,19 +437,13 @@ async fn desktop_paste_holds_handoff_barrier_through_the_closing_marker() {
     let held = writer.lock().await;
     let server = fixture.server.clone();
     let origin = Arc::clone(&fixture.writer);
-    let attached = Arc::clone(&fixture.attached_ids);
     let window_id = fixture.source_window;
     let session_id = fixture.left_session;
     let text = "é".repeat(3000);
     let expected = format!("\x1b[200~{text}\x1b[201~").into_bytes();
     let paste = tokio::spawn(async move {
-        let mut context = ClientDispatchContext {
-            server: &server,
-            writer: &origin,
-            attached_ids: &attached,
-            window_id,
-            is_remote: false,
-        };
+        let mut context =
+            ClientDispatchContext { server: &server, writer: &origin, window_id, is_remote: false };
         dispatch_message(
             ClientMessage::PasteInput { session_id, text, generation: None },
             &mut context,
@@ -501,7 +498,7 @@ async fn attached_phone(transport: Transport) -> AttachedPhone {
     let phone_id =
         crate::lan::tls::device_id_from_cert(&CertificateDer::from(phone.certificate.clone()))
             .unwrap();
-    let control = RemoteControl::new();
+    let control = RemoteControl::in_memory();
     control.transport_control(transport).enabled.store(true, Ordering::SeqCst);
     let accept = RemoteAccept {
         transport,
@@ -579,7 +576,7 @@ async fn silent_tcp_peer_cannot_hold_a_tls_handshake_slot() {
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
     let fixture = transfer_fixture([None, None]).await;
     let host = scribe_remote_core::client::generate_credential().unwrap();
-    let control = RemoteControl::new();
+    let control = RemoteControl::in_memory();
     let accept = RemoteAccept {
         transport: Transport::Lan,
         server: fixture.server.clone(),
@@ -620,6 +617,98 @@ async fn an_approved_phone_attaches_over_tailscale_and_a_revoke_reaches_it() {
     assert_eq!(phone.control.sever_all_connections(Transport::Lan).await, 0);
     assert_eq!(phone.control.sever_device_connections(&phone.phone_id).await, 1);
     phone.assert_severed(Transport::Tailnet, REMOTE_CONNECTION_CAP).await;
+}
+
+/// A pin the test can withdraw, standing in for the trusted-device store.
+/// It counts how often it is asked so the test can tell the host's handshake
+/// has classified the phone before the pin goes away.
+struct RevocablePhone {
+    pinned: std::sync::atomic::AtomicBool,
+    asked: std::sync::atomic::AtomicUsize,
+}
+impl crate::lan::tls::DevicePins for RevocablePhone {
+    fn is_pinned(&self, _peer: &crate::lan::tls::DeviceId) -> bool {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.pinned.load(Ordering::SeqCst)
+    }
+}
+
+/// A device that finished its TLS handshake while pinned and is then revoked
+/// before it sends its preamble sits in no sever registry, so the revoke
+/// cannot reach it. Admission asks the pin set again: the device is refused
+/// and holds no slot afterwards.
+// @lat: [[test#Test Harness#Mobile Session Observer]]
+#[tokio::test]
+async fn a_device_revoked_between_handshake_and_preamble_is_refused_at_admission() {
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    use scribe_remote_core::{bootstrap::PREAMBLE_LIMIT, client::generate_credential};
+    let fixture = transfer_fixture([None, None]).await;
+    let (host, phone) = (generate_credential().unwrap(), generate_credential().unwrap());
+    let phone_id =
+        crate::lan::tls::device_id_from_cert(&CertificateDer::from(phone.certificate.clone()))
+            .unwrap();
+    let pins = Arc::new(RevocablePhone { pinned: true.into(), asked: 0.into() });
+    let control = RemoteControl::in_memory();
+    control.transport_control(Transport::Lan).enabled.store(true, Ordering::SeqCst);
+    let accept = RemoteAccept {
+        transport: Transport::Lan,
+        server: fixture.server.clone(),
+        control: Arc::clone(&control),
+        networks: Arc::clone(&control.trusted_networks),
+        lan_tls: Arc::new(LanTls::new(
+            vec![CertificateDer::from(host.certificate)],
+            PrivatePkcs8KeyDer::from(host.private_key).into(),
+            Arc::clone(&pins) as Arc<dyn crate::lan::tls::DevicePins>,
+        )),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = tokio::spawn(async move {
+        let (socket, peer) = listener.accept().await.unwrap();
+        handle_remote_client(socket, peer, accept).await;
+    });
+    let dialer = LanTls::new(
+        vec![CertificateDer::from(phone.certificate)],
+        PrivatePkcs8KeyDer::from(phone.private_key).into(),
+        Arc::new(FixturePhones),
+    );
+    let (mut stream, _) = dialer.connect(TcpStream::connect(address).await.unwrap()).await.unwrap();
+    // The dialer's handshake can finish before the host has read the phone's
+    // certificate; wait until the host has classified it as known.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while pins.asked.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // The revoke: the pin goes first, then whatever is registered is severed.
+    // The parked connection is not registered yet, so nothing is.
+    pins.pinned.store(false, Ordering::SeqCst);
+    assert_eq!(control.sever_device_connections(&phone_id).await, 0);
+
+    let hello = Preamble::LanHello {
+        device_name: "Scribe mobile".into(),
+        remote_protocol_version: 0,
+        session_profile: Some(Offer::v1()),
+    };
+    framing::write(&mut stream, &hello, PREAMBLE_LIMIT).await.unwrap();
+    let wait = std::time::Duration::from_secs(3);
+    let reply = tokio::time::timeout(wait, read_message::<ServerMessage, _>(&mut stream)).await;
+    assert!(matches!(
+        reply.unwrap().unwrap(),
+        ServerMessage::LanApprovalResult {
+            approved: false,
+            refusal: Some(LanRefusal::Declined),
+            ..
+        }
+    ));
+    tokio::time::timeout(wait, worker).await.unwrap().unwrap();
+    assert_eq!(pins.asked.load(Ordering::SeqCst), 2, "once at handshake, once at admission");
+    let lan = control.transport_control(Transport::Lan);
+    assert_eq!(lan.conn_limit.available_permits(), LAN_CONNECTION_CAP);
+    assert_eq!(control.sever_all_connections(Transport::Lan).await, 0);
 }
 
 pub(super) async fn response(stream: &mut DuplexStream) -> Response {
@@ -676,7 +765,7 @@ async fn session_observer_is_read_only_and_never_claims_a_window() {
     let fixture = transfer_fixture([Some("not-for-mobile"), None]).await;
     let server = fixture.server.clone();
     let before_windows = server.window_shares.read().await.len();
-    let before_attached = fixture.attached_ids.lock().await.clone();
+    let before_attached = attached_sessions(&server.live_sessions, &fixture.writer).await;
     let (mut phone, host) = tokio::io::duplex(64 * 1024);
     let (read, write) = tokio::io::split(host);
     let (revoke_handle, severed) = tokio::sync::oneshot::channel();
@@ -745,10 +834,10 @@ async fn session_observer_is_read_only_and_never_claims_a_window() {
     drop(revoke_handle);
     assert_eq!(server.live_sessions.read().await.len(), 2);
     assert_eq!(server.window_shares.read().await.len(), before_windows);
-    assert_eq!(*fixture.attached_ids.lock().await, before_attached);
+    assert_eq!(attached_sessions(&server.live_sessions, &fixture.writer).await, before_attached);
     let term = {
         let live = server.live_sessions.read().await;
-        Arc::clone(&live.get(&fixture.left_session).unwrap().term)
+        Arc::clone(&live.get(&fixture.left_session).unwrap().handles.term)
     };
     let grid = term.lock().await;
     assert_eq!((grid.columns(), grid.screen_lines()), (80, 24));
@@ -884,7 +973,7 @@ async fn an_ended_lan_approval_is_withdrawn_only_from_windows_that_can_decode_it
     // A window from an older build never advertised the capability: nothing is
     // sent, so the first frame it reads is the later withdrawal.
     push_lan_approval_dismiss(&fixture.server, 7).await;
-    fixture.writer.lock().await.queue().set_lan_approval_dismiss_capability(true);
+    fixture.writer.queue().set_capability(Cap::LanApprovalDismiss, true);
     push_lan_approval_dismiss(&fixture.server, 8).await;
     let notice: ServerMessage = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -1146,4 +1235,30 @@ async fn cleared(client: &mut tokio::net::UnixStream, repo: &Path) -> String {
     };
     assert_eq!(repo_root, repo);
     head_sha
+}
+
+/// No test may read or write the trust files of whoever runs it: the control
+/// handle every fixture builds has no file behind either store, so an
+/// approval in a test is refused instead of reaching the state directory.
+#[tokio::test]
+async fn the_fixture_trust_stores_have_no_file_behind_them() {
+    let fixture = transfer_fixture([None, None]).await;
+    for control in [Arc::clone(&fixture.server.remote_control), RemoteControl::in_memory()] {
+        let request = crate::lan::trust::ApprovalRequest {
+            device_id: [7; 32],
+            cert_der: vec![7; 4],
+            device_name: "Phone".to_owned(),
+            network_label: String::new(),
+            network_id: None,
+            name_collision: false,
+        };
+        let refused = control.trusted_devices.lock().unwrap().approve(&request);
+        assert!(
+            matches!(refused, Err(crate::lan::trust::TrustedDevicesError::NoStateDir)),
+            "{refused:?}"
+        );
+        assert!(control.list_trusted_devices().is_empty());
+        let (networks, current_trusted) = control.trusted_networks_snapshot().await;
+        assert!(networks.is_empty() && !current_trusted);
+    }
 }

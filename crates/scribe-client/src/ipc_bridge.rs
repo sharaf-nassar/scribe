@@ -703,6 +703,142 @@ impl PendingResync {
     }
 }
 
+/// How many panics a pane may answer with an immediate repaint request before
+/// further requests are held back.
+///
+/// A repaint is itself parsed, so a pane whose server-side state is what
+/// panics the parser answers every repair with another panic and another
+/// request, at the speed of the round trip.
+pub const MAX_PANE_REPAIRS: u32 = 3;
+
+/// How long a pane that has used up its repairs waits between further ones.
+const PANE_REPAIR_RETRY: Duration = Duration::from_mins(1);
+
+/// What one pass over the panes did to them, as far as repairing a pane that
+/// panicked is concerned. The unit value is a pass that has nothing to say.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BatchReport {
+    /// Panes whose own work panicked. The rest of their operations in the
+    /// pass were dropped; every other pane's were applied.
+    pub panicked: Vec<SessionId>,
+    /// Panes a whole-pane rebuild was applied to. That is a repair arriving
+    /// and holding, which is the one thing that proves a pane is whole again.
+    pub rebuilt: Vec<SessionId>,
+}
+
+impl From<()> for BatchReport {
+    fn from((): ()) -> Self {
+        Self::default()
+    }
+}
+
+/// One pane's repair history since a rebuild last applied to it.
+#[derive(Debug, Default)]
+struct PaneRepair {
+    /// Panics since then.
+    strikes: u32,
+    /// A repaint is owed but was held back.
+    owed: bool,
+    /// The one held-back repaint a pane gets as soon as it applies cleanly
+    /// again has been spent.
+    retried: bool,
+    last_request: Option<Instant>,
+}
+
+/// Which panes panicked and what each is still owed.
+///
+/// A pane is struck only for its own panic and cleared only by a rebuild that
+/// applies to it. Counting "in a row" let ordinary output between two
+/// repaints reset the count, so a pane whose repaint always panics looped at
+/// round-trip speed for as long as it produced output; and counting per batch
+/// struck every pane that shared a batch with the one that panicked.
+///
+/// The first [`MAX_PANE_REPAIRS`] panics each get a repaint at once. After
+/// that the repaint is owed, and paid when the pane next applies cleanly:
+/// once immediately, since a pane that has stopped panicking should not stay
+/// a fresh grid holding only deltas, and from then on at most once per
+/// [`PANE_REPAIR_RETRY`].
+#[derive(Debug, Default)]
+struct PaneRepairs {
+    panes: HashMap<SessionId, PaneRepair>,
+}
+
+impl PaneRepairs {
+    /// Fold one pass in and return the panes to ask a repaint for now.
+    /// `touched` is every pane the pass had work for.
+    fn settle(
+        &mut self,
+        touched: &[SessionId],
+        report: &BatchReport,
+        now: Instant,
+    ) -> Vec<SessionId> {
+        let mut due: Vec<SessionId> = Vec::new();
+        for session_id in &report.panicked {
+            if self.panicked(*session_id, now) {
+                due.push(*session_id);
+            }
+        }
+        if self.panes.is_empty() {
+            return due;
+        }
+        for session_id in touched.iter().filter(|session_id| !report.panicked.contains(session_id))
+        {
+            if self.applied(*session_id, report.rebuilt.contains(session_id), now) {
+                due.push(*session_id);
+            }
+        }
+        due
+    }
+
+    /// The pane panicked. Whether to ask for a repaint now.
+    fn panicked(&mut self, session_id: SessionId, now: Instant) -> bool {
+        let pane = self.panes.entry(session_id).or_default();
+        pane.strikes += 1;
+        if pane.strikes <= MAX_PANE_REPAIRS {
+            pane.last_request = Some(now);
+            return true;
+        }
+        tracing::error!(
+            %session_id,
+            strikes = pane.strikes,
+            "pane keeps panicking the batch worker; holding its repaint back"
+        );
+        pane.owed = true;
+        false
+    }
+
+    /// The pane applied a pass without panicking. Whether to pay a repaint it
+    /// is owed now.
+    fn applied(&mut self, session_id: SessionId, rebuilt: bool, now: Instant) -> bool {
+        if rebuilt {
+            self.panes.remove(&session_id);
+            return false;
+        }
+        let Some(pane) = self.panes.get_mut(&session_id) else { return false };
+        let waited = pane
+            .last_request
+            .is_none_or(|last| now.saturating_duration_since(last) >= PANE_REPAIR_RETRY);
+        if !pane.owed || (pane.retried && !waited) {
+            return false;
+        }
+        pane.owed = false;
+        pane.retried = true;
+        pane.last_request = Some(now);
+        true
+    }
+}
+
+/// Every pane a batch touches, once each.
+fn batch_sessions(batch: &[InboundEvent]) -> Vec<SessionId> {
+    let mut sessions = Vec::new();
+    for session_id in batch.iter().map(event_session) {
+        if !sessions.contains(&session_id) {
+            sessions.push(session_id);
+        }
+    }
+    sessions
+}
+
 /// Drains `rx` with 4 ms / 100-event / [`MAX_BATCH_BYTES`] coalescing, invoking
 /// `apply` once per batch with the per-pane-collapsed output. Returns when the
 /// queue closes, flushing any final partial batch first.
@@ -714,28 +850,57 @@ impl PendingResync {
 /// `RequestSnapshot` per affected pane through `sink`; because the request only
 /// goes out once the queue is empty, the repaint it triggers lands on a calm
 /// queue instead of being dropped in turn.
-pub async fn run_drain<F>(mut rx: InboundReceiver, sink: IpcSink, mut apply: F)
+///
+/// A panic costs the pane it happened in, not the drain. The drain is spawned
+/// once per window and outlives every reconnect, so returning here used to
+/// freeze every pane for the life of the process while the connection stayed
+/// up. `apply` is expected to contain a panic to the pane whose work raised it
+/// and to say so in its [`BatchReport`]; each such pane is repainted from the
+/// server, the way a replay that fails to decode is, within the bounds
+/// [`PaneRepairs`] keeps. A panic that escapes `apply` anyway costs the whole
+/// batch: `recover` is told which panes it touched, so the caller can replace
+/// what the panic left unusable, and every one of them is treated as having
+/// panicked.
+pub async fn run_drain<F, B, R>(mut rx: InboundReceiver, sink: IpcSink, apply: F, mut recover: R)
 where
-    F: FnMut(CoalescedBatch) + Send + 'static,
+    F: FnMut(CoalescedBatch) -> B + Send + 'static,
+    B: Into<BatchReport> + Send + 'static,
+    R: FnMut(&[SessionId]),
 {
+    // Shared with the blocking pool rather than moved through it, so a batch
+    // that panics does not take the closure down with it.
+    let shared_apply = Arc::new(Mutex::new(apply));
     let mut resync = PendingResync::default();
     loop {
         let Some(first) = rx.recv().await else {
             return;
         };
         let BatchWindow { batch, channel_closed } = collect_batch(first, &mut rx).await;
-        apply = match tokio::task::spawn_blocking(move || {
-            apply(coalesce(batch));
-            apply
+        let sessions = batch_sessions(&batch);
+        let worker = Arc::clone(&shared_apply);
+        let applied = tokio::task::spawn_blocking(move || {
+            let mut apply_batch = worker.lock().unwrap_or_else(PoisonError::into_inner);
+            apply_batch(coalesce(batch)).into()
         })
-        .await
-        {
-            Ok(next) => next,
+        .await;
+        match applied {
+            Ok(report) => sink.settle_pane_repairs(&sessions, &report),
+            Err(error) if error.is_panic() => {
+                tracing::error!(
+                    %error,
+                    panes = sessions.len(),
+                    "terminal batch worker panicked; dropping the batch and repainting its panes"
+                );
+                recover(&sessions);
+                let report = BatchReport { panicked: sessions.clone(), rebuilt: Vec::new() };
+                sink.settle_pane_repairs(&sessions, &report);
+            }
             Err(error) => {
+                // Cancelled: the runtime is going away, and the drain with it.
                 tracing::error!(%error, "terminal batch worker stopped; closing the inbound drain");
                 return;
             }
-        };
+        }
         resync.settle(&mut rx, &sink);
         lock_inbound(&rx.shared).drain = DrainState::Idle;
         rx.shared.applied.notify_one();
@@ -1252,7 +1417,7 @@ impl ActionCompletion {
     }
 }
 
-/// One `CreateSession` reply the IPC reader can claim from the ordered FIFO.
+/// What one unanswered `CreateSession` becomes when its answer arrives.
 #[derive(Debug, Clone)]
 pub enum PendingCreate {
     /// A new strip tab, optionally completing an agent action.
@@ -1274,9 +1439,15 @@ pub struct IpcSink {
     tx: OutboundSender,
     controlled_sessions: Arc<Mutex<SessionInputState>>,
     /// `CreateSession` frames this window has enqueued and not yet seen
-    /// answered, in writer order. Shared by every clone because the GPUI thread
-    /// mints the request and the IPC reader consumes the answer.
+    /// answered, in writer order, each under the launch id it carried. Shared
+    /// by every clone because the GPUI thread mints the request and the IPC
+    /// reader consumes the answer.
     pending_creates: Arc<Mutex<PendingCreates>>,
+    /// Which panes panicked a worker and what repaint each is owed. Shared by
+    /// every clone because the drain, the pacer and the expiry task all hold
+    /// one, and a pane struck by any of them is cleared only by the drain
+    /// applying a rebuild to it.
+    pane_repairs: Arc<Mutex<PaneRepairs>>,
 }
 
 #[derive(Debug, Default)]
@@ -1292,9 +1463,33 @@ enum SessionInputState {
 
 #[derive(Debug, Default)]
 struct PendingCreates {
-    // The bool records typed launch intent before the request leaves this client.
-    requests: VecDeque<(PendingCreate, bool)>,
+    requests: VecDeque<PendingRequest>,
+    /// Latched once arrival order can no longer be trusted; only answers that
+    /// name no request are affected.
     origin_uncertain: bool,
+    /// Launch ids of creates the server refused by name, held until the GPUI
+    /// thread retires what it queued for them.
+    refused: Vec<String>,
+}
+
+/// One unanswered `CreateSession`.
+#[derive(Debug)]
+struct PendingRequest {
+    /// The id the request carried as `env_envelope_id`, which a server that
+    /// names its answers echoes back.
+    launch_id: String,
+    create: PendingCreate,
+    /// Typed launch intent, recorded before the request leaves this client.
+    ai_origin: bool,
+}
+
+/// Remove the oldest request that carried `launch_id`.
+fn take_named_request(
+    requests: &mut VecDeque<PendingRequest>,
+    launch_id: &str,
+) -> Option<PendingRequest> {
+    let index = requests.iter().position(|request| request.launch_id == launch_id)?;
+    requests.remove(index)
 }
 
 impl IpcSink {
@@ -1305,6 +1500,43 @@ impl IpcSink {
             tx,
             controlled_sessions: Arc::default(),
             pending_creates: Arc::new(Mutex::new(PendingCreates::default())),
+            pane_repairs: Arc::default(),
+        }
+    }
+
+    /// Account for what one pass did to the panes it touched and ask the
+    /// server to repaint the ones whose repair is due; see [`PaneRepairs`].
+    /// `touched` is every pane the pass had work for.
+    pub fn settle_pane_repairs(&self, touched: &[SessionId], report: &BatchReport) {
+        let due = self.pane_repairs.lock().unwrap_or_else(PoisonError::into_inner).settle(
+            touched,
+            report,
+            Instant::now(),
+        );
+        for session_id in due {
+            self.request_pane_repair(session_id);
+        }
+    }
+
+    /// Ask the server to send a pane whose grid a panic cost it everything
+    /// again, by attaching to its session once more.
+    ///
+    /// The grid went with its committed image scene, so text alone does not
+    /// repair it. A `RequestSnapshot` is answered with a text replay only: the
+    /// server keeps believing this connection holds the scene, and every later
+    /// image update is a delta against one that is no longer here. An attach
+    /// is what makes the server owe the scene again, and it is the frame this
+    /// client already repeats for an attached session on every tab switch. The
+    /// size is left at zero so the server replays at the session's current
+    /// geometry instead of resizing the PTY; the rebuild reshapes the fresh
+    /// grid to match. Like every attach it is followed by its `Subscribe`.
+    fn request_pane_repair(&self, session_id: SessionId) {
+        let attached = self
+            .attach_sessions(vec![session_id], vec![TerminalSize::default()])
+            .and_then(|()| self.subscribe(vec![session_id]));
+        match attached {
+            Ok(()) => tracing::warn!(%session_id, "re-attached a pane after a worker panic"),
+            Err(error) => tracing::warn!(%session_id, %error, "panic repair request dropped"),
         }
     }
 
@@ -1474,9 +1706,10 @@ impl IpcSink {
     /// server re-reads the same file and swaps its own live surfaces (clipboard
     /// policy, env store, remote/share listeners) in the same round trip.
     ///
-    /// Emitted on every accepted reload, matching the legacy client's
-    /// unconditional `finish_config_reload` send: the server decides for itself
-    /// which of its surfaces actually changed.
+    /// Emitted on every accepted reload of a local window, matching the legacy
+    /// client's unconditional `finish_config_reload` send: the server decides
+    /// for itself which of its surfaces actually changed. A remote window does
+    /// not call this: the file is not the host's.
     ///
     /// # Errors
     /// Returns [`SinkError`] when the writer task has dropped its receiver, or
@@ -1540,10 +1773,11 @@ impl IpcSink {
         pending_create: PendingCreate,
     ) -> Result<(), SinkError> {
         let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
-        pending.requests.push_back((
-            pending_create,
-            launch.ai_launch.is_some() || launch.shell_tool == Some(ShellTool::Pi),
-        ));
+        pending.requests.push_back(PendingRequest {
+            launch_id: launch.launch_id.clone(),
+            create: pending_create,
+            ai_origin: launch.ai_launch.is_some() || launch.shell_tool == Some(ShellTool::Pi),
+        });
         let result = self.enqueue(ClientMessage::CreateSession {
             workspace_id: launch.workspace_id,
             split_direction: None,
@@ -1561,12 +1795,15 @@ impl IpcSink {
         result
     }
 
-    /// Claim the oldest unanswered [`Self::create_session`].
+    /// Claim the oldest unanswered [`Self::create_session`], for an answer
+    /// that does not say which request it answers.
     ///
-    /// The server answers a `CreateSession` with a `SessionCreated` carrying no
-    /// echo of the request, so the two are matched by the FIFO order the single
-    /// ordered writer channel guarantees — the same rule the launch bindings
-    /// follow. A claimed answer means the session is *already* attached to this
+    /// An older server's `SessionCreated` carries no echo of the request, and
+    /// neither does any answer on a remote connection, so the two are matched
+    /// by the FIFO order the single ordered writer channel guarantees. That
+    /// order cannot survive a refusal or a lost answer, which is why an answer
+    /// that names its request goes through [`Self::claim_named_create`]
+    /// instead. A claimed answer means the session is *already* attached to this
     /// connection: the server installed this window's sink while starting it and
     /// spawned the PTY at the geometry the request named, so re-attaching would
     /// only re-point a sink that is already correct, pay for a whole replay of a
@@ -1576,20 +1813,73 @@ impl IpcSink {
     /// an `AttachSessions`, which has to keep attaching.
     pub fn claim_pending_create(&self) -> Option<(PendingCreate, Option<bool>)> {
         let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
-        pending
-            .requests
-            .pop_front()
-            .map(|(create, origin)| (create, (!pending.origin_uncertain).then_some(origin)))
+        let request = pending.requests.pop_front()?;
+        Some((request.create, (!pending.origin_uncertain).then_some(request.ai_origin)))
+    }
+
+    /// Claim the unanswered create that carried `launch_id`, wherever it sits.
+    ///
+    /// The server echoes the id on the genuine create answer, so an answer
+    /// takes its own request and an older one that was refused or never
+    /// answered stays behind as an inert leftover instead of shifting every
+    /// later pairing. The origin is the request's own, so it is trusted even
+    /// after arrival order stopped being. Ids are minted per launch; should
+    /// two requests share one, they are claimed oldest first.
+    pub fn claim_named_create(&self, launch_id: &str) -> Option<(PendingCreate, Option<bool>)> {
+        let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
+        let request = take_named_request(&mut pending.requests, launch_id)?;
+        Some((request.create, Some(request.ai_origin)))
+    }
+
+    /// Retire the unanswered create the server refused by name.
+    ///
+    /// Returns what was waiting on it so the caller can report the failure,
+    /// and remembers the id for [`Self::take_refused_creates`]. `None` when
+    /// nothing is outstanding under that id, which leaves every queue as it
+    /// was.
+    pub fn refuse_named_create(&self, launch_id: &str) -> Option<PendingCreate> {
+        let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
+        let request = take_named_request(&mut pending.requests, launch_id)?;
+        pending.refused.push(request.launch_id);
+        Some(request.create)
+    }
+
+    /// Hand the GPUI thread the launch ids refused since it last asked, so it
+    /// can retire the launch binding and the pane it queued for each.
+    pub fn take_refused_creates(&self) -> Vec<String> {
+        let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut pending.refused)
     }
 
     /// Retire origin authority, not queued delivery or pane/tab completions.
     ///
-    /// Errors carry no request identity, and a disconnected stream may have lost
-    /// a create acknowledgement. Reconnecting with the old FIFO cannot restore
-    /// alignment. A remote reset drops the old FIFO and its frames together;
+    /// An error that names no request, and a disconnected stream that may have
+    /// lost a create acknowledgement, both leave arrival order unprovable, and
+    /// reconnecting with the old FIFO cannot restore it. Only answers claimed
+    /// by arrival order are affected: one that names its request carries its
+    /// own proof. A remote reset drops the old FIFO and its frames together;
     /// session-keyed retained origin and server metadata remain independent.
     pub fn invalidate_pending_create_origin(&self) {
         self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner).origin_uncertain = true;
+    }
+
+    /// A new connection is about to say Hello: trust arrival order again,
+    /// provided no create from an earlier stream is still unanswered.
+    ///
+    /// [`Self::invalidate_pending_create_origin`] latches every time a stream
+    /// ends, and nothing used to clear it, so after its first reconnect (a
+    /// server upgrade is one) a local window never again believed the origin
+    /// of an answer that names no request. What made the order unprovable is
+    /// a request still queued whose answer may have been lost with the old
+    /// stream: it would be claimed by the next answer, which belongs to a
+    /// later request. With nothing queued there is no such request, and the
+    /// first create of the new connection starts a queue whose order holds.
+    /// While one is still queued the latch stays.
+    pub fn renew_create_origin(&self) {
+        let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending.requests.is_empty() {
+            pending.origin_uncertain = false;
+        }
     }
 
     /// Attaches `session_ids` at `dimensions`, switching which sessions stream
@@ -2410,7 +2700,7 @@ mod tests {
         let recorded: RecordedBatches = Arc::new(Mutex::new(Vec::new()));
         let collector = Arc::clone(&recorded);
         let (sink, _out_rx) = idle_sink();
-        run_drain(rx, sink, move |batch| push_batch(&collector, batch)).await;
+        run_drain(rx, sink, move |batch| push_batch(&collector, batch), |_| {}).await;
 
         let batches = recorded.lock().unwrap();
         // 300 events / 100-event cap = 3 batches; two panes each = at most 6 writes.
@@ -2448,7 +2738,7 @@ mod tests {
         let recorded: RecordedBatches = Arc::new(Mutex::new(Vec::new()));
         let collector = Arc::clone(&recorded);
         let (sink, _out_rx) = idle_sink();
-        run_drain(in_rx, sink, move |batch| push_batch(&collector, batch)).await;
+        run_drain(in_rx, sink, move |batch| push_batch(&collector, batch), |_| {}).await;
 
         let sizes = batch_bytes(&recorded.lock().unwrap());
         assert_eq!(sizes.iter().sum::<usize>(), frames * frame().len(), "the cap must not drop");
@@ -2477,7 +2767,7 @@ mod tests {
         let recorded: RecordedBatches = Arc::new(Mutex::new(Vec::new()));
         let collector = Arc::clone(&recorded);
         let (sink, _out_rx) = idle_sink();
-        run_drain(in_rx, sink, move |batch| push_batch(&collector, batch)).await;
+        run_drain(in_rx, sink, move |batch| push_batch(&collector, batch), |_| {}).await;
 
         let batches = recorded.lock().unwrap();
         assert_eq!(
@@ -2509,7 +2799,7 @@ mod tests {
             assert!(out.try_recv().is_none());
             drop(tx);
         };
-        tokio::join!(biased; producer, run_drain(rx, sink, move |batch| push_batch(&collector, batch)));
+        tokio::join!(biased; producer, run_drain(rx, sink, move |batch| push_batch(&collector, batch), |_| {}));
     }
 
     // @lat: [[test#GPUI IPC Bridge#Inbound queue bounds a firehose]]
@@ -2551,7 +2841,7 @@ mod tests {
         }
         drop(in_tx);
 
-        run_drain(in_rx, sink, |_| {}).await;
+        run_drain(in_rx, sink, |_| {}, |_| {}).await;
 
         match out_rx.recv().await.unwrap() {
             ClientMessage::RequestSnapshot { session_id } => assert_eq!(session_id, pane),
@@ -2570,7 +2860,7 @@ mod tests {
             in_tx.send(output(pane, b"A")).unwrap();
         }
         let sink = IpcSink::new(out_tx);
-        let drain = tokio::spawn(run_drain(in_rx, sink.clone(), |_| {}));
+        let drain = tokio::spawn(run_drain(in_rx, sink.clone(), |_| {}, |_| {}));
         sink.key_input(pane, b"x".to_vec(), true).unwrap();
 
         let message =
@@ -2588,7 +2878,7 @@ mod tests {
         let (in_tx, in_rx) = inbound_channel();
         let (out_tx, mut out_rx) = outbound_channel();
         let sink = IpcSink::new(out_tx);
-        let drain = tokio::spawn(run_drain(in_rx, sink.clone(), |_| {}));
+        let drain = tokio::spawn(run_drain(in_rx, sink.clone(), |_| {}, |_| {}));
 
         for &key in b"echo hello\r" {
             flood(&in_tx, pane, 500);
@@ -2604,6 +2894,237 @@ mod tests {
 
         drop(in_tx);
         drain.await.unwrap();
+    }
+
+    /// Every pane a repair was asked for so far: one re-attach each.
+    fn drain_snapshot_requests(out_rx: &mut OutboundReceiver) -> Vec<SessionId> {
+        std::iter::from_fn(|| out_rx.try_recv())
+            .filter_map(|message| match message {
+                ClientMessage::AttachSessions { session_ids, .. } => session_ids.first().copied(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[tokio::test]
+    async fn a_pane_is_repaired_by_attaching_again_so_its_images_come_back() {
+        let pane = SessionId::new();
+        let mut drain = ContainedDrain::start();
+        drain.panics_on_output.lock().unwrap().push(pane);
+        drain.in_tx.send(output(pane, b"x")).unwrap();
+        drain.in_tx.wait_applied().await.unwrap();
+
+        // An attach at no particular size, then its subscribe. A bare
+        // `RequestSnapshot` would bring back text and leave the image scene
+        // the dropped grid held missing for good.
+        let sent: Vec<ClientMessage> = std::iter::from_fn(|| drain.out_rx.try_recv()).collect();
+        let [attach, subscribe] = sent.as_slice() else { panic!("two frames, got {sent:?}") };
+        assert!(
+            matches!(
+                attach,
+                ClientMessage::AttachSessions { session_ids, dimensions }
+                    if *session_ids == [pane] && matches!(dimensions.as_slice(), [size] if !size.has_grid())
+            ),
+            "a sized attach would resize the PTY: {attach:?}"
+        );
+        assert!(matches!(
+            subscribe,
+            ClientMessage::Subscribe { session_ids } if *session_ids == [pane]
+        ));
+        drain.finish().await;
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[tokio::test]
+    async fn a_batch_that_panics_costs_that_batch_not_the_drain() {
+        let pane = SessionId::new();
+        let (in_tx, in_rx) = inbound_channel();
+        let (out_tx, mut out_rx) = outbound_channel();
+        let applied: RecordedBatches = Arc::default();
+        let recovered: Arc<Mutex<Vec<SessionId>>> = Arc::default();
+        let (collector, told) = (Arc::clone(&applied), Arc::clone(&recovered));
+        let mut first = true;
+        let apply = move |batch: CoalescedBatch| {
+            assert!(!std::mem::take(&mut first), "a parser bug in the first batch");
+            push_batch(&collector, batch);
+        };
+        let recover = move |sessions: &[SessionId]| {
+            told.lock().unwrap().extend_from_slice(sessions);
+        };
+        let drain = tokio::spawn(run_drain(in_rx, IpcSink::new(out_tx), apply, recover));
+
+        in_tx.send(output(pane, b"lost")).unwrap();
+        in_tx.wait_applied().await.expect("the drain closed after one panic");
+        assert_eq!(*recovered.lock().unwrap(), vec![pane], "the caller repairs the batch's panes");
+        assert_eq!(drain_snapshot_requests(&mut out_rx), vec![pane], "and the pane is re-attached");
+
+        // The queue is still open, and the closure is still there to apply to.
+        in_tx.send(output(pane, b"kept")).unwrap();
+        drop(in_tx);
+        drain.await.unwrap();
+        assert_eq!(*applied.lock().unwrap(), vec![vec![(pane, b"kept".to_vec())]]);
+        assert!(drain_snapshot_requests(&mut out_rx).is_empty());
+    }
+
+    fn rebuild(session_id: SessionId) -> InboundEvent {
+        InboundEvent::PaneRebuild {
+            session_id,
+            bytes: b"\x1bcrepaint".to_vec(),
+            cols: 80,
+            rows: 24,
+            scrollback_rows: 0,
+        }
+    }
+
+    /// What a worker that contains each panic to its pane reports for `batch`.
+    fn contained_report(
+        batch: &CoalescedBatch,
+        on_rebuild: &Mutex<Vec<SessionId>>,
+        on_output: &Mutex<Vec<SessionId>>,
+    ) -> BatchReport {
+        let mut report = BatchReport::default();
+        for (session_id, op) in batch.iter() {
+            let is_rebuild = matches!(op, PaneOp::Rebuild { .. });
+            let bad = if is_rebuild { on_rebuild } else { on_output };
+            if bad.lock().unwrap().contains(&session_id) {
+                report.panicked.push(session_id);
+            } else if is_rebuild {
+                report.rebuilt.push(session_id);
+            }
+        }
+        report
+    }
+
+    /// A drain whose worker contains each panic to its pane, the way the real
+    /// one does: a pane in `panics_on_rebuild` panics whenever a rebuild
+    /// reaches it and applies everything else, and `panics_on_output` likewise
+    /// for plain output.
+    struct ContainedDrain {
+        in_tx: InboundSender,
+        out_rx: OutboundReceiver,
+        panics_on_rebuild: Arc<Mutex<Vec<SessionId>>>,
+        panics_on_output: Arc<Mutex<Vec<SessionId>>>,
+        drain: tokio::task::JoinHandle<()>,
+    }
+
+    impl ContainedDrain {
+        fn start() -> Self {
+            let (in_tx, in_rx) = inbound_channel();
+            let (out_tx, out_rx) = outbound_channel();
+            let panics_on_rebuild: Arc<Mutex<Vec<SessionId>>> = Arc::default();
+            let panics_on_output: Arc<Mutex<Vec<SessionId>>> = Arc::default();
+            let (on_rebuild, on_output) =
+                (Arc::clone(&panics_on_rebuild), Arc::clone(&panics_on_output));
+            let apply =
+                move |batch: CoalescedBatch| contained_report(&batch, &on_rebuild, &on_output);
+            let drain = tokio::spawn(run_drain(in_rx, IpcSink::new(out_tx), apply, |_| {}));
+            Self { in_tx, out_rx, panics_on_rebuild, panics_on_output, drain }
+        }
+
+        /// Apply `events` as one batch and return the repaints it asked for.
+        async fn batch(&mut self, events: Vec<InboundEvent>) -> Vec<SessionId> {
+            for event in events {
+                self.in_tx.send(event).unwrap();
+            }
+            self.in_tx.wait_applied().await.unwrap();
+            drain_snapshot_requests(&mut self.out_rx)
+        }
+
+        async fn finish(self) {
+            drop(self.in_tx);
+            self.drain.await.unwrap();
+        }
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[tokio::test]
+    async fn a_pane_whose_repaint_always_panics_is_not_repainted_at_round_trip_speed() {
+        let bad = SessionId::new();
+        let mut drain = ContainedDrain::start();
+        drain.panics_on_rebuild.lock().unwrap().push(bad);
+
+        // The storm: every repaint panics, and ordinary output applies cleanly
+        // between two of them. Counting panics "in a row" never got past one.
+        let mut requests = 0;
+        for _ in 0..12 {
+            requests += drain.batch(vec![rebuild(bad)]).await.len();
+            requests += drain.batch(vec![output(bad, b"more")]).await.len();
+        }
+        assert_eq!(
+            requests,
+            MAX_PANE_REPAIRS as usize + 1,
+            "three at once, one more when it next applied cleanly, then none"
+        );
+        drain.finish().await;
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[tokio::test]
+    async fn a_healthy_pane_sharing_batches_with_a_bad_one_is_never_struck() {
+        let (bad, good) = (SessionId::new(), SessionId::new());
+        let mut drain = ContainedDrain::start();
+        drain.panics_on_output.lock().unwrap().push(bad);
+
+        for _ in 0..MAX_PANE_REPAIRS + 3 {
+            let asked = drain.batch(vec![output(good, b"g"), output(bad, b"b")]).await;
+            assert!(!asked.contains(&good), "the healthy pane was struck for its neighbour");
+        }
+        // Had it been struck each time, its own first panic would be held back.
+        drain.panics_on_output.lock().unwrap().push(good);
+        assert_eq!(drain.batch(vec![output(good, b"g")]).await, vec![good]);
+        drain.finish().await;
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[tokio::test]
+    async fn a_pane_held_back_is_repaired_once_it_applies_cleanly_again() {
+        let bad = SessionId::new();
+        let mut drain = ContainedDrain::start();
+        drain.panics_on_output.lock().unwrap().push(bad);
+        let mut asked = 0;
+        for _ in 0..=MAX_PANE_REPAIRS {
+            asked += drain.batch(vec![output(bad, b"x")]).await.len();
+        }
+        assert_eq!(asked, MAX_PANE_REPAIRS as usize, "the fourth repaint is held back");
+
+        // The pane stops panicking. It is a fresh grid holding only deltas, so
+        // the repaint it is owed goes out with its first clean batch, once.
+        drain.panics_on_output.lock().unwrap().clear();
+        assert_eq!(drain.batch(vec![output(bad, b"fine")]).await, vec![bad]);
+        assert!(drain.batch(vec![output(bad, b"fine")]).await.is_empty());
+
+        // That repaint applying is what clears its history: the next panic is
+        // a first one again.
+        assert!(drain.batch(vec![rebuild(bad)]).await.is_empty());
+        drain.panics_on_output.lock().unwrap().push(bad);
+        assert_eq!(drain.batch(vec![output(bad, b"x")]).await, vec![bad]);
+        drain.finish().await;
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#A batch that panics does not close the drain]]
+    #[test]
+    fn a_pane_that_used_its_repairs_is_retried_only_at_long_intervals() {
+        let pane = SessionId::new();
+        let panicked = BatchReport { panicked: vec![pane], rebuilt: Vec::new() };
+        let clean = BatchReport::default();
+        let start = tokio::time::Instant::now();
+        let mut repairs = PaneRepairs::default();
+        for _ in 0..MAX_PANE_REPAIRS {
+            assert_eq!(repairs.settle(&[pane], &panicked, start), vec![pane]);
+        }
+        assert!(repairs.settle(&[pane], &panicked, start).is_empty());
+        // Owed, and paid at the first clean pass.
+        assert_eq!(repairs.settle(&[pane], &clean, start), vec![pane]);
+        // That repaint panics too. From here on only time buys another.
+        assert!(repairs.settle(&[pane], &panicked, start).is_empty());
+        let soon = start + PANE_REPAIR_RETRY / 2;
+        assert!(repairs.settle(&[pane], &clean, soon).is_empty());
+        let later = start + PANE_REPAIR_RETRY;
+        assert_eq!(repairs.settle(&[pane], &clean, later), vec![pane]);
+        assert!(repairs.settle(&[pane], &clean, later).is_empty(), "one per interval");
+        // A pane nobody struck costs nothing and is asked nothing.
+        assert!(repairs.settle(&[SessionId::new()], &clean, later).is_empty());
     }
 
     // @lat: [[test#GPUI IPC Bridge#Create answers are claimed once each]]
@@ -2680,6 +3201,117 @@ mod tests {
             sink.claim_pending_create().is_none(),
             "failed enqueue must roll back only its intent"
         );
+    }
+
+    fn named_launch(launch_id: &str, ai: bool) -> SessionLaunch {
+        SessionLaunch {
+            launch_id: launch_id.to_owned(),
+            shell_tool: ai.then_some(ShellTool::Pi),
+            ..sample_launch()
+        }
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[test]
+    fn a_named_answer_claims_its_own_request_past_a_stale_one() {
+        let (out_tx, _out_rx) = outbound_channel();
+        let sink = IpcSink::new(out_tx);
+        // The tab create is never answered: lost with its connection, or
+        // dropped by the server without a word.
+        sink.create_session_for_action(named_launch("tab", true), sink.action_completion(7))
+            .unwrap();
+        sink.create_pane_session(named_launch("pane", false)).unwrap();
+        // Once arrival order is unprovable a named claim still carries its own.
+        sink.invalidate_pending_create_origin();
+
+        assert!(matches!(
+            sink.claim_named_create("pane"),
+            Some((PendingCreate::Pane(None), Some(false)))
+        ));
+        assert!(sink.claim_named_create("pane").is_none(), "one answer claims one request");
+        assert!(sink.claim_named_create("never-sent").is_none());
+        // The stale request is still there for its own answer, should it come.
+        assert!(matches!(
+            sink.claim_named_create("tab"),
+            Some((PendingCreate::Tab(Some(completion)), Some(true))) if completion.correlation_id() == 7
+        ));
+        assert!(sink.claim_pending_create().is_none());
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[test]
+    fn a_named_refusal_retires_only_its_own_request() {
+        let (out_tx, _out_rx) = outbound_channel();
+        let sink = IpcSink::new(out_tx);
+        sink.create_session(named_launch("first", false)).unwrap();
+        sink.create_pane_session_for_action(
+            named_launch("refused", false),
+            sink.action_completion(9),
+        )
+        .unwrap();
+        sink.create_session(named_launch("last", true)).unwrap();
+
+        assert!(sink.refuse_named_create("unknown").is_none());
+        assert!(sink.take_refused_creates().is_empty(), "an unknown id retires nothing");
+        assert!(matches!(
+            sink.refuse_named_create("refused"),
+            Some(PendingCreate::Pane(Some(completion))) if completion.correlation_id() == 9
+        ));
+        assert!(sink.refuse_named_create("refused").is_none(), "a refusal is applied once");
+        // A clone shares the list: the reader records it, the GPUI view drains it.
+        assert_eq!(sink.clone().take_refused_creates(), vec!["refused".to_owned()]);
+        assert!(sink.take_refused_creates().is_empty());
+
+        // Arrival order is intact for a server that names nothing: the refusal
+        // removed exactly the request it named, so no latch is needed.
+        assert!(matches!(
+            sink.claim_pending_create(),
+            Some((PendingCreate::Tab(None), Some(false)))
+        ));
+        assert!(matches!(
+            sink.claim_pending_create(),
+            Some((PendingCreate::Tab(None), Some(true)))
+        ));
+        assert!(sink.claim_pending_create().is_none());
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[test]
+    fn a_new_connection_trusts_arrival_order_again_once_nothing_is_unanswered() {
+        let (out_tx, _out_rx) = outbound_channel();
+        let sink = IpcSink::new(out_tx);
+        // A create was written and its stream ended before the answer came.
+        sink.create_session(named_launch("lost", true)).unwrap();
+        sink.invalidate_pending_create_origin();
+
+        // The redial cannot tell which answer the old stream lost. The
+        // leftover is claimed by the next answer that names nothing, which
+        // belongs to a later request, so no origin is taken on trust yet.
+        sink.renew_create_origin();
+        sink.create_session(named_launch("after", false)).unwrap();
+        assert!(matches!(sink.claim_pending_create(), Some((PendingCreate::Tab(None), None))));
+        assert!(matches!(sink.claim_pending_create(), Some((PendingCreate::Tab(None), None))));
+
+        // This stream ends with nothing unanswered, so its successor starts
+        // with a queue whose order holds. The latch used to stay for good.
+        sink.invalidate_pending_create_origin();
+        sink.renew_create_origin();
+        sink.create_session(named_launch("fresh", true)).unwrap();
+        assert!(matches!(
+            sink.claim_pending_create(),
+            Some((PendingCreate::Tab(None), Some(true)))
+        ));
+    }
+
+    // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
+    #[test]
+    fn requests_sharing_a_launch_id_are_claimed_oldest_first() {
+        let (out_tx, _out_rx) = outbound_channel();
+        let sink = IpcSink::new(out_tx);
+        sink.create_session(named_launch("shared", false)).unwrap();
+        sink.create_pane_session(named_launch("shared", false)).unwrap();
+        assert!(matches!(sink.claim_named_create("shared"), Some((PendingCreate::Tab(None), _))));
+        assert!(matches!(sink.claim_named_create("shared"), Some((PendingCreate::Pane(None), _))));
     }
 
     // @lat: [[test#GPUI IPC Bridge#Refused create leaves nothing to claim]]

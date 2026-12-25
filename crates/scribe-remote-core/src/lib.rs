@@ -6,6 +6,8 @@ pub mod client;
 pub mod fingerprint;
 pub mod frame;
 pub mod framing;
+#[cfg(feature = "identity")]
+pub mod identity;
 pub mod image_geometry;
 pub mod image_scene;
 pub mod keyboard;

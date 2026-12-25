@@ -66,6 +66,11 @@ pub enum ClientError {
     Closed,
     #[error("session operation refused: {0:?}")]
     Refused(Refusal),
+    /// The computer ended this connection itself and said why. Unlike
+    /// [`ClientError::Refused`], which answers one request on a link that
+    /// stays up, the link is gone when this is reported.
+    #[error("the computer ended the connection: {0:?}")]
+    Shutdown(Refusal),
     #[error("verify this host's fingerprint before connecting: {0}")]
     UnverifiedHost(String),
     #[error("the saved host's identity changed; explicit re-pairing is required")]
@@ -546,7 +551,7 @@ impl Observer {
         };
         if let Response::Shutdown { reason } = response {
             self.disconnect();
-            return Err(ClientError::Refused(reason));
+            return Err(ClientError::Shutdown(reason));
         }
         if response.request_id() != Some(id) {
             return self.protocol_error();

@@ -15,8 +15,14 @@ WORK=/tmp/resume-work
 rm -f "$PI_RECORD" "$PWNED"
 mkdir -p "$WORK" "$HOME/.config/scribe"
 # The container runs the server as root, where the protocol is off unless the
-# user opts in. The server reads this at every spawn.
+# user opts in. A spawn is held to the config the server has applied, not to
+# the file, so the server is restarted onto it the way the other functional
+# tests change a server setting.
+scribe-test daemon stop
+scribe-test server stop
 printf '[terminal.program_resume]\nallow_root = true\n' > "$HOME/.config/scribe/config.toml"
+scribe-test server start
+scribe-test daemon start
 printf '%s\n' 'export PATH="/tests/bin:$PATH"' >> "$HOME/.bashrc"
 
 fail() { echo "FAIL: $*"; exit 1; }

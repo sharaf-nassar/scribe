@@ -5,7 +5,7 @@
 //! depth — its job is to stop accidental exposure on café Wi-Fi, not to
 //! authenticate peers (real security is the device-approval + pinned-TLS layer).
 //!
-//! This module provides three things:
+//! This module provides two things:
 //!
 //! 1. **Network fingerprinting** ([`current_network_fingerprint`]) — reads the
 //!    default-gateway `MAC` address (primary anchor) plus the local subnet/CIDR
@@ -19,20 +19,17 @@
 //!    under the server's per-user state directory, plus the pure match rule
 //!    (equal non-zero gateway `MAC` **and** subnet) and
 //!    [`TrustedNetworksStore::is_current_network_trusted`].
-//! 3. **A network-change watcher** ([`spawn_network_watcher`]) — a background
-//!    task that periodically re-evaluates trust and pokes a supplied callback
-//!    when the trust status flips, so the `RemoteControl` supervisor can go
-//!    dormant/active on a roam without waiting for a config reload (analysis
-//!    C5).
+//!
+//! Following a roam is the `RemoteControl` supervisor's job: while LAN access
+//! is on it takes [`lan_activation_snapshot`] every
+//! [`DEFAULT_NETWORK_POLL_INTERVAL`] and goes dormant or active on what it
+//! finds, without waiting for a config reload (analysis C5).
 //!
 //! `SSID` is display-only and best-effort; this module never calls `SSID` APIs
 //! (only `netdev` gateway/interface reads), so it cannot trip the macOS
 //! Location permission.
 
-use std::io::Write as _;
 use std::net::IpAddr;
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,6 +40,8 @@ use serde::{Deserialize, Serialize};
 use scribe_common::app::current_state_dir;
 use scribe_common::protocol::TrustedNetworkInfo;
 
+use crate::lan::private_store::{self, unix_time_ms, write_toml_atomic};
+
 /// On-disk store format version. Bumped only on an incompatible layout change.
 const STORE_VERSION: u32 = 1;
 /// Marks the store as server-owned; a mismatch is rejected on load.
@@ -52,14 +51,9 @@ const TRUSTED_NETWORKS_FILE: &str = "lan_trusted_networks.toml";
 /// The canonical zero `MAC`, which never counts as a match anchor.
 const ZERO_MAC: &str = "00:00:00:00:00:00";
 
-#[cfg(unix)]
-const PRIVATE_DIR_MODE: u32 = 0o700;
-#[cfg(unix)]
-const PRIVATE_FILE_MODE: u32 = 0o600;
-
-/// Default interval between network-fingerprint re-evaluations in the watcher.
-/// Low frequency keeps enabled-but-idle cost negligible while still detecting a
-/// roam to an untrusted network promptly (SC-007).
+/// Interval between the supervisor's looks at the network while LAN access is
+/// on. Low frequency keeps enabled-but-idle cost negligible while still
+/// detecting a roam to an untrusted network promptly (SC-007).
 pub const DEFAULT_NETWORK_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
 /// The fingerprint of the physical LAN this machine is currently attached to.
@@ -308,33 +302,63 @@ pub enum TrustedNetworksError {
     NonServerOwnedStore,
     #[error("current network is unidentifiable: {0}")]
     Unidentifiable(#[from] NetworkFingerprintError),
+    #[error(
+        "the trusted-networks store on disk could not be read, so it is left untouched and \
+         nothing is saved until that file is repaired or moved away"
+    )]
+    Unreadable,
+}
+
+impl From<private_store::WriteError> for TrustedNetworksError {
+    fn from(error: private_store::WriteError) -> Self {
+        match error {
+            private_store::WriteError::Io(error) => Self::Io(error),
+            private_store::WriteError::Serialize(reason) => Self::Serialize(reason),
+        }
+    }
 }
 
 /// The trusted-networks activation store. Loaded once; every mutation writes
 /// the whole document back atomically with owner-private permissions.
 pub struct TrustedNetworksStore {
     path: Option<PathBuf>,
+    /// The file at `path` is there but this build could not read it. The store
+    /// then trusts no network and refuses every write: trusting one network
+    /// must not replace a file nobody read with a one-record document.
+    unreadable: bool,
     data: PersistedTrustedNetworks,
 }
 
 /// A [`TrustedNetworksStore`] shared between the request handlers and the
-/// background [`spawn_network_watcher`] task.
+/// remote-control supervisor's activation gate.
 pub type SharedTrustedNetworks = Arc<Mutex<TrustedNetworksStore>>;
 
 impl TrustedNetworksStore {
     /// Load the store from the state directory, falling back to an empty store
     /// (with a warning) on any read/parse error so a corrupt file never wedges
-    /// startup.
+    /// startup. A file that could not be read is left exactly as it is: see
+    /// [`TrustedNetworksError::Unreadable`].
     pub fn load() -> Self {
-        let path = current_state_dir().map(|dir| dir.join(TRUSTED_NETWORKS_FILE));
-        let data = match Self::read(path.as_deref()) {
-            Ok(data) => data,
+        Self::open(current_state_dir().map(|dir| dir.join(TRUSTED_NETWORKS_FILE)))
+    }
+
+    /// The store kept at `path`. With no path it lives in memory and cannot
+    /// persist, which is what a test wants: no test may read or write the
+    /// trust files of whoever runs it.
+    pub(crate) fn open(path: Option<PathBuf>) -> Self {
+        let (data, unreadable) = match Self::read(path.as_deref()) {
+            Ok(data) => (data, false),
             Err(error) => {
-                tracing::warn!(%error, "failed to load trusted networks; using empty store");
-                PersistedTrustedNetworks::default()
+                tracing::warn!(
+                    %error,
+                    ?path,
+                    "failed to load trusted networks; using an empty store and leaving the \
+                     file untouched, so nothing is saved until it is repaired or moved away"
+                );
+                (PersistedTrustedNetworks::default(), true)
             }
         };
-        Self { path, data }
+        Self { path, unreadable, data }
     }
 
     fn read(path: Option<&Path>) -> Result<PersistedTrustedNetworks, TrustedNetworksError> {
@@ -427,126 +451,91 @@ impl TrustedNetworksStore {
 
     fn persist(&mut self, next: PersistedTrustedNetworks) -> Result<(), TrustedNetworksError> {
         let path = self.path.as_deref().ok_or(TrustedNetworksError::NoStateDir)?;
+        if self.unreadable {
+            return Err(TrustedNetworksError::Unreadable);
+        }
         write_toml_atomic(path, &next)?;
         self.data = next;
         Ok(())
     }
 }
 
-/// Spawn a background task that re-evaluates network trust every
-/// `poll_interval` and invokes `on_change` with the new trust status whenever
-/// it flips relative to `initial_trusted` (the baseline the supervisor already
-/// applied). Lets the supervisor go dormant/active on a roam without a config
-/// reload (analysis C5, FR-018). Returns the task handle so the caller can
-/// abort it on shutdown or LAN-disable.
-pub fn spawn_network_watcher<F>(
-    networks: SharedTrustedNetworks,
-    poll_interval: Duration,
-    initial_trusted: bool,
-    on_change: F,
-) -> tokio::task::JoinHandle<()>
-where
-    F: Fn(bool) + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut last_trusted = initial_trusted;
-        let mut ticker = tokio::time::interval(poll_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            ticker.tick().await;
-            let trusted_now = evaluate_current_trust(&networks).await;
-            if trusted_now != last_trusted {
-                last_trusted = trusted_now;
-                on_change(trusted_now);
-            }
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn scratch_file(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("scribe-trusted-networks-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir.join(TRUSTED_NETWORKS_FILE)
+    }
+
+    /// The document trusting one more network, as `add_current` builds it once
+    /// it has fingerprinted the network this machine is on.
+    fn trusting(store: &TrustedNetworksStore, id: &str) -> PersistedTrustedNetworks {
+        let mut next = store.data.clone();
+        next.networks.push(TrustedNetwork {
+            id: id.to_owned(),
+            label: "Home".to_owned(),
+            gateway_mac: "aa:bb:cc:dd:ee:ff".to_owned(),
+            subnet_cidr: "192.168.1.0/24".to_owned(),
+            gateway_ip: None,
+            ssid: None,
+            added_at: 7,
+        });
+        next
+    }
+
+    #[test]
+    fn trusted_networks_survive_a_reload() {
+        let path = scratch_file("round-trip");
+        let mut store = TrustedNetworksStore::open(Some(path.clone()));
+        assert!(store.list().is_empty());
+        for id in ["home", "office"] {
+            let next = trusting(&store, id);
+            store.persist(next).expect("persist");
         }
-    })
-}
 
-/// Compute the current trust status. The blocking `netdev` read runs on the
-/// blocking pool; the store lock is held only for the synchronous match, never
-/// across an await.
-async fn evaluate_current_trust(networks: &SharedTrustedNetworks) -> bool {
-    let fingerprint = match tokio::task::spawn_blocking(current_network_fingerprint).await {
-        Ok(Ok(fingerprint)) => fingerprint,
-        Ok(Err(_unidentifiable)) => return false,
-        Err(_join_error) => return false,
-    };
-    match networks.lock() {
-        Ok(store) => store.matches_any(&fingerprint).is_some(),
-        Err(_poisoned) => false,
+        let mut reloaded = TrustedNetworksStore::open(Some(path.clone()));
+        let ids: Vec<_> = reloaded.list().into_iter().map(|network| network.id).collect();
+        assert_eq!(ids, ["home", "office"]);
+        assert!(reloaded.remove("home").expect("remove"));
+        assert!(!reloaded.remove("home").expect("remove an unknown network"));
+        let last = TrustedNetworksStore::open(Some(path));
+        assert_eq!(last.list().len(), 1);
     }
-}
 
-fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), TrustedNetworksError> {
-    ensure_private_parent(path)?;
-    let content = toml::to_string_pretty(value)
-        .map_err(|error| TrustedNetworksError::Serialize(error.to_string()))?;
-    let tmp_path = private_temp_path(path);
-    {
-        let mut file = create_private_file(&tmp_path)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
+    #[test]
+    fn a_store_with_no_file_behind_it_cannot_persist() {
+        let mut store = TrustedNetworksStore::open(None);
+        let next = trusting(&store, "home");
+        assert!(matches!(store.persist(next), Err(TrustedNetworksError::NoStateDir)));
+        assert!(store.list().is_empty());
     }
-    if let Err(error) = std::fs::rename(&tmp_path, path) {
-        drop(std::fs::remove_file(&tmp_path));
-        return Err(error.into());
+
+    /// A file this build cannot read still holds the user's trusted networks.
+    /// The store trusts none, and trusting one does not replace that file
+    /// with a document holding one network.
+    #[test]
+    fn a_file_that_could_not_be_read_is_never_overwritten() {
+        let newer = "version = 2\nowner = \"server\"\nupdated_at_ms = 5\n";
+        let foreign = "version = 1\nowner = \"someone\"\nupdated_at_ms = 5\n";
+        for (tag, unread) in [("typo", "version = "), ("newer", newer), ("foreign", foreign)] {
+            let path = scratch_file(tag);
+            std::fs::write(&path, unread).expect("write the unreadable store");
+            let mut store = TrustedNetworksStore::open(Some(path.clone()));
+            assert!(store.list().is_empty());
+            let next = trusting(&store, "home");
+            let refused = store.persist(next);
+            assert!(matches!(refused, Err(TrustedNetworksError::Unreadable)), "{tag}: {refused:?}");
+            assert!(store.list().is_empty(), "{tag}: nothing was saved");
+            assert_eq!(std::fs::read_to_string(&path).expect("read back"), unread, "{tag}");
+            let files = std::fs::read_dir(path.parent().expect("parent")).expect("list").count();
+            assert_eq!(files, 1, "{tag}: no temporary file is left beside the store");
+        }
     }
-    set_private_file_permissions(path)?;
-    Ok(())
-}
-
-fn ensure_private_parent(path: &Path) -> Result<(), TrustedNetworksError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        set_private_dir_permissions(parent)?;
-    }
-    Ok(())
-}
-
-fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        options.mode(PRIVATE_FILE_MODE);
-    }
-    let file = options.open(path)?;
-    set_private_file_permissions(path)?;
-    Ok(file)
-}
-
-#[cfg(unix)]
-fn set_private_dir_permissions(path: &Path) -> std::io::Result<()> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(PRIVATE_DIR_MODE))
-}
-
-#[cfg(not(unix))]
-fn set_private_dir_permissions(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_private_file_permissions(path: &Path) -> std::io::Result<()> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(PRIVATE_FILE_MODE))
-}
-
-#[cfg(not(unix))]
-fn set_private_file_permissions(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-fn private_temp_path(path: &Path) -> PathBuf {
-    let file_name =
-        path.file_name().and_then(|name| name.to_str()).unwrap_or("lan_trusted_networks");
-    path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), unix_time_ms()))
-}
-
-fn unix_time_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
 }

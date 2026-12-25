@@ -11,9 +11,10 @@
 //! settings / find, then fixed terminal-shortcut escape sequences, before the
 //! generic byte encoder handles the key.
 //!
-//! The 50+ actions are enumerated exhaustively so no user shortcut regresses
-//! across the cutover: the pane/workspace/tab/navigation/view layout tables and
-//! the terminal-shortcut table are each ported one-for-one.
+//! Every bindable action is one row of the table at `bindable_actions!`
+//! below: its name, which is its key under `[keybindings]`, and what it fires.
+//! The [`Bindings`] struct, its parser and the dispatch order all come from
+//! that table.
 
 use gpui::Modifiers;
 use scribe_common::config::{KeyComboList, KeybindingsConfig};
@@ -47,84 +48,6 @@ pub struct Keybinding {
     pub modifiers: Modifiers,
     /// The key that must be pressed.
     pub key: KeyMatch,
-}
-
-/// All parsed keybindings for the client.
-#[derive(Debug, Clone)]
-pub struct Bindings {
-    // Panes
-    pub split_vertical: BindingSet,
-    pub split_horizontal: BindingSet,
-    pub close_pane: BindingSet,
-    pub cycle_pane: BindingSet,
-    pub focus_left: BindingSet,
-    pub focus_right: BindingSet,
-    pub focus_up: BindingSet,
-    pub focus_down: BindingSet,
-    pub equalize: BindingSet,
-
-    // Workspaces
-    pub workspace_split_vertical: BindingSet,
-    pub workspace_split_horizontal: BindingSet,
-    pub workspace_focus_left: BindingSet,
-    pub workspace_focus_right: BindingSet,
-    pub workspace_focus_up: BindingSet,
-    pub workspace_focus_down: BindingSet,
-
-    // Tabs
-    pub new_tab: BindingSet,
-    pub new_claude_tab: BindingSet,
-    pub new_claude_resume_tab: BindingSet,
-    pub new_codex_tab: BindingSet,
-    pub new_codex_resume_tab: BindingSet,
-    pub new_pi_tab: BindingSet,
-    pub close_tab: BindingSet,
-    pub next_tab: BindingSet,
-    pub prev_tab: BindingSet,
-    pub select_tab_1: BindingSet,
-    pub select_tab_2: BindingSet,
-    pub select_tab_3: BindingSet,
-    pub select_tab_4: BindingSet,
-    pub select_tab_5: BindingSet,
-    pub select_tab_6: BindingSet,
-    pub select_tab_7: BindingSet,
-    pub select_tab_8: BindingSet,
-    pub select_tab_9: BindingSet,
-
-    // Clipboard
-    pub copy: BindingSet,
-    pub paste: BindingSet,
-
-    // Navigation
-    pub scroll_up: BindingSet,
-    pub scroll_down: BindingSet,
-    pub scroll_top: BindingSet,
-    pub scroll_bottom: BindingSet,
-    pub find: BindingSet,
-    pub prompt_jump_up: BindingSet,
-    pub prompt_jump_down: BindingSet,
-    pub jump_to_failure: BindingSet,
-
-    // View
-    pub zoom_in: BindingSet,
-    pub zoom_out: BindingSet,
-    pub zoom_reset: BindingSet,
-
-    // Window
-    pub new_window: BindingSet,
-
-    // General
-    pub command_palette: BindingSet,
-    pub settings: BindingSet,
-
-    // Terminal shortcuts
-    pub word_left: BindingSet,
-    pub word_right: BindingSet,
-    pub delete_word_backward: BindingSet,
-    pub delete_word_backward_ctrl: BindingSet,
-    pub delete_word_forward: BindingSet,
-    pub line_start: BindingSet,
-    pub line_end: BindingSet,
 }
 
 /// Shared display names for settings and command palette keycaps.
@@ -294,6 +217,14 @@ const fn shifted_ascii(key: char) -> Option<char> {
     Some(shifted)
 }
 
+/// The other glyph on the same US-layout key: the shifted form of an
+/// unshifted digit or symbol, or the unshifted form of a shifted one.
+#[must_use]
+pub fn us_shift_counterpart(key: char) -> Option<char> {
+    const UNSHIFTED: &str = "`1234567890-=[]\\;',./";
+    shifted_ascii(key).or_else(|| UNSHIFTED.chars().find(|base| shifted_ascii(*base) == Some(key)))
+}
+
 /// Compare two modifier states on the four real modifiers, ignoring the GPUI
 /// function flag (which no keybinding string can request).
 fn modifiers_match(required: Modifiers, actual: Modifiers) -> bool {
@@ -303,91 +234,156 @@ fn modifiers_match(required: Modifiers, actual: Modifiers) -> bool {
         && required.platform == actual.platform
 }
 
-impl Bindings {
-    /// Parse all keybindings from config.
-    ///
-    /// Defaults are defined in [`KeybindingsConfig::default()`] (the single
-    /// source of truth). Serde fills them in for any missing config fields, so
-    /// every list is non-empty by the time it reaches here. Invalid entries are
-    /// skipped with a warning.
-    #[must_use]
-    pub fn parse(config: &KeybindingsConfig) -> Self {
-        Self {
-            // Panes
-            split_vertical: parse_set(&config.split_vertical),
-            split_horizontal: parse_set(&config.split_horizontal),
-            close_pane: parse_set(&config.close_pane),
-            cycle_pane: parse_set(&config.cycle_pane),
-            focus_left: parse_set(&config.focus_left),
-            focus_right: parse_set(&config.focus_right),
-            focus_up: parse_set(&config.focus_up),
-            focus_down: parse_set(&config.focus_down),
-            equalize: parse_set(&config.equalize),
+/// What a bound chord does when it fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fires {
+    /// A layout command (split, close, focus, tabs, clipboard, and so on).
+    Layout(LayoutAction),
+    /// Open the command palette overlay.
+    Palette,
+    /// Open the settings window.
+    Settings,
+    /// Open the find-in-scrollback overlay.
+    Find,
+    /// Send this fixed escape sequence to the PTY.
+    Terminal(&'static [u8]),
+}
 
-            // Workspaces
-            workspace_split_vertical: parse_set(&config.workspace_split_vertical),
-            workspace_split_horizontal: parse_set(&config.workspace_split_horizontal),
-            workspace_focus_left: parse_set(&config.workspace_focus_left),
-            workspace_focus_right: parse_set(&config.workspace_focus_right),
-            workspace_focus_up: parse_set(&config.workspace_focus_up),
-            workspace_focus_down: parse_set(&config.workspace_focus_down),
-
-            // Tabs
-            new_tab: parse_set(&config.new_tab),
-            new_claude_tab: parse_set(&config.new_claude_tab),
-            new_claude_resume_tab: parse_set(&config.new_claude_resume_tab),
-            new_codex_tab: parse_set(&config.new_codex_tab),
-            new_codex_resume_tab: parse_set(&config.new_codex_resume_tab),
-            new_pi_tab: parse_set(&config.new_pi_tab),
-            close_tab: parse_set(&config.close_tab),
-            next_tab: parse_set(&config.next_tab),
-            prev_tab: parse_set(&config.prev_tab),
-            select_tab_1: parse_set(&config.select_tab_1),
-            select_tab_2: parse_set(&config.select_tab_2),
-            select_tab_3: parse_set(&config.select_tab_3),
-            select_tab_4: parse_set(&config.select_tab_4),
-            select_tab_5: parse_set(&config.select_tab_5),
-            select_tab_6: parse_set(&config.select_tab_6),
-            select_tab_7: parse_set(&config.select_tab_7),
-            select_tab_8: parse_set(&config.select_tab_8),
-            select_tab_9: parse_set(&config.select_tab_9),
-
-            // Clipboard
-            copy: parse_set(&config.copy),
-            paste: parse_set(&config.paste),
-
-            // Navigation
-            scroll_up: parse_set(&config.scroll_up),
-            scroll_down: parse_set(&config.scroll_down),
-            scroll_top: parse_set(&config.scroll_top),
-            scroll_bottom: parse_set(&config.scroll_bottom),
-            find: parse_set(&config.find),
-            prompt_jump_up: parse_set(&config.prompt_jump_up),
-            prompt_jump_down: parse_set(&config.prompt_jump_down),
-            jump_to_failure: parse_set(&config.jump_to_failure),
-
-            // View
-            zoom_in: parse_set(&config.zoom_in),
-            zoom_out: parse_set(&config.zoom_out),
-            zoom_reset: parse_set(&config.zoom_reset),
-
-            // Window
-            new_window: parse_set(&config.new_window),
-
-            // General
-            command_palette: parse_set(&config.command_palette),
-            settings: parse_set(&config.settings),
-
-            // Terminal shortcuts
-            word_left: parse_set(&config.word_left),
-            word_right: parse_set(&config.word_right),
-            delete_word_backward: parse_set(&config.delete_word_backward),
-            delete_word_backward_ctrl: parse_set(&config.delete_word_backward_ctrl),
-            delete_word_forward: parse_set(&config.delete_word_forward),
-            line_start: parse_set(&config.line_start),
-            line_end: parse_set(&config.line_end),
+impl Fires {
+    fn key_action(self) -> KeyAction {
+        match self {
+            Self::Layout(action) => KeyAction::Layout(action),
+            Self::Palette => KeyAction::OpenCommandPalette,
+            Self::Settings => KeyAction::OpenSettings,
+            Self::Find => KeyAction::OpenFind,
+            Self::Terminal(bytes) => KeyAction::Terminal(bytes.to_vec()),
         }
     }
+}
+
+/// One action's parsed bindings beside what they fire.
+struct Bound<'a> {
+    set: &'a BindingSet,
+    fires: Fires,
+}
+
+/// Declare every bindable action once.
+///
+/// Each row is `name => what it fires`. From the rows come the [`Bindings`]
+/// struct with one field per action, [`Bindings::parse`], which reads the
+/// config field of the same name, and the dispatch table, whose order is the
+/// order of the rows.
+///
+/// A row whose name is not a field of [`KeybindingsConfig`] does not compile.
+/// A config field with no row is caught by the precedence test, which starts
+/// from the config's keys. An action used to be a field here, a line in the
+/// parser and a row in one of five dispatch tables, and a forgotten table row
+/// left a shortcut that parsed, could be configured, and never fired.
+macro_rules! bindable_actions {
+    ($( $name:ident => $fires:expr, )+) => {
+        /// All parsed keybindings for the client, one set per bindable action.
+        #[derive(Debug, Clone)]
+        pub struct Bindings {
+            $( pub $name: BindingSet, )+
+        }
+
+        impl Bindings {
+            /// Every bindable action's name, which is its key under
+            /// `[keybindings]`, in dispatch order.
+            pub const NAMES: &'static [&'static str] = &[$( stringify!($name), )+];
+
+            /// Parse all keybindings from config.
+            ///
+            /// Defaults are defined in [`KeybindingsConfig::default()`] (the
+            /// single source of truth). Serde fills them in for any missing
+            /// config fields, so every list is non-empty by the time it
+            /// reaches here. Invalid entries are skipped with a warning.
+            #[must_use]
+            pub fn parse(config: &KeybindingsConfig) -> Self {
+                Self { $( $name: parse_set(&config.$name), )+ }
+            }
+
+            /// Every action's bindings with what they fire, in dispatch order.
+            fn table(&self) -> [Bound<'_>; Self::NAMES.len()] {
+                [$( Bound { set: &self.$name, fires: $fires }, )+]
+            }
+        }
+    };
+}
+
+// The order of the rows is the dispatch order: when a config binds one chord
+// to several actions, the first row that has it fires. Layout actions come
+// first, then the overlays, then the fixed escape sequences, and the order
+// inside each is the one the client has always had. It is pinned by
+// `a_shared_chord_goes_to_the_same_action_it_always_did`; do not sort it.
+bindable_actions! {
+    // Panes
+    split_vertical => Fires::Layout(LayoutAction::SplitVertical),
+    split_horizontal => Fires::Layout(LayoutAction::SplitHorizontal),
+    close_pane => Fires::Layout(LayoutAction::ClosePane),
+    cycle_pane => Fires::Layout(LayoutAction::FocusNext),
+    focus_left => Fires::Layout(LayoutAction::FocusLeft),
+    focus_right => Fires::Layout(LayoutAction::FocusRight),
+    focus_up => Fires::Layout(LayoutAction::FocusUp),
+    focus_down => Fires::Layout(LayoutAction::FocusDown),
+    equalize => Fires::Layout(LayoutAction::Equalize),
+
+    // Workspaces
+    workspace_split_vertical => Fires::Layout(LayoutAction::WorkspaceSplitVertical),
+    workspace_split_horizontal => Fires::Layout(LayoutAction::WorkspaceSplitHorizontal),
+    workspace_focus_left => Fires::Layout(LayoutAction::WorkspaceFocusLeft),
+    workspace_focus_right => Fires::Layout(LayoutAction::WorkspaceFocusRight),
+    workspace_focus_up => Fires::Layout(LayoutAction::WorkspaceFocusUp),
+    workspace_focus_down => Fires::Layout(LayoutAction::WorkspaceFocusDown),
+
+    // Tabs and windows
+    new_window => Fires::Layout(LayoutAction::NewWindow),
+    new_claude_tab => Fires::Layout(LayoutAction::NewClaudeTab),
+    new_claude_resume_tab => Fires::Layout(LayoutAction::NewClaudeResumeTab),
+    new_codex_tab => Fires::Layout(LayoutAction::NewCodexTab),
+    new_codex_resume_tab => Fires::Layout(LayoutAction::NewCodexResumeTab),
+    new_pi_tab => Fires::Layout(LayoutAction::NewPiTab),
+    new_tab => Fires::Layout(LayoutAction::NewTab),
+    close_tab => Fires::Layout(LayoutAction::CloseTab),
+    next_tab => Fires::Layout(LayoutAction::NextTab),
+    prev_tab => Fires::Layout(LayoutAction::PrevTab),
+    select_tab_1 => Fires::Layout(LayoutAction::SelectTab(0)),
+    select_tab_2 => Fires::Layout(LayoutAction::SelectTab(1)),
+    select_tab_3 => Fires::Layout(LayoutAction::SelectTab(2)),
+    select_tab_4 => Fires::Layout(LayoutAction::SelectTab(3)),
+    select_tab_5 => Fires::Layout(LayoutAction::SelectTab(4)),
+    select_tab_6 => Fires::Layout(LayoutAction::SelectTab(5)),
+    select_tab_7 => Fires::Layout(LayoutAction::SelectTab(6)),
+    select_tab_8 => Fires::Layout(LayoutAction::SelectTab(7)),
+    select_tab_9 => Fires::Layout(LayoutAction::SelectTab(8)),
+
+    // Clipboard, scrollback and zoom
+    copy => Fires::Layout(LayoutAction::CopySelection),
+    paste => Fires::Layout(LayoutAction::PasteClipboard),
+    scroll_up => Fires::Layout(LayoutAction::ScrollUp),
+    scroll_down => Fires::Layout(LayoutAction::ScrollDown),
+    scroll_top => Fires::Layout(LayoutAction::ScrollTop),
+    scroll_bottom => Fires::Layout(LayoutAction::ScrollBottom),
+    prompt_jump_up => Fires::Layout(LayoutAction::PromptJumpUp),
+    prompt_jump_down => Fires::Layout(LayoutAction::PromptJumpDown),
+    jump_to_failure => Fires::Layout(LayoutAction::JumpToFailure),
+    zoom_in => Fires::Layout(LayoutAction::ZoomIn),
+    zoom_out => Fires::Layout(LayoutAction::ZoomOut),
+    zoom_reset => Fires::Layout(LayoutAction::ZoomReset),
+
+    // Overlays, after every layout action
+    command_palette => Fires::Palette,
+    settings => Fires::Settings,
+    find => Fires::Find,
+
+    // Terminal shortcuts: fixed escape sequences sent to the PTY, last
+    word_left => Fires::Terminal(b"\x1b[1;5D"),
+    word_right => Fires::Terminal(b"\x1b[1;5C"),
+    delete_word_backward => Fires::Terminal(&[0x1b, 0x7f]),
+    delete_word_backward_ctrl => Fires::Terminal(&[0x08]),
+    delete_word_forward => Fires::Terminal(b"\x1b[3;5~"),
+    line_start => Fires::Terminal(b"\x1b[1;5H"),
+    line_end => Fires::Terminal(b"\x1b[1;5F"),
 }
 
 /// Parse a combo list into a [`BindingSet`], skipping invalid entries.
@@ -512,11 +508,13 @@ pub enum LayoutAction {
 /// one place, in favour of the configured binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayChord {
-    /// Cycle the failed-link annotation visual-test demo.
+    /// Cycle the failed-link annotation visual-test demo. A test seam: see
+    /// [`TEST_SEAM_CHORDS`].
     AnnotationDemo,
     /// Open the close-confirmation dialog.
     CloseDialog,
-    /// Open the clipboard-confirmation dialog.
+    /// Open a demo clipboard-confirmation dialog. A test seam: see
+    /// [`TEST_SEAM_CHORDS`].
     ClipboardDialog,
     /// Toggle vi / copy mode over the terminal grid.
     ///
@@ -528,19 +526,54 @@ pub enum OverlayChord {
     ViMode,
 }
 
-/// The fixed chord for each [`OverlayChord`].
+/// The fixed chord for each user-facing [`OverlayChord`].
 ///
 /// Every entry is deliberately kept off the default binding table so the
 /// overlays stay reachable out of the box: `ctrl+shift+q` (`close_tab`) and
 /// `ctrl+shift+n` (`new_window`) are user actions and are therefore NOT used
 /// here. A rebind can still move a user action onto one of these chords, which
 /// [`translate_overlay_chord`] resolves in the user's favour.
-pub const OVERLAY_CHORDS: [(&str, OverlayChord); 4] = [
+pub const OVERLAY_CHORDS: [(&str, OverlayChord); 2] =
+    [("ctrl+shift+d", OverlayChord::CloseDialog), ("ctrl+shift+space", OverlayChord::ViMode)];
+
+/// Environment switch that arms [`TEST_SEAM_CHORDS`].
+///
+/// An environment variable rather than a cargo feature because the visual E2E
+/// suite drives the staged release binaries: a feature would make the tested
+/// binary differ from the shipped one. `docker/entrypoint-visual.sh` exports
+/// it for every visual script.
+pub const TEST_SEAM_CHORDS_ENV: &str = "SCRIBE_VISUAL_TEST_SEAMS";
+
+/// The fixed chords for the visual-test seams.
+///
+/// These paint demo state a scripted test needs a deterministic way to raise.
+/// They are claimed only while [`TEST_SEAM_CHORDS_ENV`] is truthy, so on an
+/// ordinary launch both chords stay ordinary keystrokes for the terminal
+/// application.
+pub const TEST_SEAM_CHORDS: [(&str, OverlayChord); 2] = [
     ("ctrl+shift+u", OverlayChord::AnnotationDemo),
-    ("ctrl+shift+d", OverlayChord::CloseDialog),
     ("ctrl+shift+k", OverlayChord::ClipboardDialog),
-    ("ctrl+shift+space", OverlayChord::ViMode),
 ];
+
+/// Whether [`TEST_SEAM_CHORDS`] are claimed by this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestSeamChords {
+    /// An ordinary launch: the seam chords are plain keystrokes.
+    Off,
+    /// A visual-test launch: the seam chords open their demos.
+    Armed,
+}
+
+impl TestSeamChords {
+    /// Resolve the switch from [`TEST_SEAM_CHORDS_ENV`]. Call once at startup.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let armed = std::env::var_os(TEST_SEAM_CHORDS_ENV)
+            .as_deref()
+            .is_some_and(crate::animation::env_is_truthy);
+        if armed { Self::Armed } else { Self::Off }
+    }
+}
 
 /// Match a key event against the shell-owned overlay chords.
 ///
@@ -549,15 +582,27 @@ pub const OVERLAY_CHORDS: [(&str, OverlayChord); 4] = [
 /// binding dispatcher instead of swallowing the keystroke. That precedence is
 /// what keeps every bound action reachable no matter which chord the shell
 /// hard-codes, and it survives a rebind in either direction.
+///
+/// [`TestSeamChords::Armed`] adds [`TEST_SEAM_CHORDS`] to the table; without
+/// it those chords are not claimed and reach the terminal encoder like any
+/// other key.
 #[must_use]
-pub fn translate_overlay_chord(input: &KeyInput, bindings: &Bindings) -> Option<OverlayChord> {
+pub fn translate_overlay_chord(
+    input: &KeyInput,
+    bindings: &Bindings,
+    test_seams: TestSeamChords,
+) -> Option<OverlayChord> {
     if !input.is_down() {
         return None;
     }
     if translate_key_action(input, bindings).is_some() {
         return None;
     }
-    OVERLAY_CHORDS.iter().find_map(|(combo, chord)| {
+    let seams: &[(&str, OverlayChord)] = match test_seams {
+        TestSeamChords::Armed => &TEST_SEAM_CHORDS,
+        TestSeamChords::Off => &[],
+    };
+    OVERLAY_CHORDS.iter().chain(seams).find_map(|(combo, chord)| {
         Keybinding::parse(combo).is_some_and(|binding| binding.matches(input)).then_some(*chord)
     })
 }
@@ -577,54 +622,33 @@ pub enum KeyAction {
     OpenFind,
 }
 
-/// Match a key event against the binding tables, returning the intercepted
-/// non-terminal action if one fires.
+/// Match a key event against the binding table, returning the intercepted
+/// action if one fires.
 ///
-/// This covers levels 1–3 of the legacy dispatch order (layout shortcuts,
-/// palette/settings/find, fixed terminal-shortcut escape sequences). The caller
-/// runs its generic terminal byte encoder for level 4 when this returns `None`.
-/// All intercepts are press/repeat gated, matching the legacy `Pressed` gate.
+/// The first row of the table that has the chord fires, which gives the
+/// legacy dispatch order: layout shortcuts, then palette, settings and find,
+/// then the fixed terminal-shortcut escape sequences. The caller runs its
+/// generic terminal byte encoder when this returns `None`. All intercepts are
+/// press/repeat gated, matching the legacy `Pressed` gate.
 #[must_use]
 pub fn translate_key_action(input: &KeyInput, bindings: &Bindings) -> Option<KeyAction> {
     if !input.is_down() {
         return None;
     }
-
-    if let Some(action) = translate_layout_shortcut(input, bindings) {
-        return Some(KeyAction::Layout(action));
-    }
-
-    if any_matches(&bindings.command_palette, input) {
-        return Some(KeyAction::OpenCommandPalette);
-    }
-
-    if any_matches(&bindings.settings, input) {
-        return Some(KeyAction::OpenSettings);
-    }
-
-    if any_matches(&bindings.find, input) {
-        return Some(KeyAction::OpenFind);
-    }
-
-    translate_terminal_shortcut(input, bindings).map(KeyAction::Terminal)
+    bindings
+        .table()
+        .iter()
+        .find(|row| any_matches(row.set, input))
+        .map(|row| row.fires.key_action())
 }
 
 /// Check for layout shortcuts using the provided bindings.
 #[must_use]
 pub fn translate_layout_shortcut(input: &KeyInput, bindings: &Bindings) -> Option<LayoutAction> {
-    let pane_actions = pane_layout_actions(bindings);
-    let workspace_actions = workspace_layout_actions(bindings);
-    let tab_actions = tab_layout_actions(bindings);
-    let view_actions = view_layout_actions(bindings);
-
-    [
-        pane_actions.as_slice(),
-        workspace_actions.as_slice(),
-        tab_actions.as_slice(),
-        view_actions.as_slice(),
-    ]
-    .iter()
-    .find_map(|actions| match_binding_actions(input, actions))
+    bindings.table().iter().find_map(|row| match row.fires {
+        Fires::Layout(action) if any_matches(row.set, input) => Some(action),
+        _ => None,
+    })
 }
 
 /// Check configurable terminal shortcut bindings.
@@ -633,138 +657,10 @@ pub fn translate_layout_shortcut(input: &KeyInput, bindings: &Bindings) -> Optio
 /// PTY.
 #[must_use]
 pub fn translate_terminal_shortcut(input: &KeyInput, bindings: &Bindings) -> Option<Vec<u8>> {
-    const WORD_LEFT: &[u8] = b"\x1b[1;5D";
-    const WORD_RIGHT: &[u8] = b"\x1b[1;5C";
-    const DELETE_WORD_BACKWARD: &[u8] = &[0x1b, 0x7f];
-    const DELETE_WORD_BACKWARD_CTRL: &[u8] = &[0x08];
-    const DELETE_WORD_FORWARD: &[u8] = b"\x1b[3;5~";
-    const LINE_START: &[u8] = b"\x1b[1;5H";
-    const LINE_END: &[u8] = b"\x1b[1;5F";
-
-    let shortcuts: [BindingAction<'_, &[u8]>; 7] = [
-        BindingAction { bindings: &bindings.word_left, action: WORD_LEFT },
-        BindingAction { bindings: &bindings.word_right, action: WORD_RIGHT },
-        BindingAction { bindings: &bindings.delete_word_backward, action: DELETE_WORD_BACKWARD },
-        BindingAction {
-            bindings: &bindings.delete_word_backward_ctrl,
-            action: DELETE_WORD_BACKWARD_CTRL,
-        },
-        BindingAction { bindings: &bindings.delete_word_forward, action: DELETE_WORD_FORWARD },
-        BindingAction { bindings: &bindings.line_start, action: LINE_START },
-        BindingAction { bindings: &bindings.line_end, action: LINE_END },
-    ];
-
-    shortcuts
-        .iter()
-        .find_map(|entry| any_matches(entry.bindings, input).then(|| entry.action.to_vec()))
-}
-
-struct BindingAction<'a, T> {
-    bindings: &'a BindingSet,
-    action: T,
-}
-
-fn pane_layout_actions(bindings: &Bindings) -> [BindingAction<'_, LayoutAction>; 9] {
-    [
-        BindingAction { bindings: &bindings.split_vertical, action: LayoutAction::SplitVertical },
-        BindingAction {
-            bindings: &bindings.split_horizontal,
-            action: LayoutAction::SplitHorizontal,
-        },
-        BindingAction { bindings: &bindings.close_pane, action: LayoutAction::ClosePane },
-        BindingAction { bindings: &bindings.cycle_pane, action: LayoutAction::FocusNext },
-        BindingAction { bindings: &bindings.focus_left, action: LayoutAction::FocusLeft },
-        BindingAction { bindings: &bindings.focus_right, action: LayoutAction::FocusRight },
-        BindingAction { bindings: &bindings.focus_up, action: LayoutAction::FocusUp },
-        BindingAction { bindings: &bindings.focus_down, action: LayoutAction::FocusDown },
-        BindingAction { bindings: &bindings.equalize, action: LayoutAction::Equalize },
-    ]
-}
-
-fn workspace_layout_actions(bindings: &Bindings) -> [BindingAction<'_, LayoutAction>; 6] {
-    [
-        BindingAction {
-            bindings: &bindings.workspace_split_vertical,
-            action: LayoutAction::WorkspaceSplitVertical,
-        },
-        BindingAction {
-            bindings: &bindings.workspace_split_horizontal,
-            action: LayoutAction::WorkspaceSplitHorizontal,
-        },
-        BindingAction {
-            bindings: &bindings.workspace_focus_left,
-            action: LayoutAction::WorkspaceFocusLeft,
-        },
-        BindingAction {
-            bindings: &bindings.workspace_focus_right,
-            action: LayoutAction::WorkspaceFocusRight,
-        },
-        BindingAction {
-            bindings: &bindings.workspace_focus_up,
-            action: LayoutAction::WorkspaceFocusUp,
-        },
-        BindingAction {
-            bindings: &bindings.workspace_focus_down,
-            action: LayoutAction::WorkspaceFocusDown,
-        },
-    ]
-}
-
-fn tab_layout_actions(bindings: &Bindings) -> [BindingAction<'_, LayoutAction>; 19] {
-    [
-        BindingAction { bindings: &bindings.new_window, action: LayoutAction::NewWindow },
-        BindingAction { bindings: &bindings.new_claude_tab, action: LayoutAction::NewClaudeTab },
-        BindingAction {
-            bindings: &bindings.new_claude_resume_tab,
-            action: LayoutAction::NewClaudeResumeTab,
-        },
-        BindingAction { bindings: &bindings.new_codex_tab, action: LayoutAction::NewCodexTab },
-        BindingAction {
-            bindings: &bindings.new_codex_resume_tab,
-            action: LayoutAction::NewCodexResumeTab,
-        },
-        BindingAction { bindings: &bindings.new_pi_tab, action: LayoutAction::NewPiTab },
-        BindingAction { bindings: &bindings.new_tab, action: LayoutAction::NewTab },
-        BindingAction { bindings: &bindings.close_tab, action: LayoutAction::CloseTab },
-        BindingAction { bindings: &bindings.next_tab, action: LayoutAction::NextTab },
-        BindingAction { bindings: &bindings.prev_tab, action: LayoutAction::PrevTab },
-        BindingAction { bindings: &bindings.select_tab_1, action: LayoutAction::SelectTab(0) },
-        BindingAction { bindings: &bindings.select_tab_2, action: LayoutAction::SelectTab(1) },
-        BindingAction { bindings: &bindings.select_tab_3, action: LayoutAction::SelectTab(2) },
-        BindingAction { bindings: &bindings.select_tab_4, action: LayoutAction::SelectTab(3) },
-        BindingAction { bindings: &bindings.select_tab_5, action: LayoutAction::SelectTab(4) },
-        BindingAction { bindings: &bindings.select_tab_6, action: LayoutAction::SelectTab(5) },
-        BindingAction { bindings: &bindings.select_tab_7, action: LayoutAction::SelectTab(6) },
-        BindingAction { bindings: &bindings.select_tab_8, action: LayoutAction::SelectTab(7) },
-        BindingAction { bindings: &bindings.select_tab_9, action: LayoutAction::SelectTab(8) },
-    ]
-}
-
-fn view_layout_actions(bindings: &Bindings) -> [BindingAction<'_, LayoutAction>; 12] {
-    [
-        BindingAction { bindings: &bindings.copy, action: LayoutAction::CopySelection },
-        BindingAction { bindings: &bindings.paste, action: LayoutAction::PasteClipboard },
-        BindingAction { bindings: &bindings.scroll_up, action: LayoutAction::ScrollUp },
-        BindingAction { bindings: &bindings.scroll_down, action: LayoutAction::ScrollDown },
-        BindingAction { bindings: &bindings.scroll_top, action: LayoutAction::ScrollTop },
-        BindingAction { bindings: &bindings.scroll_bottom, action: LayoutAction::ScrollBottom },
-        BindingAction { bindings: &bindings.prompt_jump_up, action: LayoutAction::PromptJumpUp },
-        BindingAction {
-            bindings: &bindings.prompt_jump_down,
-            action: LayoutAction::PromptJumpDown,
-        },
-        BindingAction { bindings: &bindings.jump_to_failure, action: LayoutAction::JumpToFailure },
-        BindingAction { bindings: &bindings.zoom_in, action: LayoutAction::ZoomIn },
-        BindingAction { bindings: &bindings.zoom_out, action: LayoutAction::ZoomOut },
-        BindingAction { bindings: &bindings.zoom_reset, action: LayoutAction::ZoomReset },
-    ]
-}
-
-fn match_binding_actions<T: Copy>(
-    input: &KeyInput,
-    candidates: &[BindingAction<'_, T>],
-) -> Option<T> {
-    candidates.iter().find_map(|entry| any_matches(entry.bindings, input).then_some(entry.action))
+    bindings.table().iter().find_map(|row| match row.fires {
+        Fires::Terminal(bytes) if any_matches(row.set, input) => Some(bytes.to_vec()),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

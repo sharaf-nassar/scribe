@@ -20,15 +20,14 @@ use std::fmt::Write as _;
 
 use scribe_common::terminal_images::{
     TerminalImageCapabilities, TerminalImageCapabilityMismatch, TerminalImageFeatures,
-    TerminalOutputSequence,
+    TerminalImageRejectionReason, TerminalOutputSequence,
 };
 use scribe_pty::graphics_framing::{
-    GraphicsFailure, GraphicsFailureCategory, GraphicsProtocol, KittyAction, KittyChunkState,
-    KittyCommand,
+    GraphicsFailure, GraphicsProtocol, KittyAction, KittyChunkState, KittyCommand,
 };
 
 use crate::terminal_image_state::{
-    SessionTerminalCommit, SessionTerminalOutput, TerminalImageBoundary,
+    ImageBoundaryRejection, SessionTerminalCommit, SessionTerminalOutput, TerminalImageBoundary,
 };
 
 /// Server-owned image capability for one session.
@@ -85,7 +84,12 @@ impl SessionImageSharing {
         self.latched.is_some()
     }
 
-    /// Whether image parsing, replies, and retention are active right now.
+    /// Whether image decode, replies, and retention are active right now.
+    ///
+    /// The PTY reader reads this once per read and hands it to the image seam,
+    /// which decodes nothing while it is off. Framing still runs either way,
+    /// because that is what keeps text and control strings split at the same
+    /// bytes; it retains only the one bounded string in flight.
     #[must_use]
     pub const fn images_enabled(self) -> bool {
         self.master_enabled && self.latched.is_some()
@@ -211,6 +215,44 @@ pub struct PtyImageReply {
     pub bytes: Vec<u8>,
 }
 
+/// What the mutation phase made of the read whose replies are being planned.
+///
+/// Whether a Kitty command succeeded is not known when it frames. Placing an
+/// image that was never defined, or cropping outside one, is refused only when
+/// the command is replayed against canonical state, so the planner is told
+/// what that phase decided instead of deciding a second time on its own.
+#[derive(Clone, Copy, Debug)]
+pub enum ImageCommitVerdict<'a> {
+    /// The read committed. These are the boundaries canonical validation
+    /// rejected, in output-sequence order; every other command took effect.
+    /// A caller that plans a read it never ran through the mutation phase
+    /// passes an empty slice.
+    Committed(&'a [ImageBoundaryRejection]),
+    /// The commit failed as a whole and changed nothing, so no command that
+    /// needed it may be told it succeeded.
+    Failed,
+}
+
+/// What became of one Kitty command that framed and decoded cleanly.
+#[derive(Clone, Copy)]
+enum CommandFate {
+    Applied,
+    Rejected(TerminalImageRejectionReason),
+    /// The read's commit failed, so the command changed nothing.
+    Uncommitted,
+}
+
+impl ImageCommitVerdict<'_> {
+    fn fate(self, sequence: TerminalOutputSequence) -> CommandFate {
+        let Self::Committed(rejected) = self else { return CommandFate::Uncommitted };
+        rejected
+            .binary_search_by_key(&sequence.0, |rejection| rejection.sequence.0)
+            .ok()
+            .and_then(|index| rejected.get(index))
+            .map_or(CommandFate::Applied, |rejection| CommandFate::Rejected(rejection.reason))
+    }
+}
+
 /// Build the ordered replies one committed read owes the PTY, exactly once.
 ///
 /// The result is in image-output-sequence order, which is PTY byte order. The
@@ -218,11 +260,20 @@ pub struct PtyImageReply {
 /// result always precedes the DA1 reply an application requests behind its
 /// capability probe.
 ///
+/// Planning runs after the mutation phase and takes its verdict, so a command
+/// is told `OK` only if it took effect: one canonical validation rejected is
+/// answered with that rejection's status, and after a failed commit only the
+/// replies that never depended on it — failures and query results — remain.
+///
 /// A disabled session owes nothing: emitting a Kitty result after the capability
 /// claim was withdrawn would advertise an implementation that is not running.
 // @lat: [[terminal-images#Terminal Images#Exactly-Once PTY Replies]]
 #[must_use]
-pub fn plan_pty_replies(commit: &SessionTerminalCommit, enabled: bool) -> Vec<PtyImageReply> {
+pub fn plan_pty_replies(
+    commit: &SessionTerminalCommit,
+    enabled: bool,
+    verdict: ImageCommitVerdict<'_>,
+) -> Vec<PtyImageReply> {
     if !enabled {
         return Vec::new();
     }
@@ -232,7 +283,8 @@ pub fn plan_pty_replies(commit: &SessionTerminalCommit, enabled: bool) -> Vec<Pt
         .iter()
         .filter_map(|output| match output {
             SessionTerminalOutput::Image { sequence, boundary, .. } => {
-                reply_bytes(boundary).map(|bytes| PtyImageReply { sequence: *sequence, bytes })
+                reply_bytes(boundary, verdict.fate(*sequence))
+                    .map(|bytes| PtyImageReply { sequence: *sequence, bytes })
             }
             SessionTerminalOutput::Raw(_) => None,
         })
@@ -240,10 +292,20 @@ pub fn plan_pty_replies(commit: &SessionTerminalCommit, enabled: bool) -> Vec<Pt
 }
 
 /// The reply one boundary owes, or `None` when the protocol defines silence.
-fn reply_bytes(boundary: &TerminalImageBoundary) -> Option<Vec<u8>> {
+fn reply_bytes(boundary: &TerminalImageBoundary, fate: CommandFate) -> Option<Vec<u8>> {
     match boundary {
-        TerminalImageBoundary::Kitty { command, .. } => kitty_success_reply(command),
-        TerminalImageBoundary::Failure(failure) => kitty_failure_reply(failure),
+        TerminalImageBoundary::Kitty { command, .. } => match fate {
+            CommandFate::Applied => kitty_success_reply(command),
+            CommandFate::Rejected(reason) => kitty_rejection_reply(command, reason),
+            // A query is validated when it decodes and changes no canonical
+            // state, so its answer never depended on the commit. Any other
+            // command would be claiming an effect that did not happen.
+            CommandFate::Uncommitted if command.action == KittyAction::Query => {
+                kitty_success_reply(command)
+            }
+            CommandFate::Uncommitted => None,
+        },
+        TerminalImageBoundary::Failure { framing, reason } => kitty_failure_reply(framing, *reason),
         // Sixel has no protocol reply; its discovery is DA1 attribute 4.
         TerminalImageBoundary::Sixel { .. } | TerminalImageBoundary::SixelMode { .. } => None,
     }
@@ -285,32 +347,89 @@ fn kitty_success_reply(command: &KittyCommand) -> Option<Vec<u8>> {
     Some(reply.into_bytes())
 }
 
-fn kitty_failure_reply(failure: &GraphicsFailure) -> Option<Vec<u8>> {
+/// The error reply for a command that framed and decoded but that canonical
+/// validation then rejected.
+fn kitty_rejection_reply(
+    command: &KittyCommand,
+    reason: TerminalImageRejectionReason,
+) -> Option<Vec<u8>> {
+    kitty_error_reply(command.image_id, command.placement_id, command.quiet, reason)
+}
+
+fn kitty_failure_reply(
+    failure: &GraphicsFailure,
+    reason: TerminalImageRejectionReason,
+) -> Option<Vec<u8>> {
     if !matches!(failure.protocol, GraphicsProtocol::Kitty) {
         return None;
     }
-    // Only `q=2` silences an error, and only when the failing sequence framed
-    // far enough for that operand to be read. A failure that never carried a
-    // readable quiet level arrives here as `0` and still answers, so a stream
-    // cannot mute its own diagnostics by malforming them.
-    if failure.quiet >= QUIET_SUPPRESS_FAILURE {
-        return None;
-    }
-    let code = failure_code(failure.category);
-    Some(format!("\x1b_G;{code}\x1b\\").into_bytes())
+    kitty_error_reply(failure.image_id, failure.placement_id, failure.quiet, reason)
 }
 
-/// Stable status codes frozen by the terminal-images contract's failure table.
-const fn failure_code(category: GraphicsFailureCategory) -> &'static str {
-    match category {
-        GraphicsFailureCategory::UnsupportedProtocol
-        | GraphicsFailureCategory::UnsupportedAction
-        | GraphicsFailureCategory::UnsupportedTransport => "ENOSYS",
-        GraphicsFailureCategory::MalformedFraming
-        | GraphicsFailureCategory::MalformedControl
-        | GraphicsFailureCategory::MalformedPayload
-        | GraphicsFailureCategory::TruncatedSequence => "EINVAL",
-        GraphicsFailureCategory::QuotaExceeded => "ENOSPC",
+/// One Kitty error reply, or `None` when the command is owed silence.
+///
+/// The rules are the ones a success follows. A reply answers a command that
+/// named its image and echoes `i` and `p` back, so an application matching
+/// replies by identifier sees one shape for `OK` and for every error. A
+/// command that named no image is never answered: it did not ask to be, and a
+/// reply is written into the application's input, where an unexpected one is
+/// read as keystrokes. Only `q=2` silences an error; `q=1` is for successes.
+// @lat: [[terminal-images#Terminal Images#Exactly-Once PTY Replies]]
+fn kitty_error_reply(
+    image_id: Option<u32>,
+    placement_id: Option<u32>,
+    quiet: u8,
+    reason: TerminalImageRejectionReason,
+) -> Option<Vec<u8>> {
+    if quiet >= QUIET_SUPPRESS_FAILURE {
+        return None;
+    }
+    let image_id = image_id?;
+    let code = kitty_status(reason)?;
+    let mut reply = format!("\x1b_Gi={image_id}");
+    if let Some(placement_id) = placement_id {
+        // Writing into a `String` is infallible.
+        write!(reply, ",p={placement_id}").ok();
+    }
+    write!(reply, ";{code}\x1b\\").ok();
+    Some(reply.into_bytes())
+}
+
+/// The status a Kitty reply carries for one rejection, exactly as the frozen
+/// contract's failure table assigns it.
+///
+/// `None` is a rejection the table says owes the PTY nothing. The match is
+/// exhaustive on purpose: a new rejection reason does not compile until
+/// someone decides what an application is told about it. Where the table
+/// offers two codes for a row, each reason takes the one that names it:
+/// dimensions are `E2BIG` and storage or work quotas `ENOSPC`, a deadline is
+/// `ETIMEDOUT` and a cancellation `ECANCELED`, a decode error is `EIO` and a
+/// missing image `ENOENT`. Unsupported features all answer `ENOSYS`.
+// @lat: [[terminal-images#Terminal Images#Typed Failures]]
+#[must_use]
+pub const fn kitty_status(reason: TerminalImageRejectionReason) -> Option<&'static str> {
+    match reason {
+        // A disabled session is never answered at all, and the remaining
+        // three are viewer-side or unsolicited outcomes, not command results.
+        TerminalImageRejectionReason::PolicyDisabled
+        | TerminalImageRejectionReason::CapabilityMismatch
+        | TerminalImageRejectionReason::RendererUnavailable
+        | TerminalImageRejectionReason::Evicted => None,
+        TerminalImageRejectionReason::UnsupportedProtocol
+        | TerminalImageRejectionReason::UnsupportedAction
+        | TerminalImageRejectionReason::UnsupportedTransport => Some("ENOSYS"),
+        TerminalImageRejectionReason::MalformedFraming
+        | TerminalImageRejectionReason::MalformedControl
+        | TerminalImageRejectionReason::MalformedPayload
+        | TerminalImageRejectionReason::TruncatedSequence
+        | TerminalImageRejectionReason::ChunkMismatch => Some("EINVAL"),
+        TerminalImageRejectionReason::InvalidDimensions => Some("E2BIG"),
+        TerminalImageRejectionReason::QuotaExceeded
+        | TerminalImageRejectionReason::WorkBudgetExceeded => Some("ENOSPC"),
+        TerminalImageRejectionReason::DecodeDeadlineExceeded => Some("ETIMEDOUT"),
+        TerminalImageRejectionReason::DecodeCancelled => Some("ECANCELED"),
+        TerminalImageRejectionReason::DecodeFailed => Some("EIO"),
+        TerminalImageRejectionReason::ImageNotFound => Some("ENOENT"),
     }
 }
 
@@ -415,5 +534,283 @@ mod tests {
         // Not a primary DA reply.
         assert_eq!(augment_device_attributes("\x1b[>0;95;0c", true), "\x1b[>0;95;0c");
         assert_eq!(augment_device_attributes("\x1b[0n", true), "\x1b[0n");
+    }
+}
+
+/// The exact bytes an application reads back for each outcome of a Kitty
+/// command. These are part of the frozen contract, so every case is pinned
+/// byte for byte rather than by shape.
+#[cfg(test)]
+mod reply_tests {
+    use std::sync::Arc;
+
+    use scribe_common::terminal_images::TerminalImageRejectionReason;
+    use scribe_pty::graphics_framing::{
+        GraphicsFailure, GraphicsFailureCategory, GraphicsProtocol, RawByteRange,
+    };
+
+    use super::{CommandFate, ImageCommitVerdict, kitty_status, plan_pty_replies, reply_bytes};
+    use crate::terminal_image_state::{
+        PtyTerminalImageState, SessionTerminalError, TerminalImageBoundary,
+        TerminalImageProcessPolicy,
+    };
+
+    /// One RGB pixel under identifier 7.
+    const DEFINE_7: &str = "\x1b_Ga=T,f=24,s=1,v=1,i=7;AQID\x1b\\";
+
+    /// Frame and commit one read the way the PTY reader does, and return every
+    /// reply it owes as text.
+    fn replies(images: &mut PtyTerminalImageState, read: &str) -> Vec<String> {
+        let commit = images.process_bytes(read.as_bytes()).expect("the read frames");
+        let committed = images.commit_read(&commit, &mut |_| None).expect("the read commits");
+        plan_pty_replies(&commit, true, ImageCommitVerdict::Committed(&committed.rejected))
+            .into_iter()
+            .map(|reply| String::from_utf8(reply.bytes).expect("replies are ASCII"))
+            .collect()
+    }
+
+    fn session() -> PtyTerminalImageState {
+        PtyTerminalImageState::new(TerminalImageProcessPolicy::v1())
+    }
+
+    #[test]
+    fn a_command_that_took_effect_is_answered_ok_with_its_identifiers() {
+        let mut images = session();
+        assert_eq!(replies(&mut images, DEFINE_7), ["\x1b_Gi=7;OK\x1b\\"]);
+        assert_eq!(replies(&mut images, "\x1b_Ga=p,i=7,p=3\x1b\\"), ["\x1b_Gi=7,p=3;OK\x1b\\"]);
+        assert_eq!(replies(&mut images, "\x1b_Ga=d,d=i,i=7\x1b\\"), ["\x1b_Gi=7;OK\x1b\\"]);
+        // Nothing to echo, so nothing is said; `q=1` asks for exactly that.
+        assert!(replies(&mut images, "\x1b_Ga=T,f=24,s=1,v=1;AQID\x1b\\").is_empty());
+        assert!(replies(&mut images, "\x1b_Ga=T,f=24,s=1,v=1,i=8,q=1;AQID\x1b\\").is_empty());
+    }
+
+    /// The case an application depends on: it transmits once and places by
+    /// identifier afterwards, and has to learn when that identifier is gone.
+    #[test]
+    fn placing_an_image_that_does_not_exist_is_answered_enoent_not_ok() {
+        let mut images = session();
+        assert_eq!(replies(&mut images, "\x1b_Ga=p,i=404\x1b\\"), ["\x1b_Gi=404;ENOENT\x1b\\"]);
+        assert_eq!(
+            replies(&mut images, "\x1b_Ga=p,i=404,p=2\x1b\\"),
+            ["\x1b_Gi=404,p=2;ENOENT\x1b\\"]
+        );
+
+        // Defined, then freed: the identifier is as gone as one never used.
+        assert_eq!(replies(&mut images, DEFINE_7), ["\x1b_Gi=7;OK\x1b\\"]);
+        assert_eq!(replies(&mut images, "\x1b_Ga=d,d=I,i=7\x1b\\"), ["\x1b_Gi=7;OK\x1b\\"]);
+        assert_eq!(replies(&mut images, "\x1b_Ga=p,i=7\x1b\\"), ["\x1b_Gi=7;ENOENT\x1b\\"]);
+    }
+
+    /// A reply is written into the application's input. A command that named
+    /// no image did not ask for one, so neither a rejection nor a failure may
+    /// put bytes there for it to mistake for keystrokes.
+    #[test]
+    fn a_command_that_names_no_image_is_never_answered() {
+        let mut images = session();
+        // Rejected by canonical validation: nothing to place, bad crop.
+        assert!(replies(&mut images, "\x1b_Ga=p\x1b\\").is_empty());
+        assert!(replies(&mut images, "\x1b_Ga=p,p=3\x1b\\").is_empty());
+        assert!(replies(&mut images, "\x1b_Ga=T,f=24,s=1,v=1,w=9;AQID\x1b\\").is_empty());
+        // Refused while framing or decoding.
+        assert!(replies(&mut images, "\x1b_Ga=T,t=f;\x1b\\").is_empty());
+        assert!(replies(&mut images, "\x1b_Ga=T,f=24,s=2,v=1;AQID\x1b\\").is_empty());
+        assert!(replies(&mut images, "\x1b_Ga=T,f=24,s=1,v=1,o=z;AQID\x1b\\").is_empty());
+    }
+
+    #[test]
+    fn a_rejected_command_honors_its_quiet_level() {
+        let mut images = session();
+        // `q=1` silences success only, so the error is still answered.
+        assert_eq!(replies(&mut images, "\x1b_Ga=p,i=404,q=1\x1b\\"), ["\x1b_Gi=404;ENOENT\x1b\\"]);
+        assert!(replies(&mut images, "\x1b_Ga=p,i=404,q=2\x1b\\").is_empty());
+    }
+
+    #[test]
+    fn a_source_rectangle_outside_the_image_is_answered_e2big_and_defines_nothing() {
+        let mut images = session();
+        assert_eq!(
+            replies(&mut images, "\x1b_Ga=T,f=24,s=1,v=1,i=3,w=9;AQID\x1b\\"),
+            ["\x1b_Gi=3;E2BIG\x1b\\"]
+        );
+        assert_eq!(images.state().definition_count, 0);
+    }
+
+    /// One read, three commands: each reply belongs to its own command and
+    /// they leave in PTY byte order.
+    #[test]
+    fn replies_follow_their_own_commands_in_byte_order() {
+        let mut images = session();
+        let read = format!("\x1b_Ga=p,i=5\x1b\\{DEFINE_7}\x1b_Ga=p,i=7,p=1\x1b\\");
+        assert_eq!(
+            replies(&mut images, &read),
+            ["\x1b_Gi=5;ENOENT\x1b\\", "\x1b_Gi=7;OK\x1b\\", "\x1b_Gi=7,p=1;OK\x1b\\"]
+        );
+    }
+
+    #[test]
+    fn decode_time_failures_carry_the_status_of_their_own_reason() {
+        let mut images = session();
+        // Unsupported transport.
+        assert_eq!(replies(&mut images, "\x1b_Ga=T,t=f,i=1;\x1b\\"), ["\x1b_Gi=1;ENOSYS\x1b\\"]);
+        assert_eq!(
+            replies(&mut images, "\x1b_Ga=T,t=f,i=1,p=4;\x1b\\"),
+            ["\x1b_Gi=1,p=4;ENOSYS\x1b\\"]
+        );
+        // Three payload bytes for a two-pixel RGB image.
+        assert_eq!(
+            replies(&mut images, "\x1b_Ga=T,f=24,s=2,v=1,i=1;AQID\x1b\\"),
+            ["\x1b_Gi=1;EINVAL\x1b\\"]
+        );
+        // Wider than the frozen 4,096-pixel ceiling.
+        assert_eq!(
+            replies(&mut images, "\x1b_Ga=T,f=24,s=5000,v=1,i=1;AQID\x1b\\"),
+            ["\x1b_Gi=1;E2BIG\x1b\\"]
+        );
+        // Not a zlib stream.
+        assert_eq!(
+            replies(&mut images, "\x1b_Ga=T,f=24,s=1,v=1,o=z,i=1;AQID\x1b\\"),
+            ["\x1b_Gi=1;EIO\x1b\\"]
+        );
+        assert_eq!(images.state().definition_count, 0);
+    }
+
+    /// A raw transmit that never says how large it is has a malformed control
+    /// set; only dimensions that were given and are too large are `E2BIG`.
+    /// An orphaned continuation chunk is the common way to get here.
+    #[test]
+    fn missing_dimensions_are_a_malformed_command_not_an_oversized_image() {
+        let mut images = session();
+        assert_eq!(
+            replies(&mut images, "\x1b_Ga=T,f=24,i=1;AQID\x1b\\"),
+            ["\x1b_Gi=1;EINVAL\x1b\\"]
+        );
+        assert_eq!(
+            replies(&mut images, "\x1b_Ga=T,f=24,s=1,i=1;AQID\x1b\\"),
+            ["\x1b_Gi=1;EINVAL\x1b\\"]
+        );
+        // A final chunk with no transfer in flight, with and without a name.
+        assert_eq!(replies(&mut images, "\x1b_Gi=1,m=0;AAAA\x1b\\"), ["\x1b_Gi=1;EINVAL\x1b\\"]);
+        assert!(replies(&mut images, "\x1b_Gm=0;AAAA\x1b\\").is_empty());
+        assert!(replies(&mut images, "\x1b_Ga=T,f=24;AQID\x1b\\").is_empty());
+        // Given and over the ceiling is still the dimension status.
+        assert_eq!(
+            replies(&mut images, "\x1b_Ga=T,f=24,s=5000,v=1,i=1;AQID\x1b\\"),
+            ["\x1b_Gi=1;E2BIG\x1b\\"]
+        );
+        assert_eq!(images.state().definition_count, 0);
+    }
+
+    /// A commit that fails changes nothing, so no command in it may be told it
+    /// succeeded. A failure was never going to succeed and a query changes
+    /// nothing, so those two answers stand.
+    #[test]
+    fn a_failed_commit_keeps_only_the_replies_that_never_depended_on_it() {
+        // Room for the three boundaries below and nothing for publication.
+        let policy = TerminalImageProcessPolicy::with_sequence_ceiling_for_validation(3);
+        let mut images = PtyTerminalImageState::new(Arc::clone(&policy));
+        let read =
+            format!("\x1b_Ga=q,f=24,s=1,v=1,i=31;AQID\x1b\\{DEFINE_7}\x1b_Ga=T,t=f,i=9;\x1b\\");
+        let commit = images.process_bytes(read.as_bytes()).expect("the read frames");
+        let failed = images.commit_read(&commit, &mut |_| None);
+        assert_eq!(failed.err(), Some(SessionTerminalError::SequenceExhausted));
+
+        let planned: Vec<String> = plan_pty_replies(&commit, true, ImageCommitVerdict::Failed)
+            .into_iter()
+            .map(|reply| String::from_utf8(reply.bytes).expect("replies are ASCII"))
+            .collect();
+        assert_eq!(planned, ["\x1b_Gi=31;OK\x1b\\", "\x1b_Gi=9;ENOSYS\x1b\\"]);
+        assert_eq!(images.state().definition_count, 0);
+    }
+
+    #[test]
+    fn a_disabled_session_owes_nothing_whatever_the_commit_decided() {
+        let mut images = session();
+        let commit = images.process_bytes(DEFINE_7.as_bytes()).expect("the read frames");
+        assert!(plan_pty_replies(&commit, false, ImageCommitVerdict::Committed(&[])).is_empty());
+        assert!(plan_pty_replies(&commit, false, ImageCommitVerdict::Failed).is_empty());
+    }
+
+    /// The frozen failure table, one row per reason.
+    #[test]
+    fn every_rejection_reason_has_the_status_the_contract_assigns() {
+        let table: Vec<(TerminalImageRejectionReason, Option<&str>)> =
+            TerminalImageRejectionReason::ALL
+                .into_iter()
+                .map(|reason| (reason, kitty_status(reason)))
+                .collect();
+        assert_eq!(
+            table,
+            [
+                (TerminalImageRejectionReason::PolicyDisabled, None),
+                (TerminalImageRejectionReason::UnsupportedProtocol, Some("ENOSYS")),
+                (TerminalImageRejectionReason::UnsupportedAction, Some("ENOSYS")),
+                (TerminalImageRejectionReason::UnsupportedTransport, Some("ENOSYS")),
+                (TerminalImageRejectionReason::MalformedFraming, Some("EINVAL")),
+                (TerminalImageRejectionReason::MalformedControl, Some("EINVAL")),
+                (TerminalImageRejectionReason::MalformedPayload, Some("EINVAL")),
+                (TerminalImageRejectionReason::TruncatedSequence, Some("EINVAL")),
+                (TerminalImageRejectionReason::ChunkMismatch, Some("EINVAL")),
+                (TerminalImageRejectionReason::InvalidDimensions, Some("E2BIG")),
+                (TerminalImageRejectionReason::QuotaExceeded, Some("ENOSPC")),
+                (TerminalImageRejectionReason::WorkBudgetExceeded, Some("ENOSPC")),
+                (TerminalImageRejectionReason::DecodeDeadlineExceeded, Some("ETIMEDOUT")),
+                (TerminalImageRejectionReason::DecodeCancelled, Some("ECANCELED")),
+                (TerminalImageRejectionReason::DecodeFailed, Some("EIO")),
+                (TerminalImageRejectionReason::ImageNotFound, Some("ENOENT")),
+                (TerminalImageRejectionReason::CapabilityMismatch, None),
+                (TerminalImageRejectionReason::RendererUnavailable, None),
+                (TerminalImageRejectionReason::Evicted, None),
+            ]
+        );
+    }
+
+    /// A failure boundary answers from its exact reason, not from the coarse
+    /// framing category several reasons share.
+    #[test]
+    fn a_failure_boundary_is_answered_from_its_reason_and_its_quiet_level() {
+        let reply = |reason, protocol, quiet, image_id| {
+            let boundary = TerminalImageBoundary::Failure {
+                framing: GraphicsFailure {
+                    range: RawByteRange { start: 0, end: 1 },
+                    protocol,
+                    // Deadline, cancellation and quota all share this category.
+                    category: GraphicsFailureCategory::QuotaExceeded,
+                    limit: None,
+                    quiet,
+                    image_id,
+                    placement_id: None,
+                },
+                reason,
+            };
+            reply_bytes(&boundary, CommandFate::Applied)
+                .map(|bytes| String::from_utf8(bytes).expect("replies are ASCII"))
+        };
+        let kitty = GraphicsProtocol::Kitty;
+        let named = Some(7);
+        assert_eq!(
+            reply(TerminalImageRejectionReason::DecodeDeadlineExceeded, kitty, 0, named).as_deref(),
+            Some("\x1b_Gi=7;ETIMEDOUT\x1b\\")
+        );
+        assert_eq!(
+            reply(TerminalImageRejectionReason::DecodeCancelled, kitty, 1, named).as_deref(),
+            Some("\x1b_Gi=7;ECANCELED\x1b\\")
+        );
+        assert_eq!(
+            reply(TerminalImageRejectionReason::QuotaExceeded, kitty, 0, named).as_deref(),
+            Some("\x1b_Gi=7;ENOSPC\x1b\\")
+        );
+        assert_eq!(
+            reply(TerminalImageRejectionReason::DecodeDeadlineExceeded, kitty, 2, named),
+            None
+        );
+        // No identifier, no reply, whatever the reason.
+        assert_eq!(
+            reply(TerminalImageRejectionReason::DecodeDeadlineExceeded, kitty, 0, None),
+            None
+        );
+        // Sixel defines no reply, and a disabled session is never answered.
+        let sixel = GraphicsProtocol::Sixel;
+        assert_eq!(reply(TerminalImageRejectionReason::DecodeFailed, sixel, 0, named), None);
+        assert_eq!(reply(TerminalImageRejectionReason::PolicyDisabled, kitty, 0, named), None);
     }
 }

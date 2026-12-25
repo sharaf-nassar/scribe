@@ -14,13 +14,13 @@ use scribe_common::terminal_images::TerminalScreenKind;
 use scribe_pty::event_listener::{ScribeEventListener, SessionEvent};
 use scribe_server::session_manager::build_term_config;
 use scribe_server::terminal_image_state::{
-    ObservedTerminalGridEffect, ObservedTerminalGridSpan, PtyReaderIngressRejection,
-    PtyTerminalImageState, SessionTerminalCommit, SessionTerminalError, SessionTerminalOutput,
-    TerminalCursorObservation, TerminalGridObservation, TerminalGridObserverHandle,
-    TerminalGridSpanObservation, TerminalImageProcessPolicy, apply_observed_cursor_move,
-    feed_terminal_image_result_observed, feed_terminal_image_result_with_observer,
-    feed_terminal_observed_with_validation_cuts, flush_terminal_observed, observe_terminal_resize,
-    process_pty_reader_ingress,
+    ObservedTerminalGridEffect, ObservedTerminalGridSpan, PtyReaderIngress,
+    PtyReaderIngressRejection, PtyTerminalImageState, SessionTerminalCommit, SessionTerminalError,
+    SessionTerminalOutput, TerminalCursorObservation, TerminalGridObservation,
+    TerminalGridObserverHandle, TerminalGridSpanObservation, TerminalImageProcessPolicy,
+    apply_observed_cursor_move, feed_terminal_image_result_observed,
+    feed_terminal_image_result_with_observer, feed_terminal_observed_with_validation_cuts,
+    flush_terminal_observed, observe_terminal_resize, process_pty_reader_ingress,
 };
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -678,7 +678,7 @@ fn verify_image_error_observed_once() -> Result<(), String> {
     let rejection_sink = Rc::clone(&rejections);
     let span_sink = Rc::clone(&rejected_effects);
     let result = runtime.block_on(process_pty_reader_ingress(
-        &mut probe.images,
+        PtyReaderIngress { terminal_images: &mut probe.images, images_enabled: true },
         bytes.to_vec(),
         move |delivered| {
             client_counter.set(client_counter.get().saturating_add(1));

@@ -454,6 +454,19 @@ to the transaction checkpoint. Attempt telemetry stays monotonic, preserving
 proof that reservation preceded each allocator or reconcile stage without
 publishing a rejected peak.
 
+That gate is process-wide, and a session holds it across framing and any decode
+its read completes, so panes still wait their turn behind one pane's decode.
+They no longer take a runtime worker with them while they wait or decode. The
+PTY reader calls the seam straight from an async task, so
+[[crates/scribe-server/src/terminal_image_state.rs#lock_storage_transaction]]
+takes an uncontended gate directly and waits for a contended one through
+[[crates/scribe-server/src/terminal_image_state.rs#run_blocking]], and the
+final Kitty decode and the Sixel decode run through the same helper. On a
+multi-thread tokio runtime it hands the worker's queue to another thread
+first; on a plain thread or a current-thread runtime, where that is impossible
+and `block_in_place` panics, it runs the work inline. The gate covers exactly
+the span it did before, so the rollback rule above is untouched.
+
 Counters expose requested current/peak, observed current/peak, reservation and
 allocator attempts, successful pre-allocation reservations, and
 observed-capacity reconciliations. An immutable validation observer forces
@@ -560,6 +573,21 @@ arriving during an ordinary read retire the same way: the refused admission
 becomes a typed quota boundary and the pending transfer is dropped with it - see
 [[terminal-images#Terminal Images#Mandatory Decode Scheduling]].
 
+A transfer that ends early leaves chunks still on their way. Every control of
+a chunked transfer travels on its first chunk, so read on their own the rest
+are commands with default controls: no identifier, no quiet level, a raw format
+with no dimensions. A megabyte PNG is hundreds of them.
+[[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#stage_kitty_event]]
+therefore remembers, payload-free, that a chunk announced more data while
+nothing is accumulating it — the transfer was refused, failed, or began while
+the capability was off — and records each following bare `m=` chunk as one
+failure boundary carrying that transfer's reason and naming no image, so none
+is answered. The transfer's own failure was the one reply it was owed. The
+final chunk ends the dropping, and so does any command that spells a control
+of its own, which is read as the new command it is. The marker is not carried
+across a handoff; a successor reads leftover chunks as malformed commands,
+which name no image and are not answered either.
+
 Repetition is safe by construction. A retired session has no framing state and no
 pending transfer, so a second reset or close produces an empty commit and touches
 no counter, which is what keeps a double close from underflowing the ledger.
@@ -589,6 +617,27 @@ choice. Reaching a session ceiling evicts the oldest committed entry by a
 monotonic tick, not by identifier value, and publishes that removal before the
 mutation that displaced it.
 
+A server-assigned image lives exactly as long as a placement shows it. Every
+Sixel and every Kitty transmit without `i=` gets such an identifier, and v1
+excludes the `I=` image number, so no command can place or delete that image by
+name again.
+[[crates/scribe-server/src/terminal_image_mutations.rs#CanonicalImageState#remove_placement]]
+is the one funnel every placement removal passes through — scroll-out, erase,
+ED2, alternate-screen creation, resize clipping, delete, reset, and eviction —
+and it frees the definition when the last placement on either screen goes,
+logging one `FreeImage` whose `evicted` flag is set only when a session ceiling
+caused the removal. An unnamed transmit that does not display (`a=t` without
+`i=`) is decoded and validated but never defined. Without this a long-lived
+pane filled its byte ledger with pixels nothing could reach and every later
+image was refused.
+
+This is a reading of the frozen contract, not a change to it. The contract's
+soft-delete and "unplaced definitions survive" rules exist so an application
+can place retained data again by `i=`; an image the application never named
+offers nothing to place, so freeing it is invisible to the application. An
+image the application did name keeps its definition without any placement
+until a data-freeing delete, a reset, or a session ceiling ends it.
+
 Delete operands keep their own presence. An omitted `i=`, `p=`, `x=`, `y=`, or
 `z=` matches everything in scope; an explicit `0` stays a literal value.
 Identity and placement scopes reach both screens, matching Kitty's image-global
@@ -609,12 +658,23 @@ A committed definition keeps the pixels that created it, because a scene the ser
 
 [[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#retain_committed_rgba]]
 runs inside the same transaction that commits a read's mutations. The decoded
-bytes are *shared*, not copied: the decode slot and the retention map hold the
-same `Arc<DecodeBuffer>`, so the bytes keep the one lease the decode already
-paid for and retention costs the session nothing it had not already been
-charged. The lease is released when the last owner drops it, which is what
-makes eviction, delete, erase, reset, and the master switch free the pixels
-without a second accounting path.
+bytes are *shared*, not copied: the read that decoded them and then the
+retention map hold the same `Arc<DecodeBuffer>`, so the bytes keep the one
+lease the decode already paid for and retention costs the session nothing it
+had not already been charged. The lease is released when the last owner drops
+it, which is what makes eviction, delete, erase, scroll-out, reset, and the
+master switch free the pixels without a second accounting path.
+
+The per-protocol decode slots and the Sixel body copy are evidence, not
+retention: nothing in production reads them, and the accounting probes inspect
+them between a framed read and its commit. The decode slots own nothing. Each
+is a weak reference to the newest decode of its protocol, so it reports that
+decode for as long as the read or the retention map keeps it and not a moment
+longer: a session whose images are gone is charged nothing and reports no
+image resources to the master switch. The slots once owned their buffers,
+which kept the newest decode of each protocol — up to one maximum-size image
+each — charged after the image itself had been freed. The Sixel body copy is
+still owned by its slot, and the commit of its read drops it.
 
 Pairing is per image, not per read. A read can transmit several images in one
 uninterrupted write, so the decode slots — which only ever hold the newest
@@ -739,6 +799,30 @@ session whose capability is not live owes nothing at all. The planner is pure,
 so replanning the same commit — what a reattach or a replay would do — cannot
 add a second reply.
 
+Whether a command succeeded is decided once, by the mutation phase, and the
+planner is told the result as an
+[[crates/scribe-server/src/terminal_image_sharing.rs#ImageCommitVerdict]]
+instead of answering `OK` to anything that framed. Framing and decode cannot
+see canonical state, so a put naming an image that was never defined, was
+freed, or was evicted, and a display whose source rectangle falls outside its
+image, only fail when
+[[crates/scribe-server/src/terminal_image_state.rs#apply_image_boundary]]
+replays them. That function records each `Reject` it appended against the
+boundary's output sequence, and
+[[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#commit_read]]
+returns those rejections next to the client records. A rejected command is
+answered with its status, echoing `i` and `p` as a success would —
+`ESC _ G i=404 ; ENOENT ESC \` for a put on an unknown image — so an
+application that transmits once and places by identifier learns that it has to
+transmit again.
+
+A commit that fails as a whole — a storage rejection or an exhausted counter —
+changed nothing, so no command in that read is told it took effect. Failure
+replies still go out, because those commands were never going to succeed, and
+so does a query result, because a query is validated at decode and touches no
+canonical state. Storage failures themselves stay outside the protocol
+taxonomy and are not turned into a status.
+
 Both reply kinds honor the command's own quiet level. `q=1` suppresses success
 only, so an error is still answered; `q=2` suppresses the failure reply as
 well. Every failure therefore carries the level it must honor:
@@ -747,14 +831,32 @@ controls of a body that framed to its terminator, and the seam propagates the
 transfer's first-chunk level to decode-time and truncation failures, because a
 continuation chunk may omit every control.
 
-A failure whose quiet level was never readable — malformed framing, a string
-that never terminated, a `q=` operand that is not a defined level — carries `0`
-and still replies. Silence has to be requested in a sequence we could actually
-read, otherwise a hostile stream could mute its own diagnostics by malforming
-them.
+A failure whose quiet level was never readable — a `q=` operand that is not a
+defined level, for instance — carries `0` and still replies. Silence has to be
+requested in a sequence we could actually read, otherwise a stream could mute
+its own diagnostics by malforming them.
 
-[[crates/scribe-server/src/ipc_server.rs#publish_image_commit]] plans replies and
-commits canonical image mutations while ingress still holds the image lock.
+Every reply answers a command that named its image, and only such a command.
+[[crates/scribe-server/src/terminal_image_sharing.rs#kitty_error_reply]] builds
+every error the way a success is built: it echoes `i`, and `p` when present, so
+an application matching replies by identifier sees one shape for `OK` and for
+each status, whether the command was rejected by canonical validation or failed
+while framing or decoding. A command without `i=` is never answered, on success
+or on failure. Replies are written into the application's input, and a program
+that never asked for one — an anonymous `a=T` from an image viewer, a
+continuation chunk — would read an unexpected reply as keystrokes; Kitty itself
+stays silent there too.
+
+The identifiers travel the same way the quiet level does. For a command the
+parser rejected the framer reads a well-formed `i=` and `p=` straight from the
+controls, wherever they sit relative to the control that failed, and for a
+chunked transfer the seam carries the first chunk's identifiers to every later
+failure. A string that never framed to its terminator names nothing and is
+therefore not answered.
+
+[[crates/scribe-server/src/ipc_server.rs#publish_image_commit]] commits canonical
+image mutations and then plans replies from the result, both while ingress
+still holds the image lock.
 [[crates/scribe-server/src/ipc_server.rs#process_pty_chunk]] releases the lock,
 then writes those replies before draining the terminal metadata queue. A Kitty
 result still precedes a following DA1 reply, while a blocked PTY writer cannot
@@ -795,7 +897,7 @@ viewer to latch the session, which the environment cannot know at spawn.
 
 Typed image records reach the attached sinks that can render them and no others, so one incapable connection cannot suppress or corrupt a capable viewer's convergence.
 
-[[crates/scribe-server/src/ipc_server.rs#AttachedSinks#fan_out_images]] walks the
+[[crates/scribe-server/src/ipc_server/output.rs#AttachedSinks#fan_out_images]] walks the
 per-session sink set and skips any sink whose `Hello` capability does not support
 the session's latched subset. Each connection's advertised capability lives on
 its lock-free output-queue handle rather than behind the connection mutex,
@@ -830,6 +932,16 @@ advertising, PTY replies, and fan-out at once, including for a session nobody is
 watching. Re-enabling restores nothing: a capable viewer must latch again, so an
 application is never told images came back without a renderer behind them.
 
+A connection keeps what its renderer advertised in `Hello`, and the switch is
+applied each time that capability is read
+([[crates/scribe-server/src/ipc_server.rs#record_image_capabilities]]). So a
+client that connected while the switch was off, as every client does while the
+server is on its config fallback, is told an empty subset in `Welcome` but
+latches on its next attach or create once the switch is on. Recording the
+emptied subset at `Hello` instead left images off in every open window until
+the client reconnected. A session attached throughout still waits for its next
+attach, as the paragraph above says.
+
 Retained bytes belong to each session's PTY reader, which owns the image seam
 alone. [[crates/scribe-server/src/ipc_server.rs#release_images_if_disabled]]
 runs on the reader when the reload broadcast wakes it and calls
@@ -840,6 +952,26 @@ performs the same canonical reset a hard terminal reset performs, so no
 committed scene survives to be replayed to a later viewer. The seam skips a
 session holding nothing, so the reload costs one predicate per text-only
 session, and a second release is a no-op.
+
+The switch and the latch gate the work itself, not only what is shown for it.
+[[crates/scribe-server/src/ipc_server.rs#process_pty_chunk]] reads the
+session's capability once per read, before ingress, and hands that one
+snapshot both to
+[[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#process_bytes_with_policy]]
+and to publication, so a read is never decoded under one answer and published
+under another. While the capability is off — the master switch is off, or no
+capable viewer has latched yet — the framer still runs, which keeps byte
+offsets and the split between text and control strings exact, but no image
+string reaches the decode scheduler, a decoder, or a retention slot. Each one
+becomes a payload-free `policy_disabled` failure boundary that owes no reply.
+
+A Kitty transfer accepted before the capability went away is released at the
+next Kitty command, without waiting for the reload wake. A transfer whose first
+chunk arrived while the capability was off has nothing to continue, so its
+remaining chunks are dropped as `policy_disabled` through its final chunk, even
+when a viewer latches part-way through, instead of defining an image from part
+of its data — see
+[[terminal-images#Terminal Images#Incomplete Transfer Retirement]].
 
 Text is never part of this. The release opens a retirement boundary whose raw
 outputs are the same bytes the terminal already showed, and the grid, its
@@ -946,11 +1078,11 @@ scene it can never complete.
 
 A capable sink needs a full scene when it attaches or loses image updates. A text replay alone cannot reconstruct pixels.
 
-[[crates/scribe-server/src/ipc_server.rs#AttachedSinks#fan_out_images]] stops sending deltas when the queue refuses an image record. A different pane can also trigger overflow after a record was accepted. [[crates/scribe-server/src/ipc_server.rs#drop_pty_backlog]] records those losses by session in `dirty_images` on the affected connection. A replacement scene queued before repair clears that entry.
+[[crates/scribe-server/src/ipc_server/output.rs#AttachedSinks#fan_out_images]] stops sending deltas when the queue refuses an image record. A different pane can also trigger overflow after a record was accepted. [[crates/scribe-server/src/ipc_server/output.rs#drop_pty_backlog]] records those losses by session in `dirty_images` on the affected connection. A replacement scene queued before repair clears that entry.
 
 [[crates/scribe-server/src/ipc_server.rs#drain_image_replay_debt]] runs after attach and after an overflow repair releases buffered output. This also repairs an idle pane without waiting for another PTY read. The committed-read path can deliver the scene sooner. Sessions without enabled image sharing skip the drain.
 
-[[crates/scribe-server/src/ipc_server.rs#AttachedSinks#fan_out_image_replay]]
+[[crates/scribe-server/src/ipc_server/output.rs#AttachedSinks#fan_out_image_replay]]
 delivers one planned burst to every sink that owes one and clears their debt
 together. Replay records are non-droppable only after the complete burst is
 chosen: the server first checks the plan against each sink's remaining Keep
@@ -1000,13 +1132,17 @@ of growing without bound or applying part of a stream it can no longer order.
 
 A zero-downtime upgrade pauses PTY reads mid-stream, so the successor inherits three things or the application notices: the committed scene, the prefix of a control string that has not terminated, and any chunked transfer still accumulating.
 
+The pause is the bounded reader park described in [[server#Server#Handoff#Reader Pause]]. The crash-recovery dump reuses the same export with its readers live, serialized against them only by the seam lock.
+
 [[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#export_handoff]]
 captures all three. The scene travels as the same bounded burst
-[[crates/scribe-server/src/terminal_image_replay.rs#plan_replay|the replay
-planner]] builds for a late attacher, so there is exactly one way to stage a
+[[crates/scribe-server/src/terminal_image_replay.rs#plan_replay|the replay planner]]
+builds for a late attacher, so there is exactly one way to stage a
 scene rather than a second handoff-only format, and the max-scene chunk ceiling
-is inherited for free. Reads are already paused when this runs, so no decode is
-in flight: quiescence is the pause, not a separate barrier.
+is inherited for free. On the handoff path the session's reader is parked
+between chunks before this runs, so no decode is in flight: quiescence is the
+pause, not a separate barrier. A reader that could not park inside the bound is
+exported under the seam lock as whatever its last committed chunk left.
 
 [[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#restore_handoff]]
 validates and reassembles the whole burst before any field on the session
@@ -1014,6 +1150,14 @@ moves. A burst whose `Begin` counts disagree with its records, whose chunks are
 non-contiguous, or that places an image it never carried is refused outright —
 the successor keeps an empty session rather than a half-restored one, because a
 partial scene is worse than no scene.
+
+A valid burst can still carry a server-assigned definition with no placement,
+because a predecessor from before
+[[terminal-images#Terminal Images#Transactional Image Mutations]] freed such
+images never released them. The restore drops those definitions and their
+pixels instead of installing them: nothing could release them afterwards, and a
+pane whose ledger they had already filled would stay unable to show an image
+across the upgrade.
 
 ### Paused framing
 
@@ -1030,22 +1174,22 @@ that started in Ground would print the remainder of a half-sent APC or DCS as
 visible text.
 
 Chunk accumulation has the opposite problem — it spans many *complete* commands,
-so no raw prefix survives at all. [[crates/scribe-common/src/kitty_decode.rs#KittyTransfer#export]]
+so no raw prefix survives at all. [[crates/scribe-server/src/kitty_decode.rs#KittyTransfer#export]]
 therefore carries the normalized bytes plus the counters that bound what may
 still follow, and never the base64 text those chunks arrived as.
 
 ### Live upgrade wiring
 
-The canonical scene is mutated only by the PTY reader, but the handoff runs on the shutdown path with every reader parked on a `read()` that will never answer, so the seam hangs off the registry entry instead of the reader task.
+The canonical scene is mutated only by the PTY reader, but the handoff exports it from the main task while the readers are parked, so the seam hangs off the registry entry instead of the reader task.
 
 [[crates/scribe-server/src/ipc_server.rs#SessionImageState]] is that shared
 handle: one tokio-mutexed seam owned by the reader and reachable from
 `LiveSession`. [[crates/scribe-server/src/ipc_server.rs#serialize_live_for_handoff]]
 opens one [[crates/scribe-server/src/terminal_image_handoff.rs#HandoffImageExport]]
 per payload and exports every session through it, so the shared image-byte
-ceiling is charged across the whole payload rather than per session. Reads are
-already paused when this runs, so the lock is uncontended and the scene it
-reads is whatever the last read committed.
+ceiling is charged across the whole payload rather than per session. The
+handoff has parked the readers by then, so the lock is uncontended and the
+scene it reads is whatever the last read committed.
 
 Restore happens before the successor's reader consumes a byte:
 [[crates/scribe-server/src/session_manager.rs#ManagedSession]] carries the
@@ -1063,8 +1207,8 @@ produces.
 together, while one session may legitimately retain 128 MiB of canonical
 pixels. [[crates/scribe-server/src/terminal_image_handoff.rs#HandoffImageExport]]
 charges each session's scene against
-[[crates/scribe-server/src/terminal_image_handoff.rs#MAX_HANDOFF_IMAGE_BYTES|a
-128 MiB image ceiling]] shared across the payload.
+[[crates/scribe-server/src/terminal_image_handoff.rs#MAX_HANDOFF_IMAGE_BYTES|a 128 MiB image ceiling]]
+shared across the payload.
 
 A scene that does not fit is exported *empty*, never truncated, and the session
 still carries its generation, output cursor, and framing. That session shows no
@@ -1105,6 +1249,37 @@ Kitty maps unsupported/malformed to `ENOSYS`/`EINVAL`, bounds to
 `EIO`, and missing image to `ENOENT`, subject to quiet mode. Diagnostics carry
 only protocol/action, safe dimensions/counts, and limit name; applications own
 text fallback.
+
+[[crates/scribe-server/src/terminal_image_sharing.rs#kitty_status]] is that
+table as one exhaustive match over the nineteen categories, so a new category
+does not compile until its status is chosen. Where the contract offers two
+codes for a row, each category takes the one that names it:
+
+| Category | Kitty status |
+| --- | --- |
+| `unsupported_protocol`, `unsupported_action`, `unsupported_transport` | `ENOSYS` |
+| `malformed_framing`, `malformed_control`, `malformed_payload`, `truncated_sequence`, `chunk_mismatch` | `EINVAL` |
+| `invalid_dimensions` | `E2BIG` |
+| `quota_exceeded`, `work_budget_exceeded` | `ENOSPC` |
+| `decode_deadline_exceeded` | `ETIMEDOUT` |
+| `decode_cancelled` | `ECANCELED` |
+| `decode_failed` | `EIO` |
+| `image_not_found` | `ENOENT` |
+| `policy_disabled`, `capability_mismatch`, `renderer_unavailable`, `evicted` | no reply |
+
+`invalid_dimensions` means dimensions that were given and cannot be accepted.
+A raw transmit that omits `s=` or `v=` altogether — which is what a
+continuation chunk with no transfer in flight looks like — has a malformed
+control set and answers `EINVAL`.
+
+The status is chosen from the category itself, never from the framer's coarser
+vocabulary. A failure boundary carries both: the
+[[crates/scribe-pty/src/graphics_framing.rs#GraphicsFailure]] record with one
+of the framer's eight categories, which logs and probe evidence keep using, and
+the exact category the seam knew when it raised the failure. Several categories
+share one framing category — a deadline, a cancellation and a full queue are
+all `QuotaExceeded` there — so answering from the framing category told an
+application `ENOSPC` for a timeout and `EINVAL` for a decode error.
 
 ## Compatibility Corpus
 
@@ -1326,12 +1501,18 @@ than independently approximating the frozen interval.
 
 Kitty direct payloads become canonical RGBA only after exact chunk, base64, transport, compression, dimension, and format validation.
 
-[[crates/scribe-common/src/kitty_decode.rs#KittyTransfer]] rejects every
+[[crates/scribe-server/src/kitty_decode.rs#KittyTransfer]] rejects every
 indirect transport before allocation, caps each 4096-byte chunk and cumulative
 chunk/encoded/decoded counts, requires exact RFC 4648 padding boundaries, and
 drops encoded bytes after each chunk. Optional RFC 1950 data uses low-level
 `flate2 1.1.9` with 4096-byte caller storage, counter-derived input/output work,
 projected-output checks, fallible growth, and no trailing compressed bytes.
+
+The normalizer is a module of the server crate, next to the seam that is its
+only caller. It needs both the shared decode budget and the PNG fork, and the
+fork itself depends on the budget crate, so it cannot live there; keeping it
+out of `scribe-common` keeps `flate2`, `base64`, and the PNG fork out of the
+CLI and hook-helper builds.
 
 Raw `f=24` and `f=32` require exact checked `s*v*channels` length before the
 canonical allocation; RGB conversion writes opaque alpha. `f=100` accepts only

@@ -1,5 +1,8 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 300
+# e2e-env: SCRIBE_SHARED_PANE=1
+# e2e-env: SCRIBE_SHARE_TAP=1
 # Scripted + visual E2E: the mouse wheel and xterm mouse reporting in the
 # running GPUI client.
 #
@@ -26,6 +29,8 @@
 # Requires the shared-pane rig plus the wire tap:
 #   just e2e-visual-mouse-reporting
 set -e
+
+. /tests/visual/lib.bash
 
 RECORD="${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
@@ -67,13 +72,6 @@ fail() {
     exit 1
 }
 
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
-
 focus() {
     local wid
     wid=$(find_window)
@@ -99,22 +97,10 @@ capture() {
         -crop "${WIN_W}x${WIN_H}+${WIN_X}+${WIN_Y}" +repage "$1"
 }
 
-window_ink() {
-    local value
-    value=$(convert "$1" \
-        -gravity North -crop "${WIN_W}x$(( WIN_H - STATUS_BAR_INSET_PX ))+0+0" +repage \
-        -colorspace Gray -threshold 35% -format "%[fx:mean*w*h]" info:)
-    printf '%s' "${value%.*}"
-}
-
 window_diff() {
     local value
     value=$(compare -metric AE "$1" "$2" null: 2>&1 || true)
     printf '%s' "${value%%.*}"
-}
-
-count_log() {
-    grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true
 }
 
 wire_key_input_count() {
@@ -124,33 +110,13 @@ wire_key_input_count() {
 set_focus_follows_mouse() {
     local value="$1" baseline
     baseline=$(count_log "config hot-reloaded")
-    printf '[terminal]\nfocus_follows_mouse = %s\n' "$value" >"$CONFIG_FILE"
+    # Keep the shared-pane rig's sharing mode: under the default one this
+    # client is not the window's controller, and the server refuses its split.
+    printf '[terminal]\nfocus_follows_mouse = %s\n\n[remote]\nsharing_mode = "free_for_all"\n' \
+        "$value" >"$CONFIG_FILE"
     wait_for_log_growth "config hot-reloaded" "$baseline" \
         || fail "FAIL: focus_follows_mouse=$value did not hot-reload"
     sleep 0.3
-}
-
-# Wait until the client log holds more copies of a pattern than `baseline`.
-wait_for_log_growth() {
-    local pattern="$1" baseline="$2" timeout_secs="${3:-15}" now started
-    started=$(date +%s)
-    while true; do
-        now=$(count_log "$pattern")
-        if [ "$now" -gt "$baseline" ]; then
-            return 0
-        fi
-        if [ $(( "$(date +%s)" - started )) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
-}
-
-# The most recent client log line containing $1, with the tracing formatter's
-# ANSI colour codes stripped — they sit between the field name and its value
-# (`rows\e[0m=\e[0m3`), so an unstripped line matches no `field=value` test.
-last_log_line() {
-    grep -F "$1" "$CLIENT_LOG" 2>/dev/null | tail -1 | sed -e 's/\x1b\[[0-9;]*m//g'
 }
 
 # Move the pointer into the terminal grid. $1/$2 are offsets from the window
@@ -174,14 +140,16 @@ send_key() {
 
 # Find and click a pane's painted 30px jump control. `$1` is the pane's right
 # edge relative to the client window, so this also covers the left side of a
-# split without a hard-coded status-bar or decoration offset.
+# split without a hard-coded status-bar or decoration offset. The band searched
+# is terminal-viewport.sh's: the whole control must lie inside it, and a crop as
+# tight as the control cuts the edge off a correctly painted one.
 point_at_jump_control() {
     local pane_right="$1" x y w h
     local -a controls
     capture /output/mouse-jump-target.png
     mapfile -t controls < <(convert /output/mouse-jump-target.png \
-    -crop "60x60+$(( pane_right - 80 ))+$(( WIN_H - 110 ))" +repage \
-    -fuzz 3% -transparent '#0e0e10' -alpha extract -threshold 0 \
+    -crop "80x110+$(( pane_right - 100 ))+$(( WIN_H - 150 ))" +repage \
+    -fuzz 3% -transparent '#0e0e10' -alpha extract -threshold 0 -colorspace Gray \
     -define connected-components:verbose=true -connected-components 8 null: 2>&1 \
         | awk '$NF != "gray(0)" {
             geometry = $2
@@ -189,12 +157,12 @@ point_at_jump_control() {
             split(geometry, part)
             if (part[1] >= 28 && part[1] <= 32 && part[2] >= 28 && part[2] <= 32)
                 print part[3], part[4], part[1], part[2]
-        }' | sort -k3nr -k4nr | head -1)
+        }')
     [ "${#controls[@]}" -eq 1 ] \
         || fail "FAIL: expected one 30px jump control, found ${#controls[@]} (${controls[*]:-none})"
     read -r x y w h <<<"${controls[0]}"
-    JUMP_CROP_X=$(( pane_right - 80 + x ))
-    JUMP_CROP_Y=$(( WIN_H - 110 + y ))
+    JUMP_CROP_X=$(( pane_right - 100 + x ))
+    JUMP_CROP_Y=$(( WIN_H - 150 + y ))
     JUMP_CROP_W="$w"
     JUMP_CROP_H="$h"
     point_at "$(( JUMP_CROP_X + w / 2 ))" "$(( JUMP_CROP_Y + h / 2 ))"
@@ -790,14 +758,17 @@ echo "PHASE 12 PASS: hover focus and wheel routing left OS activation unchanged 
 # dragging across the split must keep that pane focused until release.
 #
 # `ctrl+shift+\` splits side by side (`direction=Horizontal`), so the unfocused
-# original is the left half and its overlay scrollbar hugs the inside of the
-# divider: the hit zone is three thumb-widths wide, and nine pixels left of the
-# window's centre line clears the divider's own 4 px band while staying in it.
-#
+# original is the left half. Its grid ends 14px short of the window's centre
+# line (half the 6px pane gap, the card's hairline and its 10px padding), and
+# the overlay scrollbar's hit zone is the three thumb-widths inside that edge.
+# The press is on the track, so the scroll it makes proves it hit the scrollbar.
 point_at $(( WIN_W * 5 / 6 )) $(( WIN_H * 3 / 5 ))
-point_at $(( WIN_W / 2 - 9 )) $(( WIN_H * 2 / 5 ))
+point_at $(( WIN_W / 2 - 20 )) $(( WIN_H * 2 / 5 ))
 BASE_FOCUS=$(count_log "focused pane moved")
+BASE_SCROLL=$(count_log "scrollbar moved the viewport")
 xdotool mousedown 1
+wait_for_log_growth "scrollbar moved the viewport" "$BASE_SCROLL" \
+    || fail "PHASE 13 FAIL: the press never reached the scrollbar"
 xdotool mousemove --sync $(( WIN_X + WIN_W * 5 / 6 )) $(( WIN_Y + WIN_H * 3 / 5 ))
 sleep 0.6
 [ "$(count_log "focused pane moved")" -eq "$BASE_FOCUS" ] \

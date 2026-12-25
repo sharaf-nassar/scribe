@@ -1,5 +1,8 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 180
+# e2e-env: SCRIBE_UPDATE_API_URL=http://127.0.0.1:8099/releases/latest
+# e2e-config: update-config.toml
 # Visual + scripted E2E: the terminal window learns about an available update
 # from a real server, offers it in the centred status-bar CTA, and sends
 # `ClientMessage::TriggerUpdate` when the user confirms — after which the

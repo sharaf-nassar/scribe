@@ -1,4 +1,5 @@
 #!/bin/bash
+# e2e-timeout: 120
 # @lat: [[test#Visual E2E Tests#Geometry capture survives a resize]]
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
 # Probe: does the persisted geometry record hold the window's ROOT position?
@@ -22,6 +23,8 @@
 #
 # Requires: visual container; xdotool, python3.
 set -e
+
+. /tests/visual/lib.bash
 
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 STATE_DIR="${XDG_STATE_HOME:?the entrypoint must export XDG_STATE_HOME}/scribe"
@@ -47,15 +50,6 @@ list_windows() {
         || xdotool search --onlyvisible --name '[Ss]cribe' 2>/dev/null || true
 }
 find_window() { list_windows | tail -1; }
-
-focus() {
-    local wid
-    wid=$(find_window)
-    [ -n "$wid" ] || fail "no Scribe window found"
-    xdotool windowactivate --sync "$wid" 2>/dev/null \
-        || xdotool windowfocus --sync "$wid" 2>/dev/null || true
-    sleep 0.8
-}
 
 # Root-relative position and size of the live window, per xdotool (which
 # resolves through TranslateCoordinates, so it is always root-relative).

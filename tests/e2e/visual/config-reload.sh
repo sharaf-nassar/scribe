@@ -80,8 +80,30 @@ WID=$(xdotool search --name '^Scribe$' | head -1)
 xdotool windowfocus --sync "$WID"
 xdotool type --clearmodifiers --delay 2 'printf "\033[2J\033[H0123456789 0123456789\nMMMMMMMMMM iiiiiiiiii\n\033[1mBOLD       BOLD\033[0m\n\033[3mITALIC     ITALIC\033[0m\n"'
 xdotool key --clearmodifiers Return
-sleep 0.8
-import -window "$WID" /output/03-bundled-font.png
+# `xdotool type` returns once the keys are queued, not once the shell has run
+# the command. On a busy host a fixed 0.8 s was not always enough: the picture
+# was taken of the prompt with the command half typed, and the comparison
+# further down failed against the finished screen. The command clears the
+# screen and prints four rows, so the third row has ink only after it has run;
+# the picture is taken once that row is there and the rows have stopped
+# changing.
+wait_for_fixture() {
+    local shot="$1" band previous="" current
+    for _ in $(seq 1 60); do
+        import -window "$WID" "$shot"
+        band=$(convert "$shot" -crop 350x16+8+92 +repage -colorspace Gray -threshold 50% \
+            -format '%[fx:mean*w*h]' info:)
+        current=$(convert "$shot" -crop 350x72+8+40 +repage rgb:- | md5sum)
+        if [ "${band%.*}" -ge 20 ] && [ "$current" = "$previous" ]; then
+            return 0
+        fi
+        previous=$current
+        sleep 0.25
+    done
+    return 1
+}
+wait_for_fixture /output/03-bundled-font.png \
+    || { echo "FAIL: the font fixture never finished painting"; exit 1; }
 # Skip chrome and the shell cursor. This captures only the four fixture rows.
 convert /output/03-bundled-font.png -crop 350x72+8+40 +repage /output/bundled-font-grid.png
 INK=$(convert /output/bundled-font-grid.png -colorspace Gray -threshold 50% -format '%[fx:mean*w*h]' info:)

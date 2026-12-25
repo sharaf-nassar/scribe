@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -15,6 +17,31 @@ use tracing::{debug, warn};
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How long one `git` invocation may run. Every call made here is a local
+/// read that takes milliseconds; one that takes this long is stuck, typically
+/// on a stalled network or FUSE mount, and whoever waits on it gets an error
+/// back instead of a thread that never returns.
+const GIT_DEADLINE: Duration = Duration::from_secs(10);
+/// How long a command killed at its deadline is given to actually end before
+/// its caller stops waiting for it. A kill normally takes effect at once.
+const KILL_GRACE: Duration = Duration::from_millis(500);
+/// How long stopping the watcher waits for its worker. An idle worker ends at
+/// once; one inside `git` ends when that call does.
+const WORKER_STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// How long the worker waits before it takes a repository's baseline again,
+/// given how many attempts have failed so far; `None` once it gives up and
+/// the repository is released. The first failure is usually a registration
+/// that ran out of time on a cold cache, which the next attempt does not.
+fn baseline_retry_delay(failures: u32) -> Option<Duration> {
+    match failures {
+        0 => Some(Duration::ZERO),
+        1 => Some(Duration::from_secs(1)),
+        2 => Some(Duration::from_secs(5)),
+        3 => Some(Duration::from_secs(30)),
+        _ => None,
+    }
+}
 
 /// The configured remote whose tracking ref moved to a local branch tip.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,6 +70,8 @@ pub enum GitRefWatchError {
     },
     #[error("git {operation} failed in {cwd}: {stderr}")]
     GitFailed { operation: &'static str, cwd: PathBuf, stderr: Box<str> },
+    #[error("git {operation} in {cwd} was stopped after {} s without finishing", limit.as_secs())]
+    GitTimedOut { operation: &'static str, cwd: PathBuf, limit: Duration },
     #[error("git {operation} returned non-UTF-8 output")]
     GitEncoding {
         operation: &'static str,
@@ -332,8 +361,19 @@ fn watch_paths(repository: &Repository, native: bool) -> Vec<(PathBuf, Recursive
 }
 
 enum WorkerEvent {
-    Changed { repository: PathBuf, paths: Vec<PathBuf> },
-    Fallback { repository: PathBuf, reason: String },
+    Changed {
+        repository: PathBuf,
+        paths: Vec<PathBuf>,
+    },
+    /// A registration could not take this repository's baseline; the worker
+    /// is to take it.
+    Baseline {
+        repository: PathBuf,
+    },
+    Fallback {
+        repository: PathBuf,
+        reason: String,
+    },
     Stop,
 }
 
@@ -465,14 +505,33 @@ fn add_paths<W: notify::Watcher>(
 
 struct WatchedRepository {
     repository: Repository,
-    snapshot: LogicalSnapshot,
+    /// The refs as of the last look. `None` from registration until the
+    /// baseline, which is taken with the repository map released, is in.
+    snapshot: Option<LogicalSnapshot>,
+    /// How many times the baseline could not be taken. Zero with no snapshot
+    /// means the registration that entered the repository is still taking
+    /// it; above zero, the worker is retrying it.
+    baseline_failures: u32,
     backend: WatchBackend,
+    /// Tells this registration from an earlier one of the same repository, so
+    /// a snapshot taken for one is never installed into the other.
+    registration: u64,
+}
+
+/// What a rescan snapshots once the repository map is released.
+struct RescanPlan {
+    repository: Repository,
+    registration: u64,
 }
 
 impl WatchedRepository {
-    fn new(
+    /// Install the watches for a repository seen for the first time. The
+    /// baseline follows in [`GitRefWatcher::install_baseline`]: watches first,
+    /// baseline second, so registration has no blind spot.
+    fn register(
         repository: Repository,
         worker: &std::sync::mpsc::Sender<WorkerEvent>,
+        registration: u64,
     ) -> Result<Self, GitRefWatchError> {
         let backend = match WatchBackend::native(&repository, worker) {
             Ok(backend) => backend,
@@ -481,9 +540,7 @@ impl WatchedRepository {
                 WatchBackend::poll(&repository, worker)?
             }
         };
-        // Install watches before taking the baseline so registration has no blind spot.
-        let snapshot = logical_snapshot(&repository)?;
-        Ok(Self { repository, snapshot, backend })
+        Ok(Self { repository, snapshot: None, baseline_failures: 0, backend, registration })
     }
 
     fn retain_roots(&mut self, roots: &BTreeSet<PathBuf>) -> bool {
@@ -536,57 +593,202 @@ impl WatchedRepository {
         Ok(())
     }
 
-    fn rescan(
+    /// First half of a rescan, under the repository map: make sure every path
+    /// is watched and say what to snapshot. `None` while a registration is
+    /// still taking the baseline; the change is looked at again once it is in.
+    /// A baseline that registration failed to take is the worker's to retry,
+    /// and is planned like any rescan.
+    fn begin_rescan(
         &mut self,
         worker: &std::sync::mpsc::Sender<WorkerEvent>,
-        changed_paths: Option<&BTreeSet<PathBuf>>,
-    ) -> Result<Vec<PushDetected>, GitRefWatchError> {
+    ) -> Result<Option<RescanPlan>, GitRefWatchError> {
+        if self.snapshot.is_none() && self.baseline_failures == 0 {
+            return Ok(None);
+        }
         self.ensure_paths(worker)?;
-        let next = logical_snapshot(&self.repository)?;
-        let events = detect_pushes(&self.repository, &self.snapshot, &next, changed_paths);
-        self.snapshot = next;
-        Ok(events)
+        Ok(Some(RescanPlan {
+            repository: self.repository.clone(),
+            registration: self.registration,
+        }))
+    }
+
+    /// Second half, under the repository map again: report what moved between
+    /// the last look and `next`, and keep `next` as the last look. When `next`
+    /// is the baseline, taken late by the worker, it is compared with itself:
+    /// the refs touched since the watches went in are what it reports, as for
+    /// a change made while a registration was taking the baseline.
+    fn finish_rescan(
+        &mut self,
+        next: LogicalSnapshot,
+        changed_paths: Option<&BTreeSet<PathBuf>>,
+    ) -> Vec<PushDetected> {
+        let before = self.snapshot.as_ref().unwrap_or(&next);
+        let events = detect_pushes(&self.repository, before, &next, changed_paths);
+        self.snapshot = Some(next);
+        self.baseline_failures = 0;
+        events
+    }
+
+    /// A snapshot could not be taken. For a repository that has a baseline
+    /// that is the end of this rescan. For one that does not, the failure is
+    /// counted and the answer is when to try again, or to give up.
+    fn snapshot_failed(&mut self) -> FailedSnapshot {
+        if self.snapshot.is_some() {
+            return FailedSnapshot::OfAWatchedRepository;
+        }
+        self.baseline_failures = self.baseline_failures.saturating_add(1);
+        baseline_retry_delay(self.baseline_failures)
+            .map_or(FailedSnapshot::LastBaselineAttempt, FailedSnapshot::RetryBaseline)
+    }
+}
+
+/// What a snapshot that could not be taken means for its repository.
+enum FailedSnapshot {
+    /// The repository has a baseline; one rescan is lost.
+    OfAWatchedRepository,
+    /// It has none yet: try again after this long.
+    RetryBaseline(Duration),
+    /// It has none and never got one.
+    LastBaselineAttempt,
+}
+
+/// What one due rescan came to.
+enum Rescan {
+    Events(Vec<PushDetected>),
+    /// Not answerable yet: the repository's baseline is still being taken, or
+    /// it was registered afresh while Git ran. Looked at again shortly.
+    Later,
+    /// The repository has no baseline yet and taking it failed again. Tried
+    /// once more after this long.
+    RetryBaseline(Duration),
+    Unregistered,
+}
+
+/// Rescan `key`, holding the repository map only before and after Git runs:
+/// a registration, the sweep and a stop must never queue behind a `git`
+/// subprocess.
+fn rescan(
+    repositories: &RepositoryMap,
+    worker: &std::sync::mpsc::Sender<WorkerEvent>,
+    key: &Path,
+    changed_paths: Option<&BTreeSet<PathBuf>>,
+) -> Result<Rescan, GitRefWatchError> {
+    let plan = match lock_repositories(repositories).get_mut(key) {
+        Some(watched) => watched.begin_rescan(worker)?,
+        None => return Ok(Rescan::Unregistered),
+    };
+    let Some(plan) = plan else {
+        return Ok(Rescan::Later);
+    };
+    let snapshot = logical_snapshot(&plan.repository);
+    let mut repositories = lock_repositories(repositories);
+    let entered = repositories.contains_key(key);
+    let Some(watched) =
+        repositories.get_mut(key).filter(|entry| entry.registration == plan.registration)
+    else {
+        // Released, or released and registered again, while Git ran. A new
+        // registration has its own baseline, which this snapshot may predate.
+        return match snapshot {
+            Err(error) => Err(error),
+            Ok(_) if entered => Ok(Rescan::Later),
+            Ok(_) => Ok(Rescan::Unregistered),
+        };
+    };
+    let error = match snapshot {
+        Ok(next) => return Ok(Rescan::Events(watched.finish_rescan(next, changed_paths))),
+        Err(error) => error,
+    };
+    match watched.snapshot_failed() {
+        FailedSnapshot::RetryBaseline(delay) => Ok(Rescan::RetryBaseline(delay)),
+        // No baseline after every retry: release it, as a registration that
+        // fails outright does. The next session there registers anew.
+        FailedSnapshot::LastBaselineAttempt => {
+            repositories.remove(key);
+            Err(error)
+        }
+        FailedSnapshot::OfAWatchedRepository => Err(error),
     }
 }
 
 type RepositoryMap = Arc<Mutex<HashMap<PathBuf, WatchedRepository>>>;
 
 /// Owns Git ref-state watchers. Construction is absent when the feature is off.
+///
+/// The repository map is held for bookkeeping only, never across a `git`
+/// subprocess: discovery, the baseline and every rescan snapshot run with it
+/// released.
 pub struct GitRefWatcher {
     repositories: RepositoryMap,
+    registrations: AtomicU64,
     worker_tx: std::sync::mpsc::Sender<WorkerEvent>,
     worker: Option<JoinHandle<()>>,
+    /// Disconnects when the worker thread ends, however it ends. Behind a
+    /// mutex only because a receiver cannot be shared between threads.
+    worker_done: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+/// What entering a discovered repository into the map found.
+enum Registered {
+    /// Already watched; `grew` says whether this added a worktree.
+    Known { grew: bool },
+    /// Newly entered, watches installed, baseline still to be taken.
+    New(PendingBaseline),
+}
+
+/// A repository entered into the map whose baseline snapshot is outstanding.
+struct PendingBaseline {
+    repository: Repository,
+    registration: u64,
 }
 
 pub type PushEventReceiver = Receiver<PushDetected>;
 pub type StartedGitRefWatcher = (GitRefWatcher, PushEventReceiver);
 
 struct RunningGitRefWatcher {
-    watcher: GitRefWatcher,
+    /// Shared so a caller can clone it out and release `running` before it
+    /// runs Git or waits for the repository map.
+    watcher: Arc<GitRefWatcher>,
     events: Option<PushEventReceiver>,
 }
 
 /// Server-owned live enable/disable handle for Git ref watching.
+///
+/// `running` is only ever held for a field read or a swap, never across a
+/// `git` subprocess or the repository map, because async code asks
+/// [`is_running`](Self::is_running) and takes the event receiver on Tokio
+/// workers.
 // @lat: [[server#Sessions#Git Push Detection]]
 pub struct GitRefWatcherControl {
     running: Mutex<Option<RunningGitRefWatcher>>,
     changes: tokio::sync::watch::Sender<u64>,
+    /// A sweep is resolving session paths: see [`Self::retain_cwds`].
+    sweeping: AtomicBool,
 }
 
 impl GitRefWatcherControl {
     #[must_use]
     pub fn new(enabled: bool) -> Self {
         let (changes, _) = tokio::sync::watch::channel(0);
-        Self { running: Mutex::new(Self::start(enabled)), changes }
+        Self {
+            running: Mutex::new(Self::start(enabled)),
+            changes,
+            sweeping: AtomicBool::new(false),
+        }
     }
 
     /// Reconcile the live watcher with the setting and report whether it changed.
     pub fn set_enabled(&self, enabled: bool) -> bool {
-        let mut running = self.lock();
-        if enabled == running.is_some() {
-            return false;
-        }
-        *running = Self::start(enabled);
+        let previous = {
+            let mut running = self.lock();
+            if enabled == running.is_some() {
+                return false;
+            }
+            std::mem::replace(&mut *running, Self::start(enabled))
+        };
+        // Stopping a watcher waits for its worker, which may be inside a `git`
+        // subprocess, for at most `WORKER_STOP_GRACE`. That wait happens here,
+        // with `running` released.
+        drop(previous);
         self.changes.send_modify(|generation| *generation = generation.wrapping_add(1));
         true
     }
@@ -598,30 +800,31 @@ impl GitRefWatcherControl {
 
     /// Discover a session CWD only while the live setting is enabled.
     pub fn watch_cwd(&self, cwd: &Path) -> Result<bool, GitRefWatchError> {
-        self.lock().as_ref().map_or(Ok(false), |running| running.watcher.watch_cwd(cwd))
+        self.watcher().map_or(Ok(false), |watcher| watcher.watch_cwd(cwd))
     }
 
     /// Drop watches no longer covered by a session. Run on the blocking pool;
     /// this canonicalizes paths but never invokes Git.
+    ///
+    /// The paths are resolved before the repository map is taken. Resolving
+    /// one touches the filesystem, and on a mount that has stopped answering
+    /// it does not return; done under the map, that parked every registration
+    /// and rescan behind the sweep. A sweep that is still resolving when the
+    /// next one is due makes that one a no-op, so a dead mount parks one
+    /// blocking thread and not one more every half minute.
     pub fn retain_cwds(&self, cwds: &[PathBuf]) {
-        let running = self.lock();
-        let Some(running) = running.as_ref() else { return };
-        let mut repositories = lock_repositories(&running.watcher.repositories);
-        if repositories.is_empty() {
+        let Some(watcher) = self.watcher() else { return };
+        if lock_repositories(&watcher.repositories).is_empty() {
             return;
         }
-        let roots: BTreeSet<_> = repositories
-            .values()
-            .flat_map(|watched| watched.repository.worktrees.keys().map(PathBuf::as_path))
-            .collect();
-        let retained = cwds
-            .iter()
-            .filter_map(|cwd| cwd.canonicalize().ok())
-            .filter_map(|cwd| {
-                cwd.ancestors().find(|ancestor| roots.contains(*ancestor)).map(Path::to_path_buf)
-            })
-            .collect();
-        repositories.retain(|_, watched| watched.retain_roots(&retained));
+        if self.sweeping.swap(true, Ordering::Acquire) {
+            debug!("the previous git watch sweep is still resolving paths; skipping this one");
+            return;
+        }
+        let resolved: Vec<PathBuf> =
+            cwds.iter().filter_map(|cwd| cwd.canonicalize().ok()).collect();
+        self.sweeping.store(false, Ordering::Release);
+        watcher.retain_resolved(&resolved);
     }
 
     /// Transfer the internal push stream to its single server-side consumer.
@@ -638,7 +841,7 @@ impl GitRefWatcherControl {
     fn start(enabled: bool) -> Option<RunningGitRefWatcher> {
         match GitRefWatcher::start(enabled) {
             Ok(Some((watcher, events))) => {
-                Some(RunningGitRefWatcher { watcher, events: Some(events) })
+                Some(RunningGitRefWatcher { watcher: Arc::new(watcher), events: Some(events) })
             }
             Ok(None) => None,
             Err(error) => {
@@ -646,6 +849,13 @@ impl GitRefWatcherControl {
                 None
             }
         }
+    }
+
+    /// The live watcher, cloned out so `running` is released before the
+    /// caller runs Git or waits for the repository map. A watcher stopped in
+    /// the meantime is torn down once the last such caller lets go of it.
+    fn watcher(&self) -> Option<Arc<GitRefWatcher>> {
+        self.lock().as_ref().map(|running| Arc::clone(&running.watcher))
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<RunningGitRefWatcher>> {
@@ -664,13 +874,23 @@ impl GitRefWatcher {
         let (push_tx, push_rx) = tokio::sync::broadcast::channel(16);
         let worker_repositories = Arc::clone(&repositories);
         let worker_sender = worker_tx.clone();
+        let (ended, worker_done) = std::sync::mpsc::channel::<()>();
         let worker = std::thread::Builder::new()
             .name(String::from("scribe-git-ref-watcher"))
             .spawn(move || {
+                // Held to the end of the thread, so its drop is the signal.
+                let _ended = ended;
                 worker_loop(&worker_rx, &worker_sender, &worker_repositories, &push_tx);
             })
             .map_err(GitRefWatchError::WorkerSpawn)?;
-        Ok(Some((Self { repositories, worker_tx, worker: Some(worker) }, push_rx)))
+        let watcher = Self {
+            repositories,
+            registrations: AtomicU64::new(0),
+            worker_tx,
+            worker: Some(worker),
+            worker_done: Mutex::new(worker_done),
+        };
+        Ok(Some((watcher, push_rx)))
     }
 
     /// Discover and watch the repository containing a session CWD.
@@ -678,17 +898,84 @@ impl GitRefWatcher {
         let Some(repository) = Repository::discover(cwd)? else {
             return Ok(false);
         };
+        match self.register(repository)? {
+            Registered::Known { grew } => Ok(grew),
+            Registered::New(pending) => self.install_baseline(&pending).map(|()| true),
+        }
+    }
+
+    /// Keep only the repositories and worktrees that contain one of `cwds`,
+    /// which are already resolved: nothing here touches the filesystem the
+    /// sessions live on, so it is safe under the repository map.
+    fn retain_resolved(&self, cwds: &[PathBuf]) {
+        let mut repositories = lock_repositories(&self.repositories);
+        let roots: BTreeSet<_> = repositories
+            .values()
+            .flat_map(|watched| watched.repository.worktrees.keys().map(PathBuf::as_path))
+            .collect();
+        let retained = cwds
+            .iter()
+            .filter_map(|cwd| {
+                cwd.ancestors().find(|ancestor| roots.contains(*ancestor)).map(Path::to_path_buf)
+            })
+            .collect();
+        repositories.retain(|_, watched| watched.retain_roots(&retained));
+    }
+
+    /// Under the repository map, without Git: add the worktree to a repository
+    /// already watched, or install the watches for a new one and enter it with
+    /// its baseline outstanding. Entering it first is what keeps a ref change
+    /// made while the baseline is taken: the worker finds the repository,
+    /// sees the baseline is not in, and looks again once it is.
+    fn register(&self, repository: Repository) -> Result<Registered, GitRefWatchError> {
         let key = repository.common_dir.clone();
         let mut repositories = lock_repositories(&self.repositories);
         if let Some(watched) = repositories.get_mut(&key) {
             let count = watched.repository.worktrees.len();
             watched.repository.worktrees.extend(repository.worktrees);
             watched.ensure_paths(&self.worker_tx)?;
-            return Ok(count != watched.repository.worktrees.len());
+            return Ok(Registered::Known { grew: count != watched.repository.worktrees.len() });
         }
-        let watched = WatchedRepository::new(repository, &self.worker_tx)?;
+        let registration = self.registrations.fetch_add(1, Ordering::Relaxed);
+        let watched =
+            WatchedRepository::register(repository.clone(), &self.worker_tx, registration)?;
         repositories.insert(key, watched);
-        Ok(true)
+        Ok(Registered::New(PendingBaseline { repository, registration }))
+    }
+
+    /// With the repository map released: take the baseline of a repository
+    /// [`register`](Self::register) just entered, then install it.
+    ///
+    /// A baseline that cannot be taken does not remove the entry. Other
+    /// sessions in the same repository may have registered against it while
+    /// Git ran and been told it is watched; removing it left the repository
+    /// unwatched until one of them changed directory. The entry is handed to
+    /// the worker, which takes the baseline itself after a pause, a few times
+    /// before giving up ([`baseline_retry_delay`]). This caller is still told
+    /// of the failure.
+    fn install_baseline(&self, pending: &PendingBaseline) -> Result<(), GitRefWatchError> {
+        let baseline = logical_snapshot(&pending.repository);
+        let key = &pending.repository.common_dir;
+        let mut repositories = lock_repositories(&self.repositories);
+        // Released by the sweep, or released and registered again, while Git
+        // ran: then there is nothing of this registration left to finish.
+        let Some(watched) =
+            repositories.get_mut(key).filter(|entry| entry.registration == pending.registration)
+        else {
+            return baseline.map(|_| ());
+        };
+        match baseline {
+            Ok(snapshot) => {
+                watched.snapshot = Some(snapshot);
+                Ok(())
+            }
+            Err(error) => {
+                watched.baseline_failures = 1;
+                drop(repositories);
+                drop(self.worker_tx.send(WorkerEvent::Baseline { repository: key.clone() }));
+                Err(error)
+            }
+        }
     }
 }
 
@@ -696,12 +983,42 @@ impl Drop for GitRefWatcher {
     fn drop(&mut self) {
         lock_repositories(&self.repositories).clear();
         drop(self.worker_tx.send(WorkerEvent::Stop));
-        if let Some(worker) = self.worker.take()
-            && worker.join().is_err()
-        {
-            warn!("git ref watcher worker panicked during shutdown");
+        let Some(worker) = self.worker.take() else { return };
+        let done = self.worker_done.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match join_within(worker, done, WORKER_STOP_GRACE) {
+            WorkerStop::Ended => {}
+            WorkerStop::Panicked => warn!("git ref watcher worker panicked during shutdown"),
+            WorkerStop::LeftRunning => {
+                warn!("git ref watcher worker is still inside git; leaving it to finish alone");
+            }
         }
     }
+}
+
+/// How stopping a worker thread went.
+#[derive(Debug, PartialEq, Eq)]
+enum WorkerStop {
+    Ended,
+    Panicked,
+    /// It had not ended within the grace period and was let go. It holds
+    /// nothing the stop needs: the repository map is already empty, so what
+    /// it is doing comes to nothing, and it ends at its next look for work.
+    LeftRunning,
+}
+
+/// Join `worker` if it ends within `grace`, as `done` disconnecting says it
+/// has; otherwise leave it running. Stopping the watcher runs under a config
+/// reload, which must not wait on a worker inside a `git` that cannot be
+/// killed yet.
+fn join_within(
+    worker: JoinHandle<()>,
+    done: &std::sync::mpsc::Receiver<()>,
+    grace: Duration,
+) -> WorkerStop {
+    if matches!(done.recv_timeout(grace), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+        return WorkerStop::LeftRunning;
+    }
+    if worker.join().is_err() { WorkerStop::Panicked } else { WorkerStop::Ended }
 }
 
 fn lock_repositories(
@@ -738,6 +1055,13 @@ fn worker_loop(
                     changed_paths.extend(paths);
                 }
             }
+            Some(WorkerEvent::Baseline { repository }) => {
+                let retry = Instant::now() + baseline_retry_delay(1).unwrap_or(DEBOUNCE);
+                // Paths already gathered for it are kept: they are what the
+                // late baseline reports.
+                pending.entry(repository).or_insert_with(|| (retry, Some(BTreeSet::new()))).0 =
+                    retry;
+            }
             Some(WorkerEvent::Fallback { repository, reason }) => {
                 let mut repositories = lock_repositories(repositories);
                 let Some(watched) =
@@ -764,17 +1088,21 @@ fn worker_loop(
             .collect();
         for repository in due {
             let changed_paths = pending.remove(&repository).and_then(|(_, paths)| paths);
-            let result = lock_repositories(repositories)
-                .get_mut(&repository)
-                .map(|watched| watched.rescan(worker, changed_paths.as_ref()));
-            match result {
-                Some(Ok(events)) => {
+            match rescan(repositories, worker, &repository, changed_paths.as_ref()) {
+                Ok(Rescan::Events(events)) => {
                     send_push_events(pushes, events);
                 }
-                Some(Err(error)) => {
+                Ok(Rescan::Later) => {
+                    pending.insert(repository, (Instant::now() + DEBOUNCE, changed_paths));
+                }
+                Ok(Rescan::RetryBaseline(delay)) => {
+                    debug!(repository = %repository.display(), ?delay, "git ref baseline failed again; retrying");
+                    pending.insert(repository, (Instant::now() + delay, changed_paths));
+                }
+                Err(error) => {
                     warn!(repository = %repository.display(), %error, "git ref rescan failed");
                 }
-                None => {
+                Ok(Rescan::Unregistered) => {
                     debug!(repository = %repository.display(), "git ref event for unregistered repository");
                 }
             }
@@ -825,12 +1153,152 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    git_command()
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .output()
-        .map_err(|source| GitRefWatchError::GitSpawn { operation, cwd: cwd.to_path_buf(), source })
+    let mut command = git_command();
+    command.arg("-C").arg(cwd).args(args);
+    match output_within(command, GIT_DEADLINE) {
+        Ok(Some(output)) => Ok(output),
+        Ok(None) => Err(GitRefWatchError::GitTimedOut {
+            operation,
+            cwd: cwd.to_path_buf(),
+            limit: GIT_DEADLINE,
+        }),
+        Err(source) => {
+            Err(GitRefWatchError::GitSpawn { operation, cwd: cwd.to_path_buf(), source })
+        }
+    }
+}
+
+/// `Command::output` with a deadline: the command's output, or `None` when it
+/// was still running after `limit` and has been killed. The command runs in
+/// its own process group, so the kill also ends anything it started.
+fn output_within(mut command: Command, limit: Duration) -> std::io::Result<Option<Output>> {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command.spawn()?;
+    let collected = collect_output(&mut child, Instant::now() + limit);
+    if !matches!(collected, Ok(Some(_))) {
+        end_overdue(child, KILL_GRACE);
+    }
+    collected
+}
+
+/// Read both pipes to their end and then the exit status, giving up with
+/// `None` at `deadline`. The pipes are read on their own threads so that this
+/// one is free to keep the time, and a full pipe cannot wedge the command.
+fn collect_output(child: &mut Child, deadline: Instant) -> std::io::Result<Option<Output>> {
+    let stdout = read_pipe(child.stdout.take())?;
+    let stderr = read_pipe(child.stderr.take())?;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let Ok(stdout) = stdout.recv_timeout(remaining()) else {
+        return Ok(None);
+    };
+    let Ok(stderr) = stderr.recv_timeout(remaining()) else {
+        return Ok(None);
+    };
+    // Both pipes are closed, so the command is on its way out; its status
+    // follows within microseconds unless it closed them and kept running.
+    let mut pause = Duration::from_micros(100);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(pause);
+        pause = pause.saturating_mul(2).min(Duration::from_millis(20));
+    };
+    Ok(Some(Output { status, stdout: stdout?, stderr: stderr? }))
+}
+
+/// Read `pipe` to its end on a thread of its own and hand the bytes back
+/// through the returned channel.
+fn read_pipe<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let Some(mut pipe) = pipe else {
+        drop(sender.send(Ok(Vec::new())));
+        return Ok(receiver);
+    };
+    std::thread::Builder::new().name(String::from("scribe-git-output")).spawn(move || {
+        let mut bytes = Vec::new();
+        let read = pipe.read_to_end(&mut bytes).map(|_| bytes);
+        drop(sender.send(read));
+    })?;
+    Ok(receiver)
+}
+
+/// What ending an overdue command needs of it. The real one is a [`Child`];
+/// a test supplies one that cannot be killed.
+trait Overdue: Send + 'static {
+    /// Kill the command and everything in its process group.
+    fn kill_group(&mut self);
+    /// Whether it has not ended yet. Reaps it when it has.
+    fn still_running(&mut self) -> bool;
+    /// Block until it has ended, and reap it.
+    fn wait_for_end(&mut self);
+}
+
+impl Overdue for Child {
+    fn kill_group(&mut self) {
+        // Only while the child is unreaped is its id certain to still be its own.
+        #[cfg(unix)]
+        if matches!(self.try_wait(), Ok(None))
+            && let Ok(pid) = i32::try_from(self.id())
+            && let Err(error) = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(-pid),
+                nix::sys::signal::Signal::SIGKILL,
+            )
+        {
+            debug!(%error, "git process group was already gone");
+        }
+        drop(self.kill());
+    }
+
+    fn still_running(&mut self) -> bool {
+        matches!(self.try_wait(), Ok(None))
+    }
+
+    fn wait_for_end(&mut self) {
+        drop(self.wait());
+    }
+}
+
+/// End a command that ran out of time, without waiting on it for longer than
+/// `grace`.
+///
+/// A kill is not always immediate. A process blocked in a filesystem request
+/// the kernel cannot interrupt (a FUSE mount whose daemon has taken the
+/// request and stopped answering, which is what a dropped network does to
+/// sshfs) stays alive, unkillable, until that request is answered. Waiting
+/// for it here would turn the deadline back into no deadline at all, for the
+/// caller and for whatever is waiting on the caller. So after `grace` the
+/// command is handed to a thread of its own that waits for it to be reaped,
+/// however long that takes; the pipe readers end with it.
+fn end_overdue<C: Overdue>(mut command: C, grace: Duration) {
+    command.kill_group();
+    let deadline = Instant::now() + grace;
+    while command.still_running() {
+        if Instant::now() >= deadline {
+            hand_to_reaper(command);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Leave a killed command that has not ended to a thread that does nothing
+/// but wait for it.
+fn hand_to_reaper<C: Overdue>(mut command: C) {
+    let reaper = std::thread::Builder::new()
+        .name(String::from("scribe-git-reaper"))
+        .spawn(move || command.wait_for_end());
+    match reaper {
+        Ok(_detached) => warn!("git did not end when killed; a reaper thread waits for it"),
+        Err(error) => warn!(%error, "git did not end when killed and cannot be waited for"),
+    }
 }
 
 fn git_command() -> Command {
@@ -870,14 +1338,19 @@ mod tests {
     use std::ffi::OsStr;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use notify::event::AccessKind;
     use notify::{Event, EventKind, RecursiveMode};
 
+    use std::process::Command;
+
     use super::{
-        GitRefWatcher, GitRefWatcherControl, Repository, WorkerEvent, detect_pushes, git_command,
-        logical_snapshot, notify_handler, watch_paths,
+        DEBOUNCE, GIT_DEADLINE, GitRefWatcher, GitRefWatcherControl, Overdue, Registered,
+        Repository, RepositoryMap, Rescan, WatchedRepository, WorkerEvent, WorkerStop,
+        baseline_retry_delay, detect_pushes, end_overdue, git_command, join_within,
+        lock_repositories, logical_snapshot, notify_handler, output_within, watch_paths,
     };
 
     struct Fixture {
@@ -1008,10 +1481,17 @@ mod tests {
 
     #[test]
     fn a_touched_tracking_ref_identifies_its_remote_but_a_shared_tag_does_not() {
+        // The detector reports the push URL as Git resolves it, which applies
+        // the developer's own `url.<base>.insteadOf` rules. Those commonly
+        // rewrite github.com between SSH and HTTPS, so the URLs asserted on
+        // here live on a reserved host no such rule names.
+        const FETCH_URL: &str = "https://git.scribe-fixture.invalid/fork/example";
+        const PUSH_URL: &str = "git@git.scribe-fixture.invalid:fork/pushed.git";
+        const SECOND_PUSH_URL: &str = "git@git.scribe-fixture.invalid:other/repo";
         let fixture = Fixture::new();
         let work = &fixture.work;
-        run(work, ["remote", "add", "fork", "https://github.com/fork/example"]);
-        run(work, ["remote", "set-url", "--push", "fork", "git@github.com:fork/pushed.git"]);
+        run(work, ["remote", "add", "fork", FETCH_URL]);
+        run(work, ["remote", "set-url", "--push", "fork", PUSH_URL]);
         run(work, ["update-ref", "refs/remotes/fork/main", "HEAD"]);
         run(work, ["tag", "-a", "release", "-m", "release"]);
         let repo = Repository::discover(work).expect("discover").expect("repo");
@@ -1023,10 +1503,10 @@ mod tests {
         let events = detect_pushes(&repo, &snapshot, &snapshot, Some(&paths));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].remote_repository.remote_name, "fork");
-        assert_eq!(events[0].remote_repository.push_url, "git@github.com:fork/pushed.git");
+        assert_eq!(events[0].remote_repository.push_url, PUSH_URL);
         assert!(events[0].same_oid_generation);
 
-        run(work, ["remote", "set-url", "--add", "--push", "fork", "git@github.com:other/repo"]);
+        run(work, ["remote", "set-url", "--add", "--push", "fork", SECOND_PUSH_URL]);
         let ambiguous = logical_snapshot(&repo).expect("multiple push URLs");
         assert!(detect_pushes(&repo, &snapshot, &ambiguous, Some(&paths)).is_empty());
     }
@@ -1133,6 +1613,361 @@ mod tests {
         assert!(control.set_enabled(true));
         changes.changed().await.expect("enable notification");
         assert!(control.take_event_receiver().is_some());
+    }
+
+    /// Answer `ask` on its own thread, or `None` if it is still waiting after
+    /// five seconds.
+    fn answered<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || drop(tx.send(ask())));
+        rx.recv_timeout(Duration::from_secs(5)).ok()
+    }
+
+    /// A registration and the sweep can queue behind whoever holds the
+    /// repository map, and neither may keep `running` while they wait: async
+    /// code asks `is_running` and takes the receiver on Tokio workers.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Waiting on Git never holds the running check]]
+    #[test]
+    fn work_queued_behind_git_does_not_stall_the_running_check() {
+        let fixture = Fixture::new();
+        let control = Arc::new(GitRefWatcherControl::new(true));
+        let repositories = Arc::clone(&control.watcher().expect("running").repositories);
+        // Stand in for a holder of the map that is slow to let go.
+        let busy = super::lock_repositories(&repositories);
+        let (registering, sweeping) = (Arc::clone(&control), Arc::clone(&control));
+        let work = fixture.work.clone();
+        let registering = std::thread::spawn(move || registering.watch_cwd(&work));
+        let sweeping = std::thread::spawn(move || sweeping.retain_cwds(&[]));
+        // Long enough for both to have discovered the repository and queued.
+        std::thread::sleep(Duration::from_millis(300));
+
+        let asking = Arc::clone(&control);
+        let reply = answered(move || (asking.is_running(), asking.take_event_receiver().is_some()));
+        drop(busy);
+        assert_eq!(reply, Some((true, true)), "the running check waited behind Git");
+        registering.join().expect("join registration").expect("watch repository");
+        sweeping.join().expect("join sweep");
+    }
+
+    /// Stopping the watcher waits for its worker and the repository map. The
+    /// wait happens with `running` released, so the stop is visible at once.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Waiting on Git never holds the running check]]
+    #[test]
+    fn a_stop_waiting_on_git_does_not_stall_the_running_check() {
+        let control = Arc::new(GitRefWatcherControl::new(true));
+        let repositories = Arc::clone(&control.watcher().expect("running").repositories);
+        let busy = super::lock_repositories(&repositories);
+        let stopping = Arc::clone(&control);
+        let stopping = std::thread::spawn(move || stopping.set_enabled(false));
+        std::thread::sleep(Duration::from_millis(300));
+
+        let asking = Arc::clone(&control);
+        let reply = answered(move || asking.is_running());
+        assert!(!stopping.is_finished(), "the stop waits for the repository map");
+        drop(busy);
+        assert_eq!(reply, Some(false), "the running check waited behind the stop");
+        assert!(stopping.join().expect("join stop"));
+    }
+
+    /// The sweep resolves session paths first and takes the repository map
+    /// second. What runs under the map is given resolved paths and resolves
+    /// nothing: handed a symlink to the checkout it does not follow it, where
+    /// the sweep as a whole does.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Git runs outside the repository map]]
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_resolves_paths_before_it_takes_the_repository_map() {
+        let fixture = Fixture::new();
+        let link = fixture.base.join("link-to-work");
+        std::os::unix::fs::symlink(&fixture.work, &link).expect("link to the checkout");
+        let control = GitRefWatcherControl::new(true);
+        let watched = || {
+            let watcher = control.watcher().expect("running");
+            lock_repositories(&watcher.repositories).len()
+        };
+
+        assert!(control.watch_cwd(&fixture.work).expect("watch repository"));
+        control.retain_cwds(std::slice::from_ref(&link));
+        assert_eq!(watched(), 1, "the sweep did not resolve the session's path");
+
+        control.watcher().expect("running").retain_resolved(std::slice::from_ref(&link));
+        assert_eq!(watched(), 0, "a path was resolved under the repository map");
+    }
+
+    /// A new repository is entered into the map before its baseline is taken,
+    /// and the baseline is taken with the map released. A push landing in
+    /// between reaches the worker while there is nothing to compare against;
+    /// it must be looked at again once the baseline is in, not dropped.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Git runs outside the repository map]]
+    #[tokio::test]
+    async fn a_push_during_registration_is_reported_once_the_baseline_is_in() {
+        let fixture = Fixture::new();
+        let (watcher, mut events) = GitRefWatcher::start(true).expect("start").expect("enabled");
+        let repository =
+            Repository::discover(&fixture.work).expect("discover").expect("repository");
+        let Registered::New(pending) = watcher.register(repository).expect("register") else {
+            panic!("the repository was already watched");
+        };
+        // The map is free while the baseline is outstanding.
+        assert!(watcher.repositories.try_lock().is_ok());
+
+        let head = fixture.commit("two\n");
+        fixture.push();
+        assert!(
+            tokio::time::timeout(DEBOUNCE * 4, events.recv()).await.is_err(),
+            "nothing can be reported before there is a baseline"
+        );
+
+        watcher.install_baseline(&pending).expect("baseline");
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the push made during registration was dropped")
+            .expect("watcher event channel closed");
+        assert_eq!(event.head_sha, head);
+        assert!(event.same_oid_generation, "the baseline already holds the pushed ref");
+    }
+
+    /// A baseline that outlived its registration is not installed into the
+    /// one that replaced it.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Git runs outside the repository map]]
+    #[test]
+    fn a_baseline_is_installed_only_into_the_registration_it_was_taken_for() {
+        let fixture = Fixture::new();
+        let (watcher, _events) = GitRefWatcher::start(true).expect("start").expect("enabled");
+        let discover =
+            || Repository::discover(&fixture.work).expect("discover").expect("repository");
+        let key = fixture.work.join(".git");
+        let baseline_outstanding = || {
+            lock_repositories(&watcher.repositories).get(&key).map(|entry| entry.snapshot.is_none())
+        };
+
+        let Registered::New(first) = watcher.register(discover()).expect("register") else {
+            panic!("the repository was already watched");
+        };
+        // The sweep releases it and a session registers it again before the
+        // first baseline comes back.
+        lock_repositories(&watcher.repositories).clear();
+        let Registered::New(second) = watcher.register(discover()).expect("register again") else {
+            panic!("the repository was still watched");
+        };
+        watcher.install_baseline(&first).expect("stale baseline");
+        assert_eq!(baseline_outstanding(), Some(true), "a stale baseline was installed");
+        watcher.install_baseline(&second).expect("baseline");
+        assert_eq!(baseline_outstanding(), Some(false));
+    }
+
+    /// Several tabs in one repository are restored at once. The first
+    /// registration enters it and the rest are told it is watched; then the
+    /// first one's baseline fails, as it does when Git runs out of time on a
+    /// cold cache. The repository stays entered, the worker takes the
+    /// baseline, and a push is seen.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Git runs outside the repository map]]
+    #[tokio::test]
+    async fn a_baseline_that_failed_is_taken_by_the_worker_for_everyone_registered() {
+        let fixture = Fixture::new();
+        let (watcher, mut events) = GitRefWatcher::start(true).expect("start").expect("enabled");
+        let discover =
+            || Repository::discover(&fixture.work).expect("discover").expect("repository");
+        let key = fixture.work.join(".git");
+        let Registered::New(mut first) = watcher.register(discover()).expect("register") else {
+            panic!("the repository was already watched");
+        };
+        assert!(matches!(
+            watcher.register(discover()).expect("register again"),
+            Registered::Known { grew: false }
+        ));
+
+        // What the first registration snapshots is gone: its baseline fails.
+        first.repository.worktrees.clear();
+        assert!(watcher.install_baseline(&first).is_err());
+        let failures = || {
+            let repositories = lock_repositories(&watcher.repositories);
+            repositories.get(&key).map(|entry| (entry.snapshot.is_some(), entry.baseline_failures))
+        };
+        assert_eq!(failures(), Some((false, 1)), "the repository the others rely on was released");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while failures() != Some((true, 0)) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(failures(), Some((true, 0)), "the worker never took the baseline");
+
+        let head = fixture.commit("two\n");
+        fixture.push();
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the repository is not watched")
+            .expect("watcher event channel closed");
+        assert_eq!(event.head_sha, head);
+    }
+
+    /// The worker does not retry for ever. Each failure waits longer, and
+    /// after the last the repository is released for a later session to
+    /// register afresh. A repository that already has a baseline is not
+    /// released over one failed rescan.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Git runs outside the repository map]]
+    #[test]
+    fn a_baseline_that_keeps_failing_is_retried_with_longer_waits_and_then_given_up() {
+        let waits: Vec<_> = (1..=4).map(baseline_retry_delay).collect();
+        let secs = |secs| Some(Duration::from_secs(secs));
+        assert_eq!(waits, [secs(1), secs(5), secs(30), None]);
+
+        // No worker here: the rescans below are the only ones, so the count
+        // of failures is exactly what this test makes it.
+        let fixture = Fixture::new();
+        let repository =
+            Repository::discover(&fixture.work).expect("discover").expect("repository");
+        let key = fixture.work.join(".git");
+        let (events, _unread) = std::sync::mpsc::channel();
+        let mut watched =
+            WatchedRepository::register(repository.clone(), &events, 0).expect("install watches");
+        watched.snapshot = Some(logical_snapshot(&repository).expect("baseline"));
+        let repositories = RepositoryMap::default();
+        lock_repositories(&repositories).insert(key.clone(), watched);
+        // The checkout loses its `.git`: every snapshot from here on fails
+        // at once, before Git is run.
+        fs::rename(&key, fixture.work.join(".git-away")).expect("move the git dir away");
+        let rescan = || super::rescan(&repositories, &events, &key, None);
+        let entered = || lock_repositories(&repositories).contains_key(&key);
+
+        assert!(rescan().is_err(), "a failed rescan of a watched repository is an error");
+        assert!(entered(), "one failed rescan released a repository that has a baseline");
+
+        // The same repository as a registration left it: no baseline, one failure.
+        if let Some(entry) = lock_repositories(&repositories).get_mut(&key) {
+            entry.snapshot = None;
+            entry.baseline_failures = 1;
+        }
+        assert!(matches!(rescan(), Ok(Rescan::RetryBaseline(wait)) if wait.as_secs() == 5));
+        assert!(matches!(rescan(), Ok(Rescan::RetryBaseline(wait)) if wait.as_secs() == 30));
+        assert!(entered());
+        assert!(rescan().is_err());
+        assert!(!entered(), "a repository whose baseline never came stayed entered");
+    }
+
+    /// A command that does not end when it is killed: still running whenever
+    /// it is asked, and its wait returns only when the test lets it.
+    struct Unkillable {
+        killed: std::sync::mpsc::Sender<()>,
+        reaped: std::sync::mpsc::Sender<()>,
+        let_go: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Overdue for Unkillable {
+        fn kill_group(&mut self) {
+            self.killed.send(()).ok();
+        }
+
+        fn still_running(&mut self) -> bool {
+            true
+        }
+
+        fn wait_for_end(&mut self) {
+            self.let_go.recv().ok();
+            self.reaped.send(()).ok();
+        }
+    }
+
+    /// A process blocked in a filesystem request the kernel cannot interrupt
+    /// does not die when it is killed. Ending it must still return, or the
+    /// deadline bounds nothing: the wait moves to a thread of its own.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Git has a deadline]]
+    #[test]
+    fn ending_a_command_that_cannot_be_killed_yet_does_not_wait_for_it() {
+        let (killed, was_killed) = std::sync::mpsc::channel();
+        let (reaped, was_reaped) = std::sync::mpsc::channel();
+        let (let_go, held) = std::sync::mpsc::channel();
+        let command = Unkillable { killed, reaped, let_go: held };
+
+        let started = std::time::Instant::now();
+        end_overdue(command, Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(5), "ending it waited for it");
+        assert!(was_killed.try_recv().is_ok(), "it was never killed");
+        assert!(was_reaped.try_recv().is_err(), "nothing can have reaped it yet");
+
+        // The request is answered at last: the reaper thread is there to wait.
+        let_go.send(()).expect("the reaper is waiting");
+        assert!(was_reaped.recv_timeout(Duration::from_secs(5)).is_ok(), "nobody reaped it");
+    }
+
+    /// Stopping the watcher joins its worker only if the worker ends in time.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Git has a deadline]]
+    #[test]
+    fn stopping_does_not_wait_for_a_worker_that_is_stuck() {
+        /// A thread standing in for the worker, and what its end disconnects.
+        fn worker(
+            body: impl FnOnce() + Send + 'static,
+        ) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Receiver<()>) {
+            let (ended, done) = std::sync::mpsc::channel::<()>();
+            let handle = std::thread::spawn(move || {
+                let _ended = ended;
+                body();
+            });
+            (handle, done)
+        }
+
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let (stuck, stuck_done) = worker(move || {
+            held.recv().ok();
+        });
+        let started = std::time::Instant::now();
+        let stopped = join_within(stuck, &stuck_done, Duration::from_millis(100));
+        assert_eq!(stopped, WorkerStop::LeftRunning);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let_go.send(()).expect("the stuck thread is still there");
+
+        let (prompt, prompt_done) = worker(|| {});
+        assert_eq!(join_within(prompt, &prompt_done, Duration::from_secs(5)), WorkerStop::Ended);
+
+        let (failing, failing_done) = worker(|| panic!("worker panic under test"));
+        let failed = join_within(failing, &failing_done, Duration::from_secs(5));
+        assert_eq!(failed, WorkerStop::Panicked);
+    }
+
+    /// More than a pipe holds, on both streams at once, and a nonzero status.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Git has a deadline]]
+    #[cfg(unix)]
+    #[test]
+    fn a_command_within_its_deadline_returns_what_it_printed() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "head -c 200000 /dev/zero; head -c 200000 /dev/zero >&2; exit 3"]);
+        let output =
+            output_within(command, Duration::from_secs(30)).expect("run sh").expect("in time");
+        assert_eq!(
+            (output.status.code(), output.stdout.len(), output.stderr.len()),
+            (Some(3), 200_000, 200_000)
+        );
+        assert!(output_within(Command::new("/nonexistent/scribe-git"), GIT_DEADLINE).is_err());
+    }
+
+    /// The shell starts a second process that inherits both pipes and waits
+    /// for it. Killing the shell alone would leave that process running.
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Git has a deadline]]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_command_past_its_deadline_is_killed_with_everything_it_started() {
+        let base =
+            std::env::temp_dir().join(format!("scribe-git-deadline-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).expect("create scratch dir");
+        let pid_file = base.join("started.pid");
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 60 & echo $! > \"$0\"; wait"]).arg(&pid_file);
+
+        let started = std::time::Instant::now();
+        let output = output_within(command, Duration::from_millis(500)).expect("run sh");
+        assert!(output.is_none(), "a command that never ends reported output");
+        assert!(started.elapsed() < Duration::from_secs(10), "the deadline did not hold");
+
+        let pid = fs::read_to_string(&pid_file).expect("read the started pid");
+        let stat = PathBuf::from(format!("/proc/{}/stat", pid.trim()));
+        // Gone, or dead and waiting to be reaped by whatever adopted it.
+        let ended = || fs::read_to_string(&stat).map_or(true, |stat| stat.contains(") Z "));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ended() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ended(), "the process the command started outlived the deadline");
+        fs::remove_dir_all(base).expect("remove scratch dir");
     }
 
     // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Loose refs emit pushed head]]

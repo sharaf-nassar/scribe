@@ -379,6 +379,13 @@ pub struct GraphicsFailure {
     /// far enough to have one. Such a failure still replies: silence must be
     /// requested, never inferred from a stream we could not read.
     pub quiet: u8,
+    /// The `i=` the failing Kitty command spelled, when it was readable.
+    ///
+    /// A Kitty reply answers a command that named its image and echoes that
+    /// identifier back, so a failure without one owes the application nothing.
+    pub image_id: Option<u32>,
+    /// The `p=` the failing Kitty command spelled, echoed beside `image_id`.
+    pub placement_id: Option<u32>,
 }
 
 impl GraphicsFailure {
@@ -387,7 +394,15 @@ impl GraphicsFailure {
         protocol: GraphicsProtocol,
         category: GraphicsFailureCategory,
     ) -> Self {
-        Self { range, protocol, category, limit: None, quiet: 0 }
+        Self {
+            range,
+            protocol,
+            category,
+            limit: None,
+            quiet: 0,
+            image_id: None,
+            placement_id: None,
+        }
     }
 }
 
@@ -539,6 +554,21 @@ impl KittyCommand {
         self.control_mask.get(word).is_some_and(|mask| mask & (1_u64 << bit) != 0)
     }
 
+    /// Whether this command spells `m=` and nothing else.
+    ///
+    /// That is the shape of a continuation chunk: every control of a chunked
+    /// transfer travels on its first chunk, and the rest carry only whether
+    /// more follows. A command that starts anything spells at least one other
+    /// control.
+    #[must_use]
+    pub fn is_bare_chunk(&self) -> bool {
+        let mut only_more = [0_u64; 4];
+        if let Some(mask) = only_more.get_mut(usize::from(b'm') / 64) {
+            *mask = 1_u64 << u32::from(b'm' % 64);
+        }
+        self.control_mask == only_more
+    }
+
     /// Payload-free record of which controls this command carried explicitly.
     #[must_use]
     pub fn control_presence(&self) -> KittyControlPresence {
@@ -554,26 +584,50 @@ impl KittyCommand {
         controls: KittyCommandControls,
         presence: KittyControlPresence,
     ) {
-        self.action = controls.action;
-        self.format = controls.format;
-        self.image_id = controls.image_id;
-        self.placement_id = controls.placement_id;
-        self.width = controls.width;
-        self.height = controls.height;
-        self.source_x = controls.source_x;
-        self.source_y = controls.source_y;
-        self.source_width = controls.source_width;
-        self.source_height = controls.source_height;
-        self.columns = controls.columns;
-        self.rows = controls.rows;
-        self.pixel_x = controls.pixel_x;
-        self.pixel_y = controls.pixel_y;
-        self.z_index = controls.z_index;
-        self.move_cursor = controls.move_cursor;
-        self.placement_mode = controls.placement_mode;
-        self.quiet = controls.quiet;
-        self.compression = controls.compression;
-        self.delete = controls.delete;
+        // Destructured without `..` so a control added to the struct does not
+        // compile until it is adopted here; an unused binding fails the lints.
+        let KittyCommandControls {
+            action,
+            format,
+            image_id,
+            placement_id,
+            width,
+            height,
+            source_x,
+            source_y,
+            source_width,
+            source_height,
+            columns,
+            rows,
+            pixel_x,
+            pixel_y,
+            z_index,
+            move_cursor,
+            placement_mode,
+            quiet,
+            compression,
+            delete,
+        } = controls;
+        self.action = action;
+        self.format = format;
+        self.image_id = image_id;
+        self.placement_id = placement_id;
+        self.width = width;
+        self.height = height;
+        self.source_x = source_x;
+        self.source_y = source_y;
+        self.source_width = source_width;
+        self.source_height = source_height;
+        self.columns = columns;
+        self.rows = rows;
+        self.pixel_x = pixel_x;
+        self.pixel_y = pixel_y;
+        self.z_index = z_index;
+        self.move_cursor = move_cursor;
+        self.placement_mode = placement_mode;
+        self.quiet = quiet;
+        self.compression = compression;
+        self.delete = delete;
         self.control_mask = presence.0;
     }
 }
@@ -586,26 +640,50 @@ impl KittyCommandControls {
     /// Validate every explicitly repeated continuation control against chunk one.
     #[must_use]
     pub fn accepts_continuation(self, command: &KittyCommand) -> bool {
-        (!command.control_present(b'a') || command.action == self.action)
-            && (!command.control_present(b'f') || command.format == self.format)
-            && (!command.control_present(b'i') || command.image_id == self.image_id)
-            && (!command.control_present(b'p') || command.placement_id == self.placement_id)
-            && (!command.control_present(b's') || command.width == self.width)
-            && (!command.control_present(b'v') || command.height == self.height)
-            && (!command.control_present(b'x') || command.source_x == self.source_x)
-            && (!command.control_present(b'y') || command.source_y == self.source_y)
-            && (!command.control_present(b'w') || command.source_width == self.source_width)
-            && (!command.control_present(b'h') || command.source_height == self.source_height)
-            && (!command.control_present(b'c') || command.columns == self.columns)
-            && (!command.control_present(b'r') || command.rows == self.rows)
-            && (!command.control_present(b'X') || command.pixel_x == self.pixel_x)
-            && (!command.control_present(b'Y') || command.pixel_y == self.pixel_y)
-            && (!command.control_present(b'z') || command.z_index == self.z_index)
-            && (!command.control_present(b'C') || command.move_cursor == self.move_cursor)
-            && (!command.control_present(b'U') || command.placement_mode == self.placement_mode)
-            && (!command.control_present(b'q') || command.quiet == self.quiet)
-            && (!command.control_present(b'o') || command.compression == self.compression)
-            && (!command.control_present(b'd') || command.delete == self.delete)
+        // Destructured without `..` so a control added to the struct does not
+        // compile until it is compared here; an unused binding fails the lints.
+        let Self {
+            action,
+            format,
+            image_id,
+            placement_id,
+            width,
+            height,
+            source_x,
+            source_y,
+            source_width,
+            source_height,
+            columns,
+            rows,
+            pixel_x,
+            pixel_y,
+            z_index,
+            move_cursor,
+            placement_mode,
+            quiet,
+            compression,
+            delete,
+        } = self;
+        (!command.control_present(b'a') || command.action == action)
+            && (!command.control_present(b'f') || command.format == format)
+            && (!command.control_present(b'i') || command.image_id == image_id)
+            && (!command.control_present(b'p') || command.placement_id == placement_id)
+            && (!command.control_present(b's') || command.width == width)
+            && (!command.control_present(b'v') || command.height == height)
+            && (!command.control_present(b'x') || command.source_x == source_x)
+            && (!command.control_present(b'y') || command.source_y == source_y)
+            && (!command.control_present(b'w') || command.source_width == source_width)
+            && (!command.control_present(b'h') || command.source_height == source_height)
+            && (!command.control_present(b'c') || command.columns == columns)
+            && (!command.control_present(b'r') || command.rows == rows)
+            && (!command.control_present(b'X') || command.pixel_x == pixel_x)
+            && (!command.control_present(b'Y') || command.pixel_y == pixel_y)
+            && (!command.control_present(b'z') || command.z_index == z_index)
+            && (!command.control_present(b'C') || command.move_cursor == move_cursor)
+            && (!command.control_present(b'U') || command.placement_mode == placement_mode)
+            && (!command.control_present(b'q') || command.quiet == quiet)
+            && (!command.control_present(b'o') || command.compression == compression)
+            && (!command.control_present(b'd') || command.delete == delete)
     }
 }
 
@@ -1881,10 +1959,11 @@ impl GraphicsFramer {
 
         match active.kind {
             ActiveKind::Kitty => {
-                // Read the quiet level before the parse consumes the body: a
-                // control that fails to parse must not cost the command the
-                // `q=` operand it did spell correctly.
-                let quiet = kitty_quiet_hint(active.body.as_slice());
+                // Read the reply addressing before the parse consumes the
+                // body: a control that fails to parse must not cost the
+                // command the `q=`, `i=` and `p=` operands it did spell
+                // correctly.
+                let reply = KittyReplyHint::read(active.body.as_slice());
                 let body = active.body.into_payload();
                 match parse_kitty(body) {
                     Ok(command) => output.event(GraphicsEvent::Kitty { range, command })?,
@@ -1894,18 +1973,23 @@ impl GraphicsFramer {
                             protocol,
                             category,
                             limit,
-                            quiet,
+                            quiet: reply.quiet,
+                            image_id: reply.image_id,
+                            placement_id: reply.placement_id,
                         }))?;
                     }
                 }
             }
             ActiveKind::UnsupportedKittyC1 => {
+                let reply = KittyReplyHint::read(active.body.as_slice());
                 output.event(GraphicsEvent::Failure(GraphicsFailure {
                     range,
                     protocol,
                     category: GraphicsFailureCategory::UnsupportedProtocol,
                     limit: None,
-                    quiet: kitty_quiet_hint(active.body.as_slice()),
+                    quiet: reply.quiet,
+                    image_id: reply.image_id,
+                    placement_id: reply.placement_id,
                 }))?;
             }
             ActiveKind::Sixel { parameters, .. } => match parameters {
@@ -1941,28 +2025,46 @@ impl GraphicsFramer {
             category,
             limit,
             // This string broke while it was still being framed, so its body is
-            // not a control string we ever read; it gets the loud default.
+            // not a control string we ever read; it gets the loud default and
+            // names no image.
             quiet: 0,
+            image_id: None,
+            placement_id: None,
         }
     }
 }
 
-/// Best-effort `q=` level from a Kitty body that framed all the way to its
-/// terminator.
+/// Best-effort reply addressing from a Kitty body that framed all the way to
+/// its terminator but whose controls did not all parse.
 ///
-/// Returns `0` unless the controls carry one well-formed `q=` operand, which is
-/// what keeps a stream from silencing its own errors by never spelling a quiet
-/// level it could be held to. Scanning independently of the control loop also
-/// means a `q=2` is honored whether it precedes or follows the control that
-/// actually failed.
-fn kitty_quiet_hint(body: &[u8]) -> u8 {
-    let controls = body.split(|byte| *byte == b';').next().unwrap_or_default();
-    controls
-        .split(|byte| *byte == b',')
-        .filter_map(|pair| split_at_byte(pair, b'='))
-        .find(|(key, _)| *key == b"q")
-        .and_then(|(_, value)| parse_quiet(value).ok())
-        .unwrap_or(0)
+/// `quiet` is `0` unless the controls carry one well-formed `q=` operand, which
+/// is what keeps a stream from silencing its own errors by never spelling a
+/// quiet level it could be held to. The identifiers are `None` unless spelled
+/// as a well-formed `i=` or `p=`. Scanning independently of the control loop
+/// means each operand is honored whether it precedes or follows the control
+/// that actually failed.
+struct KittyReplyHint {
+    quiet: u8,
+    image_id: Option<u32>,
+    placement_id: Option<u32>,
+}
+
+impl KittyReplyHint {
+    fn read(body: &[u8]) -> Self {
+        let controls = body.split(|byte| *byte == b';').next().unwrap_or_default();
+        let operand = |key: &[u8]| {
+            controls
+                .split(|byte| *byte == b',')
+                .filter_map(|pair| split_at_byte(pair, b'='))
+                .find(|(spelled, _)| *spelled == key)
+                .map(|(_, value)| value)
+        };
+        Self {
+            quiet: operand(b"q").and_then(|value| parse_quiet(value).ok()).unwrap_or(0),
+            image_id: operand(b"i").and_then(|value| parse_nonzero_u32(value).ok()),
+            placement_id: operand(b"p").and_then(|value| parse_nonzero_u32(value).ok()),
+        }
+    }
 }
 
 fn charge_kitty_payload(active: &mut ActiveString, byte: u8) -> bool {
@@ -2450,5 +2552,35 @@ mod tests {
                 if failure.category == GraphicsFailureCategory::MalformedControl
                     && failure.limit.is_none()
         ));
+    }
+
+    /// The reply addressing of one Kitty command the parser rejected.
+    fn rejected_kitty(controls: &str) -> (Option<u32>, Option<u32>, u8) {
+        let budget = GraphicsStorageBudget::new(
+            StorageProcess::new(u64::MAX),
+            u64::MAX,
+            0,
+            StorageValidation::default(),
+        );
+        let mut framer = GraphicsFramer::with_storage_budget(4096, budget);
+        let events = framer
+            .push(format!("\x1b_G{controls};\x1b\\").as_bytes())
+            .expect("event output allocation");
+        let [GraphicsEvent::Failure(failure)] = events.as_slice() else {
+            panic!("{controls} was not rejected: {:?}", events.as_slice());
+        };
+        (failure.image_id, failure.placement_id, failure.quiet)
+    }
+
+    /// A command that fails to parse keeps the `i=`, `p=` and `q=` it spelled
+    /// correctly, wherever they sit relative to the control that failed, so
+    /// its error can be addressed the way a success would have been.
+    #[test]
+    fn a_rejected_kitty_command_keeps_its_readable_reply_addressing() {
+        assert_eq!(rejected_kitty("a=T,t=f,i=5,p=2,q=1"), (Some(5), Some(2), 1));
+        assert_eq!(rejected_kitty("i=5,a=T,t=f"), (Some(5), None, 0));
+        assert_eq!(rejected_kitty("a=T,t=f"), (None, None, 0));
+        // Zero is "no identifier" and a non-number names nothing.
+        assert_eq!(rejected_kitty("a=T,t=f,i=0,p=x"), (None, None, 0));
     }
 }

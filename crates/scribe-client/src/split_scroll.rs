@@ -23,6 +23,7 @@ use alacritty_terminal_gpui::term::cell::Flags;
 
 use crate::layout::Rect;
 use crate::scrollbar::SCROLLBAR_HIT_ZONE_INSET;
+use crate::selection::read_cell_flags;
 
 /// Minimum number of rows shown in the pinned bottom portion.
 const MIN_PIN_ROWS: usize = 3;
@@ -235,15 +236,6 @@ pub fn jump_button_rect(content_rect: Rect) -> Option<Rect> {
 /// Hit-test the jump-to-bottom button.
 pub fn hit_test_jump_btn(geo: &SplitScrollGeometry, x: f32, y: f32) -> bool {
     geo.jump_button.width > 0.0 && geo.jump_button.height > 0.0 && geo.jump_button.contains(x, y)
-}
-
-/// Read the flags of a single cell from the terminal grid.
-///
-/// The `alacritty_terminal` grid only exposes `Index`, with no fallible
-/// `.get()` alternative, so indexing is required here — matching the direct
-/// grid indexing the display snapshot path already relies on.
-fn read_cell_flags(term: &Term<VoidListener>, line: Line, col: Column) -> Flags {
-    term.grid()[line][col].flags
 }
 
 #[cfg(test)]

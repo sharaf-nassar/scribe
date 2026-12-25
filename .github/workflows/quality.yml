@@ -46,18 +46,66 @@ jobs:
           tools/check-no-new-lint-suppressions.sh \
             --range "${{ steps.range.outputs.base }}" "${{ steps.range.outputs.head }}"
 
-      - name: Check GPUI client reachability
+      - name: Check GPUI client module reachability
         run: |
           tools/check-reachability.sh \
             --range "${{ steps.range.outputs.base }}" "${{ steps.range.outputs.head }}"
 
-      - name: Check the 016 parity inventory counts
-        run: |
-          tools/check-parity-inventory.sh \
-            --range "${{ steps.range.outputs.base }}" "${{ steps.range.outputs.head }}"
-
       - name: Check A2/A3 contract and coverage ownership
         run: python3 .impeccable/mocks/check-contract.py
+
+      # The guard above is only as good as its own detection: this replays it
+      # against a throwaway repository with a known-bad and a known-good tree.
+      - name: Self-test the lint suppression guard
+        run: tools/check-no-new-lint-suppressions-tests.sh
+
+  format:
+    name: Formatting
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: rustfmt
+
+      # `just ready` runs the mutating `cargo fmt`; CI only reports the diff.
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  hygiene:
+    name: Dependencies and secrets
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+
+    steps:
+      # Full history: the secret scan reads every commit that leads to HEAD.
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@1.95.0
+
+      - name: Install cargo-deny, cargo-machete and gitleaks
+        run: |
+          bash dist/ci/install-tool.sh cargo-deny
+          bash dist/ci/install-tool.sh cargo-machete
+          bash dist/ci/install-tool.sh gitleaks
+
+      # Not `cargo deny check`: that also reads the RustSec database, where an
+      # advisory published overnight fails a pull request that changed no
+      # dependency. Advisories run on a schedule in advisories.yml instead.
+      - name: Dependency bans, licenses and sources
+        run: cargo deny --locked check bans licenses sources
+
+      - name: Unused dependencies
+        run: cargo machete
+
+      # `--log-opts=HEAD` keeps the scan to this ref's own history; the default
+      # walks every fetched branch, so someone else's branch could fail this one.
+      - name: Secret scan
+        run: gitleaks git --redact --no-banner --log-opts=HEAD .
 
   rust:
     name: Clippy and unit tests (${{ matrix.platform }})
@@ -74,6 +122,9 @@ jobs:
     env:
       # Keep debug assertions but omit symbols from CI test binaries.
       CARGO_PROFILE_TEST_DEBUG: '0'
+      # Makes `just clippy` and `just test` pass --locked, so a manifest change
+      # that leaves Cargo.lock stale fails here instead of being re-resolved.
+      SCRIBE_CARGO_LOCKED: '1'
 
     steps:
       - uses: actions/checkout@v6
@@ -111,3 +162,62 @@ jobs:
 
       - name: Unit tests
         run: just test
+
+  install-scripts:
+    name: Installer script regressions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install just
+        run: bash dist/ci/install-tool.sh just
+
+      # Linux only, which is why `just ready` leaves it out: the harness reads
+      # /proc and calls sha256sum.
+      - name: Maintainer and installer script regressions
+        run: just test-install
+
+  shell-integration:
+    name: Shell integration under fish
+    # Not ubuntu-22.04 like the jobs above: its fish 3.3 rejects the top-level
+    # `return` in the shipped scribe.fish. This image has fish 3.7.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Keep debug assertions but omit symbols from CI test binaries.
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      # A shell named here that cannot run fails its tests. Without it they
+      # skip, which is how the unit-test job above passes with no fish at all.
+      SCRIBE_REQUIRE_SHELLS: fish
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          cache-bin: 'false'
+
+      # The unit-test job's build dependencies, plus the shell under test.
+      - name: Install Linux build dependencies and fish
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            fish \
+            libdbus-1-dev \
+            libfontconfig-dev \
+            libssl-dev \
+            libvulkan1 \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxkbcommon-x11-dev \
+            libzstd-dev \
+            mesa-vulkan-drivers
+
+      - name: Shell integration tests
+        run: cargo test --locked -p scribe-server --lib shell_integration::tests

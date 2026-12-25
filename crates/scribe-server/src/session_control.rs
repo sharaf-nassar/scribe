@@ -28,6 +28,23 @@ pub fn permits_legacy_at(authority: &SharedAuthority, generation: u64) -> bool {
     authority.generation() == generation && authority.permits(None, Instant::now())
 }
 
+/// As [`permits_legacy_at`], for a decision that must fail closed on a lease
+/// that has run out but has not been expired.
+///
+/// A lease ends in two steps. Its time passes, and then the connection that
+/// held it notices and expires it, which is what moves the generation on.
+/// Between the two [`permits_legacy_at`] already answers yes with the
+/// generation unchanged, so work that was queued while the lease was live
+/// goes through as if control had never changed hands. Desktop typing may
+/// resume that early. A decision that must not inherit authority across a
+/// control change may not: here any lease still on record refuses, live or
+/// run out.
+#[must_use]
+pub fn permits_legacy_unbroken_at(authority: &SharedAuthority, generation: u64) -> bool {
+    let authority = authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    authority.generation() == generation && authority.lease.is_none()
+}
+
 pub const LEASE_DURATION: Duration = Duration::from_secs(15);
 
 /// Connection IDs are allocated by the authenticated remote admission path.
@@ -207,8 +224,13 @@ impl InputAuthority {
 
     /// A desktop size request during an override only updates the restore
     /// target. Returns whether the request was deferred.
+    ///
+    /// With no holder the caller applies `size`, which ends an override whose
+    /// restore has not been applied yet: a lease can end, or run out, some
+    /// time before that happens, and the older size must not follow this one.
     pub fn defer_desktop_resize(&mut self, size: TerminalSize, now: Instant) -> bool {
         if self.holder(now).is_none() {
+            self.geometry = None;
             return false;
         }
         match self.geometry.as_mut() {
@@ -218,6 +240,12 @@ impl InputAuthority {
             }
             None => false,
         }
+    }
+
+    /// Whether [`Self::take_geometry_restore`] has a size to hand back.
+    #[must_use]
+    pub fn owes_geometry_restore(&self, now: Instant) -> bool {
+        self.geometry.is_some() && self.holder(now).is_none()
     }
 
     /// Once control has ended, hand back the size the desktop should regain.
@@ -243,6 +271,24 @@ impl InputAuthority {
         } else {
             false
         }
+    }
+
+    /// Whether a phone has a claim here that a desktop's exclusive attach must
+    /// end with [`Self::revoke`].
+    ///
+    /// This asks what is on record, not what is live. A lease whose time has
+    /// passed keeps its generation until its connection expires it
+    /// ([`permits_legacy_unbroken_at`]), and an attach that let it pass would
+    /// leave input queued around that lease valid. A petition is ended with
+    /// the attach so that its later grant cannot take control from the
+    /// desktop that just arrived.
+    ///
+    /// With neither on record control has not changed hands, and the caller
+    /// must leave the generation alone for this reason: moving it drops every
+    /// key typed before the client reads the new one.
+    #[must_use]
+    pub const fn has_claim_on_record(&self) -> bool {
+        self.lease.is_some() || self.request.is_some()
     }
 
     /// Owner reclaim, ownership transfer and close revoke without granting a
@@ -385,5 +431,48 @@ mod tests {
         assert!(gate.pending(later).is_none());
         assert_eq!(gate.decide(lapsed, true, later), Err(ControlError::NotHolder));
         assert_eq!(gate.take_request_outcome(tablet, later), Some(false));
+    }
+
+    /// Between a lease running out and its connection expiring it, a desktop
+    /// resize is applied. The size to restore from before it goes with it.
+    #[test]
+    fn a_desktop_resize_after_a_lease_ran_out_leaves_nothing_to_restore() {
+        let size = |cols| TerminalSize { cols, rows: 30, cell_width: 8, cell_height: 16 };
+        let now = Instant::now();
+        let phone = ConnectionId(1);
+        let mut gate = InputAuthority::default();
+        let epoch = gate.claim(phone, "phone".into(), now).unwrap();
+        gate.begin_geometry_override(phone, epoch, size(80), now).unwrap();
+        assert!(gate.defer_desktop_resize(size(100), now), "the phone has the size");
+
+        let ran_out = now + LEASE_DURATION;
+        assert!(!gate.defer_desktop_resize(size(120), ran_out), "the desktop has it back");
+        assert!(gate.expire(phone, ran_out));
+        assert_eq!(gate.take_geometry_restore(ran_out), None);
+    }
+
+    /// A lease that has run out is not yet a lease that has been expired:
+    /// until its holder's connection expires it the generation stands still.
+    /// A decision that must fail closed refuses for the whole of that gap.
+    #[test]
+    fn a_lease_that_only_ran_out_still_refuses_what_must_fail_closed() {
+        let now = Instant::now();
+        let phone = ConnectionId(1);
+        let authority = SharedAuthority::default();
+        let before = authority.lock().unwrap().generation();
+        assert!(permits_legacy_unbroken_at(&authority, before));
+
+        // Claimed long enough ago that the lease has run out by now.
+        let claimed = now.checked_sub(LEASE_DURATION + Duration::from_secs(1)).unwrap();
+        authority.lock().unwrap().claim(phone, "phone".into(), claimed).unwrap();
+        let during = authority.lock().unwrap().generation();
+        assert!(permits_legacy_at(&authority, during), "desktop typing resumes with the clock");
+        assert!(!permits_legacy_unbroken_at(&authority, during), "the lease is still on record");
+
+        // Expiry moves the generation on, which refuses the old one for good.
+        assert!(authority.lock().unwrap().expire(phone, now));
+        assert!(!permits_legacy_unbroken_at(&authority, during));
+        let after = authority.lock().unwrap().generation();
+        assert!(permits_legacy_unbroken_at(&authority, after));
     }
 }

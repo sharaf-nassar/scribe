@@ -29,17 +29,16 @@ just build / just build-release / just check
 just clippy   # cargo clippy --workspace --all-targets --all-features -- -D warnings (CI)
 just test     # cargo test --workspace (CI, Ubuntu + macOS)
 just ready    # ratchets + fmt + clippy + test — NOTE: runs mutating cargo fmt
-pre-commit run --all-files   # broader than CI: gitleaks, taplo, fmt --check,
-                             # cargo deny, cargo machete, staged ratchets
+pre-commit run --all-files   # broader than CI: taplo, RustSec advisories
+                             # (CI checks those weekly), staged ratchets
 ```
 
 - Active hooks: `core.hooksPath=.beads/hooks` → Beads then pre-commit.
-- Ratchets: `just lint-suppressions`, `just reachability`,
-  `just parity-inventory` (working tree), `just parity-gate` (launch
-  threshold, deliberately outside `ready`).
+- Ratchets: `just lint-suppressions`, `just reachability` (library
+  modules the client binary never imports; rustc gates protocol variants).
 - Codegen: editing `.impeccable/mocks/beads-board-directions.html`
   requires `just beads-board-contract-gen` + `just beads-board-contract`
-  (not in ready/CI).
+  (the check also runs in `just ready`, pre-commit and CI).
 - E2E (Docker): `just docker-func` / `just docker-visual` to build images,
   then `just e2e-func func/smoke.sh` etc. PR CI blocks on func/smoke,
   session-exit-status, cli-smoke, visual/titlebar; full `just e2e` is

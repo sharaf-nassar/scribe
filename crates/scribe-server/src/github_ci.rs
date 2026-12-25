@@ -58,6 +58,15 @@ pub fn set_github_ci_enabled(enabled: bool) -> bool {
     GITHUB_CI_ENABLED.swap(enabled, Ordering::Relaxed)
 }
 
+/// Serialises the tests that write [`GITHUB_CI_ENABLED`].
+///
+/// The switch is process-wide and tests run in parallel. A test that applies a
+/// whole config reload writes it as a side effect, and would otherwise land
+/// between another test's write and its assertion. Every such test holds this
+/// for as long as it may write the switch.
+#[cfg(test)]
+pub(crate) static SWITCH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct GithubRepository {
     owner: String,
@@ -1804,6 +1813,7 @@ mod tests {
     // @lat: [[test#GitHub CI Opt-in#Live projection]]
     #[test]
     fn live_projection_follows_config_changes() {
+        let _switch = super::SWITCH_TEST_LOCK.blocking_lock();
         set_github_ci_enabled(false);
         assert!(!github_ci_enabled());
 

@@ -122,59 +122,6 @@ pub struct StartupBaseline {
 const SERIALIZED_ENTRY_OVERHEAD: usize = 8;
 
 impl TerminalEnvDelta {
-    /// Compute the delta between `current` and `baseline`. Returns entries in
-    /// `current` whose value differs from the baseline as `added`, and names
-    /// present in the baseline but absent from `current` as `removed`.
-    /// Names in the `ExclusionSet` are filtered out of both. Values larger
-    /// than `PER_VALUE_CAP_BYTES` are skipped with a debug log. After
-    /// assembly, the total serialized-size estimate is capped to
-    /// `PER_TERMINAL_CAP_BYTES` by dropping `added` entries in `BTreeMap`
-    /// iteration order (deterministic, sorted by name) with a warning log.
-    /// Currently only the lib-side tests call this; the planned cold-restore
-    /// diff path will adopt it once the restore flow lands.
-    #[cfg(test)]
-    #[must_use]
-    pub fn compute_against_baseline(
-        current: &BTreeMap<String, String>,
-        baseline: &BTreeMap<String, String>,
-    ) -> Self {
-        let mut delta = Self::default();
-
-        for (name, value) in current {
-            if is_excluded(name) {
-                continue;
-            }
-            if value.len() > PER_VALUE_CAP_BYTES {
-                tracing::debug!(
-                    target: "scribe_server::env_store",
-                    name = %name,
-                    value_bytes = value.len(),
-                    cap_bytes = PER_VALUE_CAP_BYTES,
-                    "skipping oversized env value during baseline diff"
-                );
-                continue;
-            }
-            match baseline.get(name) {
-                Some(prev) if prev == value => {} // unchanged
-                _ => {
-                    delta.added.insert(name.clone(), value.clone());
-                }
-            }
-        }
-
-        for name in baseline.keys() {
-            if is_excluded(name) {
-                continue;
-            }
-            if !current.contains_key(name) {
-                delta.removed.insert(name.clone());
-            }
-        }
-
-        delta.enforce_terminal_cap();
-        delta
-    }
-
     /// Fold a single `EnvChangeEvent` into this delta. `added` entries
     /// overwrite any prior value for the same name and clear any prior
     /// removal; `removed` entries clear any prior add and record the removal.
@@ -294,46 +241,5 @@ mod tests {
         for name in ["PROJECT_ROOT", "API_TOKEN", "MY_VAR", "FOO_BAR_BAZ"] {
             assert!(!is_excluded(name), "did not expect {name} in ExclusionSet");
         }
-    }
-
-    #[test]
-    fn compute_against_baseline_happy_path() {
-        let mut baseline = BTreeMap::new();
-        baseline.insert("PATH".to_string(), "/usr/bin".to_string());
-        baseline.insert("LANG".to_string(), "C".to_string());
-        baseline.insert("OLD".to_string(), "kept".to_string());
-
-        let mut current = BTreeMap::new();
-        // Unchanged.
-        current.insert("PATH".to_string(), "/usr/bin".to_string());
-        // Modified.
-        current.insert("LANG".to_string(), "en_US.UTF-8".to_string());
-        // Newly added.
-        current.insert("PROJECT_ROOT".to_string(), "/home/me/x".to_string());
-        // Excluded name on the add side — must be filtered.
-        current.insert("SHLVL".to_string(), "2".to_string());
-        // "OLD" present in baseline, missing here -> removed.
-
-        let delta = TerminalEnvDelta::compute_against_baseline(&current, &baseline);
-
-        assert_eq!(
-            delta.added.get("LANG").map(String::as_str),
-            Some("en_US.UTF-8"),
-            "modified var should be in added"
-        );
-        assert_eq!(
-            delta.added.get("PROJECT_ROOT").map(String::as_str),
-            Some("/home/me/x"),
-            "newly added var should be in added"
-        );
-        assert!(!delta.added.contains_key("PATH"), "unchanged var must not appear in delta.added");
-        assert!(
-            !delta.added.contains_key("SHLVL"),
-            "excluded var must be filtered out of delta.added"
-        );
-        assert!(
-            delta.removed.contains("OLD"),
-            "var absent from current should be in delta.removed"
-        );
     }
 }

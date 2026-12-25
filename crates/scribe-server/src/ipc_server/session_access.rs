@@ -38,7 +38,7 @@ pub(super) async fn desktop_may_control(
     if !super::session_owned_by_window(
         &context.server.workspace_manager,
         session_id,
-        context.window_id,
+        context.origin(),
     )
     .await
     {
@@ -65,9 +65,9 @@ pub(super) async fn reclaim_desktop(
         let sessions = context.server.live_sessions.read().await;
         sessions.get(&session_id).map(|session| {
             (
-                Arc::clone(&session.pty_write),
-                Arc::clone(&session.input_authority),
-                Arc::clone(&session.input_handoff),
+                Arc::clone(&session.handles.pty_write),
+                Arc::clone(&session.handles.input_authority),
+                Arc::clone(&session.handles.input_handoff),
             )
         })
     };
@@ -90,6 +90,57 @@ pub(super) async fn reclaim_desktop(
 }
 
 pub(super) async fn notify_desktop_window(server: &IpcServerState, window_id: super::WindowId) {
+    let _order = server.remote_control.inventory_order.lock().await;
+    let message = inventory(server, window_id).await;
+    let writers: Vec<_> = {
+        let shares = server.window_shares.read().await;
+        shares
+            .get(&window_id)
+            .into_iter()
+            .flat_map(|share| share.participants.values())
+            .filter(|participant| {
+                participant.session_controls == super::SessionControlSupport::Supported
+            })
+            .map(|participant| Arc::clone(&participant.writer))
+            .collect()
+    };
+    for writer in writers {
+        super::send_message(&writer, &message).await;
+    }
+}
+
+/// Send the window's inventory to this connection alone, if it opted in.
+///
+/// For a frame the connection itself caused: a peer that floods stale input
+/// fills its own output queue and not the other participants'. Whether it is
+/// still in the window is asked once its turn has come: a connection displaced
+/// while it waited is owed nothing more about the window it lost.
+pub(super) async fn send_inventory(context: &super::ClientDispatchContext<'_>) {
+    let _order = context.server.remote_control.inventory_order.lock().await;
+    let supported = context
+        .server
+        .window_shares
+        .read()
+        .await
+        .get(&context.window_id)
+        .and_then(|share| share.participant_for_writer(context.writer))
+        .is_some_and(|participant| {
+            participant.session_controls == super::SessionControlSupport::Supported
+        });
+    if supported {
+        let message = inventory(context.server, context.window_id).await;
+        super::send_message(context.writer, &message).await;
+    }
+}
+
+/// Who controls each of the window's sessions and its input generation, with
+/// the open requests and the machine's connected devices.
+///
+/// The caller holds `RemoteControl::inventory_order` until it has queued the
+/// answer. A registry read guard would not do: readers share it, and a control
+/// change needs none. An inventory that overtook a newer one would leave the
+/// client stamping, or refusing, keys by a generation that has gone.
+async fn inventory(server: &IpcServerState, window_id: super::WindowId) -> super::ServerMessage {
     let ids = server.workspace_manager.read().await.sessions_for_window(window_id);
     let mut generations = std::collections::HashMap::new();
     let mut requests = Vec::new();
@@ -101,6 +152,7 @@ pub(super) async fn notify_desktop_window(server: &IpcServerState, window_id: su
             .filter_map(|session_id| {
                 let session = sessions.get(&session_id)?;
                 let authority = session
+                    .handles
                     .input_authority
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -121,22 +173,7 @@ pub(super) async fn notify_desktop_window(server: &IpcServerState, window_id: su
             .collect();
         (holders, connected_devices(server, &sessions, now))
     };
-    let writers: Vec<_> = {
-        let shares = server.window_shares.read().await;
-        shares
-            .get(&window_id)
-            .into_iter()
-            .flat_map(|share| share.participants.values())
-            .filter(|participant| {
-                participant.session_controls == super::SessionControlSupport::Supported
-            })
-            .map(|participant| Arc::clone(&participant.writer))
-            .collect()
-    };
-    let message = super::ServerMessage::SessionControls { holders, generations, requests, devices };
-    for writer in writers {
-        super::send_message(&writer, &message).await;
-    }
+    super::ServerMessage::SessionControls { holders, generations, requests, devices }
 }
 
 /// Every connected phone or tablet with what it may do in its session. The
@@ -157,8 +194,11 @@ fn connected_devices(
             // A session that ended leaves its device connected but browsing.
             let open = device.session.and_then(|id| Some((id, sessions.get(&id)?)));
             let role = open.map_or(SessionDeviceRole::Viewing, |(_, live)| {
-                let authority =
-                    live.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let authority = live
+                    .handles
+                    .input_authority
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if authority.holder(now).is_some_and(|lease| lease.connection == connection) {
                     SessionDeviceRole::Controlling
                 } else if authority.pending(now).is_some_and(|ask| ask.connection == connection) {
@@ -519,11 +559,12 @@ async fn catalog(server: &IpcServerState) -> Vec<SessionEntry> {
             .take(256)
             .map(|(id, live)| {
                 let title = live
+                    .meta
                     .task_label
                     .as_deref()
-                    .or(live.icon_title.as_deref())
-                    .or(live.title.as_deref())
-                    .unwrap_or(&live.shell_name);
+                    .or(live.meta.icon_title.as_deref())
+                    .or(live.meta.title.as_deref())
+                    .unwrap_or(&live.meta.shell_name);
                 (
                     *id,
                     live.workspace_id,
@@ -532,10 +573,15 @@ async fn catalog(server: &IpcServerState) -> Vec<SessionEntry> {
                         workspace_id: live.workspace_id.to_full_string(),
                         window_id: None,
                         title: display(title, 256),
-                        cwd: live.cwd.as_ref().map(|cwd| display(&cwd.to_string_lossy(), 1024)),
-                        shell: display(&live.shell_name, 64),
+                        cwd: live
+                            .meta
+                            .cwd
+                            .as_ref()
+                            .map(|cwd| display(&cwd.to_string_lossy(), 1024)),
+                        shell: display(&live.meta.shell_name, 64),
                         workspace: None,
                         ai_state: live
+                            .meta
                             .ai_state
                             .as_ref()
                             .map(|state| agent_state(&state.state).name().to_owned()),
@@ -585,7 +631,7 @@ async fn read_pixels(
     }
     let images = {
         let sessions = server.live_sessions.read().await;
-        Arc::clone(&sessions.get(&id).ok_or(Refusal::SessionNotFound)?.terminal_images)
+        Arc::clone(&sessions.get(&id).ok_or(Refusal::SessionNotFound)?.handles.terminal_images)
     };
     let images = images.lock().await;
     if images.scene_revision() != pull.revision {
@@ -653,7 +699,11 @@ async fn capture_frame(
     let (term, images, gate) = {
         let sessions = server.live_sessions.read().await;
         let live = sessions.get(&id).ok_or(Refusal::SessionNotFound)?;
-        (Arc::clone(&live.term), Arc::clone(&live.terminal_images), Arc::clone(&live.exit_gate))
+        (
+            Arc::clone(&live.handles.term),
+            Arc::clone(&live.handles.terminal_images),
+            Arc::clone(&live.handles.exit_gate),
+        )
     };
     let mut stopped = gate.subscribe();
     let capture = async {

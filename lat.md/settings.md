@@ -193,7 +193,7 @@ All keybinding actions accept a string or array of strings (combo list, max 5 pe
 
 Actions cover: pane splits, focus directions, workspace splits, workspace cycling, tab management (new, Claude Code new/resume, Codex new/resume, Pi, close, next, prev, select 1-9), clipboard, scrolling, jump to previous prompt, jump to next prompt, jump to last failed command, command palette, find, zoom, settings, new window, and terminal shortcuts (word left/right, delete word, line start/end).
 
-`new_pi_tab` is listed and rebound beside the AI rows. Pi is a first-class provider, while the shortcut uses the [[client#Client#GPUI Client Spike#Tab Strip And Key Dispatch#A tool tab binds to its tool|negotiated launch path]] and deliberately has no resume partner. [[crates/scribe-client/src/settings/model.rs#keybinding_actions]] remains the single list the page renders from.
+`new_pi_tab` is listed and rebound beside the AI rows. Pi is a first-class provider, while the shortcut uses the [[client#Client#GPUI Client Spike#Tab Strip And Key Dispatch#A tool tab binds to its tool|negotiated launch path]] and deliberately has no resume partner. [[crates/scribe-client/src/settings/model.rs#KEYBINDING_SECTIONS]] is the single table the page renders from: its sections in order and each section's actions in order. The list of rows and the section each sits under used to be two things, a list in the model and four string predicates in the window.
 
 The settings window writes these keys itself — see [[settings#Settings#GPUI Settings Window#Shortcut capture]] — so a rebind is a keystroke rather than a config-file edit. A captured combo replaces the action's whole list; alternates beyond the first stay a `config.toml` feature.
 
@@ -227,7 +227,7 @@ Reset badge colors restores the eight default palette entries and releases any a
 
 The "Remote" page controls feature 013's opt-in Tailscale remote-control listener via the `[remote]` TOML table (), off by default. `remote.enabled` is the "Allow remote control from my devices" toggle; `remote.port` is the advanced TCP port.
 
-Both route through , which clamps the port to 1024–65535 — the same range the webview stepper enforces — so a hand-crafted IPC cannot persist an out-of-range value. The page's Tailscale line is the UX-003 statement of who may connect: the devices approved on this computer, the same as on the local network ([[crates/scribe-client/src/settings/window.rs#SettingsWindow#tailnet_note]]). When the host reports Tailscale absent it reads "Tailscale not detected" instead; the host resolves which over IPC with a `GetRemoteEnv` probe ([[crates/scribe-client/src/settings/server_action.rs#request_remote_env]]), failing closed to not detected on any error per FR-015. The line once named the Tailscale account this machine was signed in to, when that account's devices were who could connect; a tagged machine has no account, and showed a placeholder. Saving triggers the file-watcher → `ConfigReloaded` round-trip, which starts, stops, or rebinds the listener live (); the server is never restarted. The separate feature-014 LAN opt-in is .
+Both route through the settings write path, which clamps the port to 1024–65535 with the same constant the stepper is built from ([[common#Configuration#Numeric bounds]]). That range is what the settings window writes; a port typed into the file is bound as written. The page's Tailscale line is the UX-003 statement of who may connect: the devices approved on this computer, the same as on the local network ([[crates/scribe-client/src/settings/window.rs#SettingsWindow#tailnet_note]]). When the host reports Tailscale absent it reads "Tailscale not detected" instead; the host resolves which over IPC with a `GetRemoteEnv` probe ([[crates/scribe-client/src/settings/server_action.rs#request_remote_env]]), failing closed to not detected on any error per FR-015. The line once named the Tailscale account this machine was signed in to, when that account's devices were who could connect; a tagged machine has no account, and showed a placeholder. Saving triggers the file-watcher → `ConfigReloaded` round-trip, which starts, stops, or rebinds the listener live (); the server is never restarted. The separate feature-014 LAN opt-in is .
 
 ### Local Network Keys
 
@@ -267,11 +267,19 @@ The settings app uses the same singleton structure as the terminal client: a loc
 
 Singleton socket commands are one-line JSON payloads capped at 4 KiB before parsing, so a same-UID peer cannot force unbounded line allocation in the settings process. Focus commands may carry the launcher terminal rectangle; `run_settings` parses the same anchor from `SCRIBE_SETTINGS_ANCHOR` before singleton acquisition and window creation.
 
-That same socket also accepts a `quit` command from the client and server shutdown paths. The client sends it immediately for explicit `Quit Scribe`, and the server sends it after a short grace period once the last client disconnects, so the standalone settings window does not outlive the app while still tolerating fast reconnect handoffs. Socket-driven `quit` exits preserve the persisted `open` flag on both Linux and macOS so the next fresh Scribe launch restores settings only when the window had been open before app shutdown; native user closes still mark it closed.
+The standalone window serves that socket through [[crates/scribe-client/src/settings/window.rs#serve_settings_singleton]]. [[crates/scribe-client/src/settings/singleton.rs#start_settings_listener]] runs the accept loop on its own thread, reads a connection only when its peer is the current user, and hands each request to the GPUI thread.
+
+A `focus` request activates the window and re-centres it over the launcher rectangle it carried, the same pair of calls the in-app entry point makes on its retained handle. An unknown command is dropped and the listener keeps serving. So does a failed `accept` that will pass (out of descriptors, an aborted connection): the thread waits, with a bounded backoff, and accepts again, because a listener that gave up left the socket bound and unread and the next launch opened a second settings process. The terminal client's own singleton listener accepts through the same [[crates/scribe-client/src/settings/singleton.rs#accept_connection]], for the same reason: its socket left unread, a second launch started a second client where it should have focused the first.
+
+That same socket also accepts a `quit` command. The server sends it after a short grace period once the last client disconnects, so the standalone settings window does not outlive the app while still tolerating fast reconnect handoffs. The window flushes a pending theme preset, saves its geometry and quits the process.
 
 ## State Persistence
 
-Window geometry and open state are saved to the active flavor's state root, using `$XDG_STATE_HOME/scribe/settings_state.toml` for stable installs and `$XDG_STATE_HOME/scribe-dev/settings_state.toml` for `scribe-dev`, via .
+Window geometry is saved to the active flavor's state root: `$XDG_STATE_HOME/scribe/settings_state.toml` for stable installs and `$XDG_STATE_HOME/scribe-dev/settings_state.toml` for `scribe-dev`.
+
+The window writes it through [[crates/scribe-client/src/settings/state.rs#save]] on every path that closes it: the titlebar close control, the close-window shortcut, a close the window manager asks for, and a `quit` over the singleton socket. The standalone process's quit shortcut does the same. Each of these paths also writes a closed-preset step still waiting on its debounce, whose timer would otherwise die with the window. A maximized or fullscreen window is skipped, so the last windowed size stays on disk. The position is recorded only where the platform reports one (not on Wayland), and a record without one opens centred.
+
+The retired app also wrote an `open` flag to this file. Nothing reads it, so it is no longer written; a file that still carries it loads unchanged.
 
 The GPUI settings launch opens at its 1040×720 layout minimum when the display can hold it. [[crates/scribe-client/src/main.rs#TerminalView#open_or_focus_settings]] passes the launching terminal's live screen-space rectangle to [[crates/scribe-client/src/settings/window.rs#open_settings_window]].
 
@@ -477,6 +485,24 @@ The config-write and singleton logic stay 1:1 with the old app; only the HTML/CS
 
 The webview delivery is gone; its feature set lives in . The config-apply path is ported verbatim as  (routing every `{key, value}` edit through ), so the  semantics — clamps, enum parsing, keybinding routing, theme seeding — are unchanged. The one-shot server-action client is ported as  and its release/env/remote siblings.
 
+### One table per fixed key
+
+A fixed settings key is typed once, in [[crates/scribe-client/src/settings/fields.rs#FIELDS]], with the function that reads its current value beside the function that writes an edit.
+
+[[crates/scribe-client/src/settings/values.rs#current_value]] and [[crates/scribe-client/src/settings/apply.rs#apply_config_key]] are both a lookup in that table, so a control's read and its write cannot name different fields. Enums go through their serde tokens in both directions. Special storage stays a custom entry: the preset write that drops the inline theme, the prompt-bar font size that follows the terminal font while unset, the update interval shown in hours and stored in seconds, and the participant limit whose `0` is stored as none.
+
+A keybinding write goes through the same serialized map [[crates/scribe-client/src/settings/values.rs#keybinding_combos]] reads from, so the 56 actions need no per-action setter. An action the config has no field for is refused by name rather than dropped.
+
+Outside the table are the keys that cannot be rows. Four families are computed: `theme.<color>`, `ai_states.<state>.<field>`, `workspaces.badge_colors.<n>` and `keybindings.<action>`. The structural commands are `workspaces.add_root`, `workspaces.remove_root`, `workspaces.reset_badge_colors`, `terminal.smart_selection` and its reset. Those remain functions in the two modules.
+
+A control row in [[crates/scribe-client/src/settings/model.rs#page_controls]] still names its key, because the page inventory is a separate fact from how a key is stored.
+
+### Steppers and their ranges
+
+A stepper's range is not typed in the page model. [[crates/scribe-client/src/settings/model.rs#stepper]] takes the shared range constant, and the key's entry in the field table clamps a write with the same constant ([[common#Configuration#Numeric bounds]]).
+
+A value can still sit outside a stepper's range: a settings range is narrower than what a file may hold, and an unset prompt-bar size reads the terminal font size. [[crates/scribe-client/src/settings/window.rs#stepped_value]] never moves such a value against the pressed direction. A press that would not change the value writes nothing, so `+` on a value already above the range leaves it alone and `−` steps it down, where the write path holds it to the range.
+
 ### Page model
 
 The eleven settings pages are described by
@@ -527,6 +553,34 @@ the saved number because a stepper rests closed; otherwise
 discards a pending closed-preset step, closes a color picker, clears a preset
 filter, closes its menu, then clears page search. Titlebar window controls claim
 Enter/Space only, letting settings-wide keys continue to the root.
+
+Closing the menu on Escape is the same close every other path runs, so the hovered preset's page-wide preview and the keyboard highlight go with it. The row under the pointer is removed with the menu and sends no hover-leave, which is why the close cannot rely on one.
+
+### Transient state lives in child modules
+
+The window's transient interaction state is being moved out of loose fields on `SettingsWindow` into child modules under `settings/window/`, each owning its fields and exposing the operations that must happen together.
+
+[[crates/scribe-client/src/settings/window/input_field.rs#InputField]] is one native text input: focus handle, text, the range an input method is composing, and the rejection under the field. The window holds three (the workspace-root path, the shared inline editor, the theme menu's filter) and reaches the active one through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#input_mut]]. All three register with the platform through the one [[crates/scribe-client/src/settings/window.rs#native_input_host]].
+
+[[crates/scribe-client/src/settings/window/choice_menu.rs#ChoiceMenu]] is the one dropdown that can be open: the control it belongs to, the row the keyboard is on, the theme filter, the scroll position, and the preset previewed under the pointer. Its fields are private and it has one `close`, so no path can close the menu partway; the stale preview after Escape was exactly that. Its `dismiss` is one Escape press: filter text, then the menu, then the page search behind it.
+
+Still loose on the window, for a later pass: the inline edit's control and opening value, the listening shortcut row, the color palette, the closed-preset debounce, and the active-input and selection markers.
+
+### The window's copy of the config
+
+The settings window renders from its own copy of the config, and Smart Selection is written back as a whole table built from that copy, so the copy must never be something other than the user's file when a write happens.
+
+The copy is refreshed after each of the window's own commits and, through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#refresh_from_disk]], whenever the window comes back to the front, which is when the file is most likely to have changed under it.
+
+When `config.toml` does not load, the copy is the client's fail-closed settings ([[client#Config Watching#Startup fallback]]) and the window remembers that. While it does, [[crates/scribe-client/src/settings/window.rs#SettingsWindow#refuse_edit_against_fallback]] stops every commit before the write path: if the file still does not load the edit is refused with the one-line reason, and if it now loads the window adopts it and asks for the edit again instead of writing a table derived from the fallback over the user's rules.
+
+### Leaving a page
+
+A page changes in two ways, and both clear the same transient UI through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#show_page]]: the status line, an open choice menu with its filter, highlight and preview, an open color palette, a listening shortcut row, and the shared scroller's offset.
+
+[[crates/scribe-client/src/settings/window.rs#SettingsWindow#select_page]] is a click or key in the contents list. It saves an open Smart Selection or exact-entry edit first and stays on the page when that edit is invalid. [[crates/scribe-client/src/settings/window.rs#SettingsWindow#align_page_to_search]] is a search that no longer matches the page it was typed on. The query has already changed, so it cannot refuse: a valid open edit is saved, as on every other way off its row, and an invalid one is dropped with the row.
+
+What a page loads on its first visit stays with the caller. The release list loads on both paths. The Remote page's trust refresh starts only from a direct visit or its Refresh action, never from a search keystroke; a search that lands there shows the "use Refresh" hint.
 
 Action controls route through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#run_action]], which is the single live entry point into [[crates/scribe-client/src/settings/server_action.rs]] — the update check, the release list, the keystore preflight, and the whole LAN trust surface below.
 
@@ -637,6 +691,20 @@ Both sides of the comparison are folded by [[crates/scribe-client/src/settings/w
 
 Rows are labelled by [[crates/scribe-client/src/settings/model.rs#keybinding_label]] in the same sentence case the rest of the pages use (`New Claude resume tab`), where the page previously showed the raw action name with its underscores swapped for spaces. Search also matches a row's combos, so the page answers "what is on Ctrl+Shift?" as well as "what runs the palette?".
 
+### Server actions run on a worker
+
+Every server round trip the settings window makes is blocking socket I/O, so none of them runs on the GPUI thread, which also paints every terminal window of the process.
+
+[[crates/scribe-client/src/settings/window.rs#SettingsWindow#run_server_action]] paints the action's pending line in the status bar, hands the blocking exchange to a thread through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#spawn_server_work]], and applies the result on the GPUI thread when it arrives. The worker takes no window state. A window closed in the meantime drops the result, so a gated edit is never written for a window that is gone.
+
+[[crates/scribe-client/src/settings/window/server_actions.rs#ActionsInFlight]] admits one action per [[crates/scribe-client/src/settings/window/server_actions.rs#ServerActionKind]] at a time: every trust action (they read and replace the same state), the keystore probe (the gated toggle and the manual check), and the update check. A click that would start a second one of a kind is refused and told to try again, naming the action it waits behind. The one exception is the env-persistence toggle flipped on while a keystore probe is running: it waits for that probe and is decided by its answer. Kinds are independent of each other, so a slow update check does not hold up the Remote page.
+
+The window has one status line, and results can arrive in any order. [[crates/scribe-client/src/settings/window/server_actions.rs#completion_owns_status]] lets a finished action write it only while the line is still that action's own pending line (or a refused click's answer to it, or empty); a line something newer wrote stays, and the older result is dropped. A page change keeps the pending line of an action still in flight, so its result does not appear unannounced on another page.
+
+A completion re-checks what its click assumed. The gated env-persistence edit is written only if the toggle is still off. "Trust it" checks addability at the click, and nothing can change the trust state between that check and the worker's request, because only a trust action's completion writes it.
+
+The manual update check waits up to 30 s, above the 20 s the server allows its own request, so the server's answer arrives first. The other round trips keep their 3 s bound.
+
 ### Environment preflight
 
 The environment page pairs the `terminal.env_persistence.enabled` toggle with a manual "Check keystore availability" action; both reach .
@@ -685,10 +753,10 @@ Three surfaces in the running terminal window open the settings window, and all 
 
  is that single handler. The `settings` keybinding reaches it through ; the palette's "Open Settings" row lowers onto the same  via ; and the status bar's far-right settings gear activates it through the `on_settings` handler wired in `render_status_bar`. Because GPUI is multi-window in one process, the window is opened in place rather than by spawning a second binary the way the winit client had to.
 
-The handle the open returns is retained on the view, and that handle *is* the deduplication: a later request updates it, which fails once the window has been closed, and a live update activates the existing window instead of stacking a duplicate. The cross-process singleton below is deliberately not consulted from this path — its primary holds an exclusive `flock` for the settings window's whole lifetime, so acquiring it from the terminal window would park the live shell on a lock rather than answer a keystroke.
+The handle the open returns is retained on the view, and that handle *is* the deduplication: a later request updates it, which fails once the window has been closed, and a live update activates the existing window instead of stacking a duplicate. The cross-process singleton below is deliberately not consulted from this path: it belongs to the standalone `--settings` process, and a window opened here neither binds nor serves `settings.sock`.
 
 ### Singleton and launch
 
  absorbs the `settings.lock`/`settings.sock` singleton unchanged;  splits the path resolution out so a second `--settings` launch hands focus (with the launcher anchor) to the running window instead of opening a duplicate.
 
-Window geometry persists via . During side-by-side development the old GTK app stays the sole live-config writer; this window is pointed at a separate dev config via the `SCRIBE_CONFIG_DIR` override that  already honours, so the two never race on `config.toml`.
+Window geometry persists as [[settings#State Persistence]] describes. During side-by-side development the old GTK app stays the sole live-config writer; this window is pointed at a separate dev config via the `SCRIBE_CONFIG_DIR` override that  already honours, so the two never race on `config.toml`.

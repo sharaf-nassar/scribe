@@ -166,6 +166,30 @@ fn prompt_response_echoes_request_id_and_decision() {
 }
 
 // @lat: [[test#GPUI OSC 52 Clipboard Bridge#Primary read skips empty content]]
+/// An "always" answered in a local window settles this machine's policy; one
+/// answered in a remote window settles nothing here. It used to be written to
+/// this machine's `terminal.clipboard.*` all the same, which changed what
+/// programs in this machine's OWN sessions may do with the clipboard because
+/// of an answer about a session on another machine.
+#[test]
+fn only_an_always_given_in_a_local_window_settles_this_machines_policy() {
+    use scribe_common::config::ClipboardMode;
+
+    let local = AnsweredIn::LocalWindow;
+    assert_eq!(settled_mode(ClipboardDecision::AlwaysAllow, local), Some(ClipboardMode::Allow));
+    assert_eq!(settled_mode(ClipboardDecision::AlwaysDeny, local), Some(ClipboardMode::Deny));
+    assert_eq!(settled_mode(ClipboardDecision::AllowOnce, local), None);
+    assert_eq!(settled_mode(ClipboardDecision::DenyOnce, local), None);
+    for decision in [
+        ClipboardDecision::AlwaysAllow,
+        ClipboardDecision::AlwaysDeny,
+        ClipboardDecision::AllowOnce,
+        ClipboardDecision::DenyOnce,
+    ] {
+        assert_eq!(settled_mode(decision, AnsweredIn::RemoteWindow), None, "{decision:?}");
+    }
+}
+
 #[test]
 fn read_primary_returns_none_on_empty_and_some_on_content() {
     let mut cb = FakeClipboard::available();

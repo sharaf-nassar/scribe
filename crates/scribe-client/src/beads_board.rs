@@ -12,18 +12,20 @@ use gpui::{
 pub use crate::beads_board_a2::BEADS_BOARD_HEIGHT;
 use crate::beads_board_a2::{
     self, A2Input, CHEV_BOTTOM, CHEV_RIGHT, CHEV_SIZE, FLOOR_GRIP_H, FLOOR_GRIP_TOP, FLOOR_GRIP_W,
-    LANE_FADE_H, LaneScroll, QueueLane, RailState, RowView, VoidCopy, ZOOM_GAP, ZOOM_GLYPH_H,
-    ZOOM_GLYPH_W, ZOOM_LEFT, ZOOM_TOP, compact_relative_age, count_to_f32, queue_name,
+    LANE_FADE_H, LaneScroll, QUEUES, QueueLane, RailState, RowView, VoidCopy, ZOOM_GAP,
+    ZOOM_GLYPH_H, ZOOM_GLYPH_W, ZOOM_LEFT, ZOOM_TOP, compact_relative_age, count_to_f32, find_card,
+    queue_items_mut, queue_name, queue_position, queue_total_mut,
 };
 use crate::beads_flow::{
     FlowBandControl, FlowLayout, FlowNodeControl, FlowRender, FlowTrace, layout_flow,
 };
-use crate::beads_panel::{BeadsPanels, snapshot_card};
+use crate::beads_panel::BeadsPanels;
 use crate::button::stop_activation_key;
 use crate::fonts::TERMINAL_FONT_FAMILY;
 use crate::layout::Rect;
 use crate::opacity::surface;
 use crate::restore_replay::round_positive_f32_to_u16;
+use crate::window_state::BoardFurniture;
 use scribe_common::ids::{SessionId, WorkspaceId};
 use scribe_common::protocol::{
     BeadsBoardItem, BeadsBoardSnapshot, BeadsBoardState, BeadsEpicGraph, BeadsEpicGraphOutcome,
@@ -80,39 +82,82 @@ pub enum CollapsedLaneState {
     Pinned,
 }
 
-/// Reader-owned snapshots plus GPUI-owned hover/pin intent.
+/// Everything one workspace's board holds: the reader-owned snapshot plus the
+/// GPUI-owned hover, pin, scroll and Flow intent that belong to it.
 ///
-/// Every one of these is keyed by workspace because a board is a region's own
-/// furniture: two regions side by side each own a board, and pinning or
-/// hovering one says nothing about the other.
+/// One value per workspace, so a board has one lifetime.
+/// [`BeadsBoards::forget_where`] ends it by dropping this value, and a fact
+/// added here is covered by that reset without being listed anywhere else.
 #[derive(Debug, Clone, Default)]
-pub struct BeadsBoards {
-    states: HashMap<WorkspaceId, BeadsBoardState>,
-    retry_after: HashMap<WorkspaceId, Instant>,
-    /// Which of a board's hover sources the pointer is on, per workspace.
-    /// An entry with no sources left is a board inside its grace period.
-    hovered: HashMap<WorkspaceId, u8>,
-    pinned: HashSet<WorkspaceId>,
-    /// Pins read back from the window record, held until their region shows
-    /// up. A restored pin names a workspace the layout has not adopted yet, and
-    /// pruning against the live layout would drop it before it could apply.
-    pending_pins: HashSet<WorkspaceId>,
-    hover_expires: HashMap<WorkspaceId, Instant>,
-    /// Which queue (Blocked or Done), if either, a workspace has pinned its
-    /// collapsed lane open. At most one: pinning one queue replaces the
-    /// other, the one-pinned-lane rule the mock draws.
-    lane_pinned: HashMap<WorkspaceId, BeadsIssueQueue>,
-    /// Lane pins read back from the window record, held until their region
-    /// shows up — the lane-level twin of `pending_pins`.
-    pending_lane_pins: HashMap<WorkspaceId, BeadsIssueQueue>,
-    /// The one collapsed-lane drawer a workspace has open by hover or focus,
-    /// and which of its sources still holds it open. Only one drawer is ever
-    /// open per workspace (A2-I1), so entering a different queue replaces
-    /// this outright rather than tracking Blocked and Done independently. An
+struct WorkspaceBoard {
+    /// `None` until the first server state arrives. Hover and pin intent can
+    /// create this value earlier, and "nothing heard yet" has to stay
+    /// distinguishable from every state the server can send.
+    state: Option<BeadsBoardState>,
+    retry_after: Option<Instant>,
+    /// Which of the board's hover sources the pointer is on. `Some(0)` is a
+    /// board inside its grace period; `None` is a board nothing holds open.
+    hovered: Option<u8>,
+    hover_expires: Option<Instant>,
+    pinned: bool,
+    /// Which queue (Blocked or Done), if either, has its collapsed lane
+    /// pinned open. At most one: pinning one queue replaces the other, the
+    /// one-pinned-lane rule the mock draws.
+    lane_pinned: Option<BeadsIssueQueue>,
+    /// The one collapsed-lane drawer open by hover or focus, and which of
+    /// its sources still holds it open. Only one drawer is ever open per
+    /// workspace (A2-I1), so entering a different queue replaces this
+    /// outright rather than tracking Blocked and Done independently. An
     /// entry whose sources are all gone is a drawer inside its grace period,
     /// the same shape `hovered` gives the board itself.
-    lane_hovered: HashMap<WorkspaceId, (BeadsIssueQueue, u8)>,
-    lane_hover_expires: HashMap<WorkspaceId, Instant>,
+    lane_hovered: Option<(BeadsIssueQueue, u8)>,
+    lane_hover_expires: Option<Instant>,
+    /// A board dragged off the designed height. Per workspace and not per
+    /// window like the text size, because the strip a pinned board takes
+    /// comes out of that region's terminal and no other's.
+    height: Option<f32>,
+    /// How far each of the five lanes is wheeled down its own rows, in
+    /// pixels (A2-I7). Per workspace and per lane, like every other board
+    /// gesture: two regions scroll their own Ready lanes independently. Live
+    /// view state, never a preference -- it is cleared with the workspace and
+    /// reset when a queue's membership changes, and no window record restores
+    /// it.
+    lane_scroll: LaneScroll,
+    /// Cards painted in their requested lane until a write result and the
+    /// authoritative board snapshot settle that request, by issue id.
+    optimistic_drops: HashMap<String, OptimisticDrop>,
+    /// The Flow strip this workspace is showing instead of its lanes.
+    flow: Option<FlowView>,
+    /// The one in-flight epic-graph request, newest wins. Presence is the
+    /// fence: mode exit, workspace loss and capability withdrawal all clear
+    /// it, so a reply that outlived its request finds no match.
+    pending_flow: Option<PendingFlow>,
+}
+
+/// What a previous run of this window recorded for one workspace's board,
+/// held until that workspace's region shows up.
+///
+/// Kept apart from [`WorkspaceBoard`] because it outlives the reset: a
+/// restored pin names a workspace the layout has not adopted yet, and pruning
+/// it against the live layout would drop it before it could apply.
+#[derive(Debug, Clone, Default)]
+struct RestoredBoard {
+    pinned: bool,
+    lane_pin: Option<BeadsIssueQueue>,
+    height: Option<f32>,
+}
+
+/// Reader-owned snapshots plus GPUI-owned hover/pin intent.
+///
+/// Per-workspace state lives in one [`WorkspaceBoard`] each because a board
+/// is a region's own furniture: two regions side by side each own a board,
+/// and pinning or hovering one says nothing about the other. What is left on
+/// this struct is window-wide (text scale, the clipboard request, the one
+/// gesture in flight) or ordered across workspaces (the Flow queues).
+#[derive(Debug, Clone, Default)]
+pub struct BeadsBoards {
+    workspaces: HashMap<WorkspaceId, WorkspaceBoard>,
+    restored: HashMap<WorkspaceId, RestoredBoard>,
     /// Text a card asked to put on the clipboard, drained by the view on the
     /// next frame. The board is built by a free function with no reach into
     /// the window's clipboard handle, so the request is parked here the way
@@ -121,20 +166,6 @@ pub struct BeadsBoards {
     /// Steps away from the board's designed text size, one tenth each. Held as
     /// steps rather than a factor so the default stays a plain `Default`.
     text_scale_steps: i8,
-    /// Boards dragged off the designed height, by workspace. Per workspace and
-    /// not per window like the text size, because the strip a pinned board
-    /// takes comes out of that region's terminal and no other's.
-    heights: HashMap<WorkspaceId, f32>,
-    /// Board heights read from the window record, held until their regions
-    /// appear -- the height twin of `pending_pins`.
-    pending_heights: HashMap<WorkspaceId, f32>,
-    /// How far each of a workspace's five lanes is wheeled down its own rows,
-    /// in pixels (A2-I7). Per workspace and per lane, like every other board
-    /// gesture: two regions scroll their own Ready lanes independently. Live
-    /// view state, never a preference -- it is cleared with the workspace and
-    /// reset when a queue's membership changes, and no window record restores
-    /// it.
-    lane_scroll: HashMap<WorkspaceId, LaneScroll>,
     /// The bottom-bar drag in flight, if any.
     resize: Option<BoardResize>,
     /// Eligible card press waiting for GPUI's native drag arm.
@@ -144,21 +175,12 @@ pub struct BeadsBoards {
     /// Card move armed from the keyboard (Space on a focused eligible row),
     /// the keyboard twin of `card_press`/`card_drag` (A2-I6).
     card_key_move: Option<CardKeyMove>,
-    /// Cards painted in their requested lane until a write result and the
-    /// authoritative board snapshot settle that request.
-    optimistic_drops: HashMap<(WorkspaceId, String), OptimisticDrop>,
     /// Whether the server offered `beads_flow` on this connection. A board
     /// never enters Flow without it, so losing the bit on reconnect drops
     /// every open graph rather than leaving one nothing can refresh.
     flow_enabled: bool,
-    /// The Flow strip each workspace is showing instead of its lanes.
-    flows: HashMap<WorkspaceId, FlowView>,
     /// Workspaces in the order their Flow strips opened, oldest first.
     flow_open_order: VecDeque<WorkspaceId>,
-    /// One in-flight epic-graph request per workspace, newest wins. Presence
-    /// is the fence: mode exit, workspace loss and capability withdrawal all
-    /// drop the entry, so a reply that outlived its request finds no match.
-    pending_flows: HashMap<WorkspaceId, PendingFlow>,
     /// Epic-graph requests the view drains on its next frame, mirroring how
     /// the panel parks its detail requests.
     flow_requests: VecDeque<(WorkspaceId, String)>,
@@ -189,7 +211,7 @@ pub struct FlowView {
     /// exit or a re-opened graph.
     pub hovered_issue_id: Option<String>,
     /// Which of `FlowHoverSource`'s bits currently hold `hovered_issue_id`
-    /// open, the Flow twin of `lane_hovered`'s per-queue bitmask.
+    /// open, the Flow twin of a collapsed lane's per-queue bitmask.
     hover_sources: u8,
 }
 
@@ -233,7 +255,7 @@ pub struct CardDragPoint {
 struct CardDragPress {
     workspace_id: WorkspaceId,
     source: BeadsBoardItem,
-    source_lane: u8,
+    source_lane: BeadsIssueQueue,
     origin: CardDragPoint,
 }
 
@@ -241,9 +263,9 @@ struct CardDragPress {
 pub struct CardDragState {
     pub workspace_id: WorkspaceId,
     pub source: BeadsBoardItem,
-    pub source_lane: u8,
+    pub source_lane: BeadsIssueQueue,
     pub pointer: CardDragPoint,
-    pub hovered_lane: Option<u8>,
+    pub hovered_lane: Option<BeadsIssueQueue>,
 }
 
 /// A card move armed from the keyboard (Space on a focused eligible row),
@@ -255,14 +277,14 @@ pub struct CardDragState {
 struct CardKeyMove {
     workspace_id: WorkspaceId,
     source: BeadsBoardItem,
-    source_lane: u8,
-    target_lane: u8,
+    source_lane: BeadsIssueQueue,
+    target_lane: BeadsIssueQueue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OptimisticDrop {
-    source_lane: u8,
-    target_lane: u8,
+    source_lane: BeadsIssueQueue,
+    target_lane: BeadsIssueQueue,
     generation: Option<u64>,
 }
 
@@ -281,8 +303,8 @@ pub struct CardDragGhost {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardDragPaint {
     pub source_id: String,
-    pub source_lane: u8,
-    pub target_lane: Option<u8>,
+    pub source_lane: BeadsIssueQueue,
+    pub target_lane: Option<BeadsIssueQueue>,
 }
 
 impl BeadsBoards {
@@ -294,9 +316,11 @@ impl BeadsBoards {
     pub fn set_flow_enabled(&mut self, enabled: bool) {
         self.flow_enabled = enabled;
         if !enabled {
-            self.flows.clear();
+            for board in self.workspaces.values_mut() {
+                board.flow = None;
+                board.pending_flow = None;
+            }
             self.flow_open_order.clear();
-            self.pending_flows.clear();
             self.flow_requests.clear();
         }
     }
@@ -311,16 +335,26 @@ impl BeadsBoards {
             return;
         }
         let Some(epic_id) = card.parent_epic_id.clone() else { return };
-        self.pending_flows.insert(
-            workspace_id,
-            PendingFlow { epic_id: epic_id.clone(), cursor_issue_id: card.id.clone() },
-        );
+        self.workspaces.entry(workspace_id).or_default().pending_flow =
+            Some(PendingFlow { epic_id: epic_id.clone(), cursor_issue_id: card.id.clone() });
         self.flow_requests.push_back((workspace_id, epic_id));
     }
 
     /// Drain one parked epic-graph request.
     pub fn take_flow_request(&mut self) -> Option<(WorkspaceId, String)> {
         self.flow_requests.pop_front()
+    }
+
+    /// The oldest queued epic-graph request for a workspace in `live`. A
+    /// request for any other workspace stays queued until a frame retires its
+    /// region or adopts it.
+    pub fn take_flow_request_in(
+        &mut self,
+        live: &HashSet<WorkspaceId>,
+    ) -> Option<(WorkspaceId, String)> {
+        let index =
+            self.flow_requests.iter().position(|(workspace_id, _)| live.contains(workspace_id))?;
+        self.flow_requests.remove(index)
     }
 
     /// Apply one epic-graph reply against the live fence.
@@ -335,32 +369,26 @@ impl BeadsBoards {
         epic_id: &str,
         outcome: BeadsEpicGraphOutcome,
     ) -> bool {
-        let Some(pending) = self.pending_flows.get(&workspace_id) else { return false };
-        if pending.epic_id != epic_id {
-            return false;
-        }
-        let BeadsEpicGraphOutcome::Graph(graph) = outcome else {
-            self.pending_flows.remove(&workspace_id);
+        let scale = self.text_scale();
+        let Some(board) = self.workspaces.get_mut(&workspace_id) else { return false };
+        let Some(pending) = board.pending_flow.take_if(|pending| pending.epic_id == epic_id) else {
             return false;
         };
-        let cursor_issue_id = pending.cursor_issue_id.clone();
-        self.pending_flows.remove(&workspace_id);
-        let Ok(layout) = layout_flow(&graph, self.text_scale()) else { return false };
+        let BeadsEpicGraphOutcome::Graph(graph) = outcome else { return false };
+        let cursor_issue_id = pending.cursor_issue_id;
+        let Ok(layout) = layout_flow(&graph, scale) else { return false };
         if !graph.nodes.iter().any(|node| node.id == cursor_issue_id) {
             return false;
         }
-        self.flows.insert(
-            workspace_id,
-            FlowView {
-                epic_id: epic_id.to_owned(),
-                cursor_issue_id,
-                graph: *graph,
-                layout,
-                scroll_x: 0.0,
-                hovered_issue_id: None,
-                hover_sources: 0,
-            },
-        );
+        board.flow = Some(FlowView {
+            epic_id: epic_id.to_owned(),
+            cursor_issue_id,
+            graph: *graph,
+            layout,
+            scroll_x: 0.0,
+            hovered_issue_id: None,
+            hover_sources: 0,
+        });
         self.flow_open_order.retain(|candidate| *candidate != workspace_id);
         self.flow_open_order.push_back(workspace_id);
         true
@@ -368,16 +396,20 @@ impl BeadsBoards {
 
     /// The Flow strip `workspace_id` is showing, if it is in Flow at all.
     pub fn flow(&self, workspace_id: WorkspaceId) -> Option<&FlowView> {
-        self.flows.get(&workspace_id)
+        self.workspaces.get(&workspace_id)?.flow.as_ref()
+    }
+
+    fn flow_mut(&mut self, workspace_id: WorkspaceId) -> Option<&mut FlowView> {
+        self.workspaces.get_mut(&workspace_id)?.flow.as_mut()
     }
 
     /// Copy out everything painting this workspace's Flow strip needs.
     ///
-    /// Takes `&self` so the caller can read it through the guard it is already
-    /// holding for the rest of the render pass. The strip cannot look this up
-    /// for itself: painting happens inside that guard, and `Mutex` is not
-    /// reentrant, so a second lock would deadlock every board — lanes
-    /// included, since the lookup would precede the is-this-Flow test.
+    /// Takes `&self` so the caller can read it through the guard it already
+    /// holds while it assembles the strip's inputs. The strip must not look
+    /// this up for itself: it is a cached view that repaints only when the
+    /// inputs [`BoardStrip::same_inputs`] diffs have changed, so a value read
+    /// from the store at paint time would go stale without anything noticing.
     pub fn flow_snapshot(&self, workspace_id: WorkspaceId) -> Option<FlowStripSnapshot> {
         let flow = self.flow(workspace_id)?;
         Some(FlowStripSnapshot {
@@ -395,9 +427,11 @@ impl BeadsBoards {
 
     /// Leave Flow and return to lanes, discarding any request in flight.
     pub fn exit_flow(&mut self, workspace_id: WorkspaceId) -> bool {
-        let left = self.flows.remove(&workspace_id).is_some();
+        let left = self.workspaces.get_mut(&workspace_id).is_some_and(|board| {
+            board.pending_flow = None;
+            board.flow.take().is_some()
+        });
         self.flow_open_order.retain(|candidate| *candidate != workspace_id);
-        self.pending_flows.remove(&workspace_id);
         left
     }
 
@@ -418,7 +452,7 @@ impl BeadsBoards {
     /// a node activation. Retargeting the detail panel from the same seam is
     /// a separate slice.
     pub fn move_flow_cursor(&mut self, workspace_id: WorkspaceId, issue_id: &str) -> bool {
-        let Some(flow) = self.flows.get_mut(&workspace_id) else { return false };
+        let Some(flow) = self.flow_mut(workspace_id) else { return false };
         if flow.cursor_issue_id == issue_id {
             return false;
         }
@@ -452,6 +486,20 @@ impl BeadsBoards {
         }
     }
 
+    /// Forget every live-agent binding because the server connection was
+    /// replaced. Returns whether any was held, so the caller can repaint.
+    ///
+    /// The server drops its own bindings when the owner connection goes away
+    /// and never replays them on attach, so after a reconnect it holds none.
+    /// A binding kept here could then never be cleared: the server skips the
+    /// clear for a session it already considers unbound. A still-running
+    /// agent gets its halo back the next time it reports its issue.
+    pub fn reconnected(&mut self) -> bool {
+        let had_bindings = !self.live_issues.is_empty();
+        self.live_issues.clear();
+        had_bindings
+    }
+
     /// Issues a live session in this window is on, for the Flow renderer.
     #[must_use]
     pub fn live_issue_ids(&self) -> HashSet<String> {
@@ -474,7 +522,7 @@ impl BeadsBoards {
         source: FlowHoverSource,
         entered: bool,
     ) -> bool {
-        let Some(flow) = self.flows.get_mut(&workspace_id) else { return false };
+        let Some(flow) = self.flow_mut(workspace_id) else { return false };
         let tracked = flow.hovered_issue_id.as_deref();
         let sources = match tracked {
             Some(current) if current == issue_id => {
@@ -509,7 +557,7 @@ impl BeadsBoards {
     /// budget fails layout instead — so a wheel anywhere over the strip moves
     /// it horizontally regardless of which way the pointer scrolled.
     pub fn scroll_flow(&mut self, workspace_id: WorkspaceId, delta_x: f32, board: Rect) -> bool {
-        let Some(flow) = self.flows.get_mut(&workspace_id) else { return false };
+        let Some(flow) = self.flow_mut(workspace_id) else { return false };
         let span = (flow.layout.width - board.width).max(0.0);
         let next = (flow.scroll_x + delta_x).clamp(0.0, span);
         if (next - flow.scroll_x).abs() < f32::EPSILON {
@@ -520,11 +568,11 @@ impl BeadsBoards {
     }
 
     /// Every lane's scroll offset for `workspace_id`, for the frame painting
-    /// it (A2-I7). Read through the guard the render pass already holds, the
-    /// way `flow_snapshot` is.
+    /// it (A2-I7). Read by the caller as a strip input, the way
+    /// `flow_snapshot` is.
     #[must_use]
     pub fn lane_scroll(&self, workspace_id: WorkspaceId) -> LaneScroll {
-        self.lane_scroll.get(&workspace_id).copied().unwrap_or_default()
+        self.workspaces.get(&workspace_id).map(|board| board.lane_scroll).unwrap_or_default()
     }
 
     /// Scroll whichever lane, tab, or drawer the pointer is over, clamped to
@@ -549,7 +597,7 @@ impl BeadsBoards {
         let Some((queue, span)) = self.wheeled_lane(workspace_id, board, pointer) else {
             return false;
         };
-        let offset = self.lane_scroll.entry(workspace_id).or_default().at_mut(queue);
+        let offset = self.workspaces.entry(workspace_id).or_default().lane_scroll.at_mut(queue);
         let next = (*offset + travel).clamp(0.0, span);
         if (next - *offset).abs() < f32::EPSILON {
             return false;
@@ -567,7 +615,7 @@ impl BeadsBoards {
         board: Rect,
         pointer: CardDragPoint,
     ) -> Option<(BeadsIssueQueue, f32)> {
-        let snapshot = self.states.get(&workspace_id).and_then(state_snapshot)?;
+        let snapshot = self.state(workspace_id).and_then(state_snapshot)?;
         let input = A2Input {
             snapshot,
             rail: RailState {
@@ -593,7 +641,7 @@ impl BeadsBoards {
         issue_id: &str,
         viewport_width: f32,
     ) -> bool {
-        let Some(flow) = self.flows.get_mut(&workspace_id) else { return false };
+        let Some(flow) = self.flow_mut(workspace_id) else { return false };
         let Some(issue_index) = flow.graph.nodes.iter().position(|node| node.id == issue_id) else {
             return false;
         };
@@ -624,14 +672,19 @@ impl BeadsBoards {
     /// returns to lanes rather than clipping nodes out of sight.
     fn relayout_flows(&mut self) {
         let scale = self.text_scale();
-        self.flows.retain(|_, flow| {
-            let Ok(layout) = layout_flow(&flow.graph, scale) else { return false };
+        for board in self.workspaces.values_mut() {
+            let Some(flow) = board.flow.as_mut() else { continue };
+            let Ok(layout) = layout_flow(&flow.graph, scale) else {
+                board.flow = None;
+                continue;
+            };
             let span = (layout.width - flow.layout.width).min(0.0);
             flow.scroll_x = (flow.scroll_x + span).max(0.0);
             flow.layout = layout;
-            true
+        }
+        self.flow_open_order.retain(|workspace_id| {
+            self.workspaces.get(workspace_id).is_some_and(|board| board.flow.is_some())
         });
-        self.flow_open_order.retain(|workspace_id| self.flows.contains_key(workspace_id));
     }
 
     /// Replace one server snapshot and report cards whose authoritative lane
@@ -640,51 +693,24 @@ impl BeadsBoards {
         &mut self,
         workspace_id: WorkspaceId,
         state: BeadsBoardState,
-    ) -> Vec<(BeadsBoardItem, u8)> {
-        if !matches!(state, BeadsBoardState::Unavailable { .. }) {
-            self.retry_after.remove(&workspace_id);
-        }
+    ) -> Vec<(BeadsBoardItem, BeadsIssueQueue)> {
         if matches!(state, BeadsBoardState::NotDetected) {
-            self.hovered.remove(&workspace_id);
-            self.pinned.remove(&workspace_id);
-            self.hover_expires.remove(&workspace_id);
-            self.lane_pinned.remove(&workspace_id);
-            self.lane_hovered.remove(&workspace_id);
-            self.lane_hover_expires.remove(&workspace_id);
-            self.heights.remove(&workspace_id);
-            self.pending_heights.remove(&workspace_id);
-            self.pending_pins.remove(&workspace_id);
-            self.pending_lane_pins.remove(&workspace_id);
-            self.lane_scroll.remove(&workspace_id);
-            self.exit_flow(workspace_id);
-            if self.resize.is_some_and(|drag| drag.workspace_id == workspace_id) {
-                self.resize = None;
-            }
-            if self.card_press.as_ref().is_some_and(|press| press.workspace_id == workspace_id)
-                || self.card_drag.as_ref().is_some_and(|drag| drag.workspace_id == workspace_id)
-            {
-                self.end_card_drag();
-            }
-            if self.card_key_move.as_ref().is_some_and(|mv| mv.workspace_id == workspace_id) {
-                self.card_key_move = None;
-            }
+            // The project is gone but the region may not be: the board ends
+            // exactly as it does for a closed region, and so do the pins and
+            // height a previous run recorded for it. Only the state itself is
+            // kept, set below, so the absence stays known.
+            self.forget_where(|candidate| candidate == workspace_id);
+            self.restored.remove(&workspace_id);
         }
-        let snapshot = match &state {
-            BeadsBoardState::Loading { cached } => cached.as_ref(),
-            BeadsBoardState::Ready { snapshot, .. } => Some(snapshot),
-            BeadsBoardState::NotDetected | BeadsBoardState::Unavailable { .. } => None,
-        };
-        self.reset_moved_lane_scroll(workspace_id, snapshot);
-        let settled: Vec<_> = self
-            .optimistic_drops
-            .keys()
-            .filter(|(candidate, _)| *candidate == workspace_id)
-            .cloned()
-            .collect();
+        let board = self.workspaces.entry(workspace_id).or_default();
+        if !matches!(state, BeadsBoardState::Unavailable { .. }) {
+            board.retry_after = None;
+        }
+        let snapshot = state_snapshot(&state);
+        board.reset_moved_lane_scroll(snapshot);
         let mut classifier_won = Vec::new();
-        for key in settled {
-            let Some(drop) = self.optimistic_drops.remove(&key) else { continue };
-            let placed = snapshot.and_then(|snapshot| snapshot_card(snapshot, &key.1));
+        for (issue_id, drop) in std::mem::take(&mut board.optimistic_drops) {
+            let placed = snapshot.and_then(|snapshot| find_card(snapshot, &issue_id));
             if let Some((actual_lane, card)) = placed
                 && drop.generation.is_some()
                 && actual_lane != drop.source_lane
@@ -693,52 +719,48 @@ impl BeadsBoards {
                 classifier_won.push((card.clone(), actual_lane));
             }
         }
-        self.states.insert(workspace_id, state);
+        board.state = Some(state);
         classifier_won
     }
 
-    /// Return every lane whose membership this snapshot changed to its own
-    /// first row (A2-I7).
+    /// End the board of every workspace `gone` names.
     ///
-    /// A scroll offset is an index into rows that no longer exist once the
-    /// queue holding them is re-ordered, drained, or refilled, so it is reset
-    /// per queue rather than per board: a card leaving Ready must not move
-    /// Backlog under a pointer that is reading it. Membership, not the whole
-    /// snapshot, is the test -- every 60-second poll carries fresh ages, and
-    /// resetting on those would undo a scroll nobody touched.
-    fn reset_moved_lane_scroll(
-        &mut self,
-        workspace_id: WorkspaceId,
-        snapshot: Option<&BeadsBoardSnapshot>,
-    ) {
-        let Some(offsets) = self.lane_scroll.get_mut(&workspace_id) else { return };
-        let previous = self.states.get(&workspace_id).and_then(state_snapshot);
-        for queue in [
-            BeadsIssueQueue::Backlog,
-            BeadsIssueQueue::Ready,
-            BeadsIssueQueue::InProgress,
-            BeadsIssueQueue::Blocked,
-            BeadsIssueQueue::Done,
-        ] {
-            if !same_queue_membership(previous, snapshot, queue) {
-                *offsets.at_mut(queue) = 0.0;
-            }
+    /// The one place a workspace's board dies, whether its region closed
+    /// ([`Self::retain_regions`]) or its project went away (`update` with
+    /// `NotDetected`). Everything keyed by workspace goes: its
+    /// [`WorkspaceBoard`], its place in the Flow queues, and any gesture it
+    /// was holding. Restored pins and heights are the caller's call, because
+    /// the two callers disagree about them on purpose.
+    fn forget_where(&mut self, gone: impl Fn(WorkspaceId) -> bool) {
+        self.workspaces.retain(|workspace_id, _| !gone(*workspace_id));
+        self.flow_open_order.retain(|workspace_id| !gone(*workspace_id));
+        self.flow_requests.retain(|(workspace_id, _)| !gone(*workspace_id));
+        if self.resize.is_some_and(|drag| gone(drag.workspace_id)) {
+            self.resize = None;
+        }
+        if self.card_press.as_ref().is_some_and(|press| gone(press.workspace_id))
+            || self.card_drag.as_ref().is_some_and(|drag| gone(drag.workspace_id))
+        {
+            self.end_card_drag();
+        }
+        if self.card_key_move.as_ref().is_some_and(|mv| gone(mv.workspace_id)) {
+            self.card_key_move = None;
         }
     }
 
     pub fn detected(&self, workspace_id: WorkspaceId) -> bool {
         matches!(
-            self.states.get(&workspace_id),
+            self.state(workspace_id),
             Some(BeadsBoardState::Loading { cached: Some(_) } | BeadsBoardState::Ready { .. })
         )
     }
 
     pub fn state(&self, workspace_id: WorkspaceId) -> Option<&BeadsBoardState> {
-        self.states.get(&workspace_id)
+        self.workspaces.get(&workspace_id)?.state.as_ref()
     }
 
     pub fn needs_refresh(&self, workspace_id: WorkspaceId, max_age: Duration) -> bool {
-        let Some(state) = self.states.get(&workspace_id) else { return true };
+        let Some(state) = self.state(workspace_id) else { return true };
         match state {
             BeadsBoardState::Ready { snapshot, stale, .. } => {
                 let now: u64 = SystemTime::now()
@@ -758,13 +780,12 @@ impl BeadsBoards {
 
     pub fn due_retry(&mut self, after: Duration) -> Option<WorkspaceId> {
         let now = Instant::now();
-        let workspace_id = self.states.iter().find_map(|(workspace_id, state)| {
-            matches!(state, BeadsBoardState::Unavailable { .. })
-                .then_some(*workspace_id)
-                .filter(|id| self.retry_after.get(id).is_none_or(|deadline| *deadline <= now))
+        let (workspace_id, board) = self.workspaces.iter_mut().find(|(_, board)| {
+            matches!(board.state, Some(BeadsBoardState::Unavailable { .. }))
+                && board.retry_after.is_none_or(|deadline| deadline <= now)
         })?;
-        self.retry_after.insert(workspace_id, now + after);
-        Some(workspace_id)
+        board.retry_after = Some(now + after);
+        Some(*workspace_id)
     }
 
     /// Every board painting this frame, each with whether it is pinned.
@@ -773,15 +794,12 @@ impl BeadsBoards {
     /// own board, so hovering one region's bead while another region's board
     /// is pinned shows both, and focus enters into none of it.
     pub fn visible(&self) -> Vec<(WorkspaceId, bool)> {
-        self.pinned
-            .iter()
-            .map(|workspace_id| (*workspace_id, true))
-            .chain(
-                self.hovered
-                    .keys()
-                    .filter(|workspace_id| !self.pinned.contains(workspace_id))
-                    .map(|workspace_id| (*workspace_id, false)),
-            )
+        let pinned = self.workspaces.iter().filter(|(_, board)| board.pinned);
+        let hovered =
+            self.workspaces.iter().filter(|(_, board)| !board.pinned && board.hovered.is_some());
+        pinned
+            .map(|(workspace_id, _)| (*workspace_id, true))
+            .chain(hovered.map(|(workspace_id, _)| (*workspace_id, false)))
             .collect()
     }
 
@@ -822,7 +840,10 @@ impl BeadsBoards {
     /// How tall `workspace_id`'s board paints — and, while it is pinned, how
     /// much of its region it reserves.
     pub fn height(&self, workspace_id: WorkspaceId) -> f32 {
-        self.heights.get(&workspace_id).copied().unwrap_or(BEADS_BOARD_HEIGHT)
+        self.workspaces
+            .get(&workspace_id)
+            .and_then(|board| board.height)
+            .unwrap_or(BEADS_BOARD_HEIGHT)
     }
 
     /// Grab `workspace_id`'s bottom bar at `y`, in the coordinates the drag
@@ -850,11 +871,8 @@ impl BeadsBoards {
         let height = requested.clamp(floor, ceiling.max(floor));
         let height = f32::from(round_positive_f32_to_u16(height));
         let moved = (height - self.height(drag.workspace_id)).abs() > f32::EPSILON;
-        if (height - BEADS_BOARD_HEIGHT).abs() < f32::EPSILON {
-            self.heights.remove(&drag.workspace_id);
-        } else {
-            self.heights.insert(drag.workspace_id, height);
-        }
+        self.workspaces.entry(drag.workspace_id).or_default().height =
+            ((height - BEADS_BOARD_HEIGHT).abs() >= f32::EPSILON).then_some(height);
         moved
     }
 
@@ -869,7 +887,7 @@ impl BeadsBoards {
         &mut self,
         workspace_id: WorkspaceId,
         source: BeadsBoardItem,
-        source_lane: u8,
+        source_lane: BeadsIssueQueue,
         origin: CardDragPoint,
     ) -> bool {
         self.card_press = None;
@@ -934,13 +952,13 @@ impl BeadsBoards {
         workspace_id: WorkspaceId,
         board: Rect,
         pointer: CardDragPoint,
-    ) -> Option<u8> {
-        let snapshot = self.states.get(&workspace_id).and_then(state_snapshot)?;
+    ) -> Option<BeadsIssueQueue> {
+        let snapshot = self.state(workspace_id).and_then(state_snapshot)?;
         let rail = RailState {
             blocked: self.collapsed_lane_state(workspace_id, BeadsIssueQueue::Blocked)?,
             done: self.collapsed_lane_state(workspace_id, BeadsIssueQueue::Done)?,
         };
-        let queue = beads_board_a2::queue_at(
+        beads_board_a2::queue_at(
             A2Input {
                 snapshot,
                 rail,
@@ -950,8 +968,7 @@ impl BeadsBoards {
             },
             pointer.x - board.x,
             pointer.y - board.y,
-        )?;
-        Some(lane_index(queue))
+        )
     }
 
     pub fn card_drag(&self) -> Option<&CardDragState> {
@@ -995,12 +1012,12 @@ impl BeadsBoards {
     /// Paint an accepted drop immediately while its queued write runs.
     pub fn apply_card_drop(&mut self, drag: CardDragState) {
         let Some(target_lane) = drag.hovered_lane else { return };
-        if let Some(snapshot) = self.states.get_mut(&drag.workspace_id).and_then(state_snapshot_mut)
-        {
+        let board = self.workspaces.entry(drag.workspace_id).or_default();
+        if let Some(snapshot) = board.state.as_mut().and_then(state_snapshot_mut) {
             move_snapshot_card(snapshot, drag.source_lane, target_lane, &drag.source.id);
         }
-        self.optimistic_drops.insert(
-            (drag.workspace_id, drag.source.id),
+        board.optimistic_drops.insert(
+            drag.source.id,
             OptimisticDrop { source_lane: drag.source_lane, target_lane, generation: None },
         );
     }
@@ -1012,9 +1029,12 @@ impl BeadsBoards {
         issue_id: &str,
         result: &BeadsIssueWriteResult,
     ) {
-        let key = (workspace_id, issue_id.to_owned());
         if let BeadsIssueWriteResult::Applied { generation } = result {
-            if let Some(drop) = self.optimistic_drops.get_mut(&key) {
+            let drop = self
+                .workspaces
+                .get_mut(&workspace_id)
+                .and_then(|board| board.optimistic_drops.get_mut(issue_id));
+            if let Some(drop) = drop {
                 drop.generation = Some(*generation);
             }
             return;
@@ -1023,10 +1043,9 @@ impl BeadsBoards {
     }
 
     pub fn cancel_card_drop(&mut self, workspace_id: WorkspaceId, issue_id: &str) {
-        let Some(drop) = self.optimistic_drops.remove(&(workspace_id, issue_id.to_owned())) else {
-            return;
-        };
-        if let Some(snapshot) = self.states.get_mut(&workspace_id).and_then(state_snapshot_mut) {
+        let Some(board) = self.workspaces.get_mut(&workspace_id) else { return };
+        let Some(drop) = board.optimistic_drops.remove(issue_id) else { return };
+        if let Some(snapshot) = board.state.as_mut().and_then(state_snapshot_mut) {
             move_snapshot_card(snapshot, drop.target_lane, drop.source_lane, issue_id);
         }
     }
@@ -1047,7 +1066,7 @@ impl BeadsBoards {
         &mut self,
         workspace_id: WorkspaceId,
         source: BeadsBoardItem,
-        source_lane: u8,
+        source_lane: BeadsIssueQueue,
     ) -> bool {
         self.card_press = None;
         self.card_drag = None;
@@ -1075,15 +1094,10 @@ impl BeadsBoards {
         else {
             return false;
         };
-        let next = if forward {
-            mv.target_lane.saturating_add(1).min(4)
-        } else {
-            mv.target_lane.saturating_sub(1)
-        };
-        if next == mv.target_lane {
-            return false;
-        }
-        mv.target_lane = next;
+        let position = queue_position(mv.target_lane);
+        let next = if forward { position.checked_add(1) } else { position.checked_sub(1) };
+        let Some(next) = next.and_then(|neighbour| QUEUES.get(neighbour)) else { return false };
+        mv.target_lane = *next;
         true
     }
 
@@ -1161,20 +1175,45 @@ impl BeadsBoards {
 
     /// Whether `workspace_id`'s board is pinned open.
     pub fn is_pinned(&self, workspace_id: WorkspaceId) -> bool {
-        self.pinned.contains(&workspace_id)
+        self.workspaces.get(&workspace_id).is_some_and(|board| board.pinned)
     }
 
     /// Pin or unpin one region's board, leaving every other region alone.
     pub fn toggle_pin(&mut self, workspace_id: WorkspaceId) {
-        if !self.pinned.remove(&workspace_id) {
-            self.pinned.insert(workspace_id);
+        let board = self.workspaces.entry(workspace_id).or_default();
+        board.pinned = !board.pinned;
+    }
+
+    /// Everything this window's boards keep across a restart, for the
+    /// geometry record. Each list is in a stable order, so the record changes
+    /// only when the furniture does.
+    pub fn furniture(&self) -> BoardFurniture {
+        BoardFurniture {
+            pinned: self.pinned(),
+            lane_pinned: self.lane_pinned(),
+            heights: self.heights(),
+            text_scale_steps: self.text_scale_steps(),
         }
+    }
+
+    /// Take the furniture a previous run of this window left in its geometry
+    /// record. Pins and heights wait for their region to appear.
+    pub fn restore(&mut self, furniture: &BoardFurniture) {
+        self.restore_pins(furniture.pinned.iter().copied());
+        self.restore_lane_pins(furniture.lane_pinned.iter().copied());
+        self.restore_heights(furniture.heights.iter().copied());
+        self.restore_text_scale_steps(furniture.text_scale_steps);
     }
 
     /// Every pinned board, in a stable order so a caller comparing this
     /// against a persisted list sees a change only when one really happened.
     pub fn pinned(&self) -> Vec<WorkspaceId> {
-        let mut pinned: Vec<WorkspaceId> = self.pinned.iter().copied().collect();
+        let mut pinned: Vec<WorkspaceId> = self
+            .workspaces
+            .iter()
+            .filter(|(_, board)| board.pinned)
+            .map(|(workspace_id, _)| *workspace_id)
+            .collect();
         pinned.sort_by_key(WorkspaceId::as_uuid);
         pinned
     }
@@ -1189,13 +1228,17 @@ impl BeadsBoards {
     /// told apart from the pointer still resting on a tab that no longer
     /// exists.
     pub fn pin_lane(&mut self, workspace_id: WorkspaceId, queue: BeadsIssueQueue) -> bool {
-        if !collapsible_queue(queue) || self.lane_pinned.get(&workspace_id) == Some(&queue) {
+        if !collapsible_queue(queue) {
             return false;
         }
-        self.lane_pinned.insert(workspace_id, queue);
-        if self.lane_hovered.get(&workspace_id).is_some_and(|(tracked, _)| *tracked == queue) {
-            self.lane_hovered.remove(&workspace_id);
-            self.lane_hover_expires.remove(&workspace_id);
+        let board = self.workspaces.entry(workspace_id).or_default();
+        if board.lane_pinned == Some(queue) {
+            return false;
+        }
+        board.lane_pinned = Some(queue);
+        if board.lane_hovered.is_some_and(|(tracked, _)| tracked == queue) {
+            board.lane_hovered = None;
+            board.lane_hover_expires = None;
         }
         true
     }
@@ -1204,10 +1247,14 @@ impl BeadsBoards {
     /// for a queue that is not the one currently pinned, including an
     /// invalid one.
     pub fn unpin_lane(&mut self, workspace_id: WorkspaceId, queue: BeadsIssueQueue) -> bool {
-        if !collapsible_queue(queue) || self.lane_pinned.get(&workspace_id) != Some(&queue) {
+        if !collapsible_queue(queue) {
             return false;
         }
-        self.lane_pinned.remove(&workspace_id);
+        let Some(board) = self.workspaces.get_mut(&workspace_id) else { return false };
+        if board.lane_pinned != Some(queue) {
+            return false;
+        }
+        board.lane_pinned = None;
         true
     }
 
@@ -1223,19 +1270,23 @@ impl BeadsBoards {
         if !collapsible_queue(queue) {
             return None;
         }
-        if self.lane_pinned.get(&workspace_id) == Some(&queue) {
+        let board = self.workspaces.get(&workspace_id);
+        if board.and_then(|board| board.lane_pinned) == Some(queue) {
             return Some(CollapsedLaneState::Pinned);
         }
         let open =
-            self.lane_hovered.get(&workspace_id).is_some_and(|(tracked, _)| *tracked == queue);
+            board.and_then(|board| board.lane_hovered).is_some_and(|(tracked, _)| tracked == queue);
         Some(if open { CollapsedLaneState::Open } else { CollapsedLaneState::Tab })
     }
 
     /// Every pinned lane, in the same stable order `pinned()` gives the board
     /// pins, for a caller comparing this against a persisted record.
     pub fn lane_pinned(&self) -> Vec<(WorkspaceId, BeadsIssueQueue)> {
-        let mut pinned: Vec<_> =
-            self.lane_pinned.iter().map(|(workspace_id, queue)| (*workspace_id, *queue)).collect();
+        let mut pinned: Vec<_> = self
+            .workspaces
+            .iter()
+            .filter_map(|(workspace_id, board)| Some((*workspace_id, board.lane_pinned?)))
+            .collect();
         pinned.sort_by_key(|(workspace_id, _)| workspace_id.as_uuid());
         pinned
     }
@@ -1243,16 +1294,20 @@ impl BeadsBoards {
     /// Take the pins a previous run of this window left behind. They apply as
     /// each named region appears.
     pub fn restore_pins(&mut self, pinned: impl IntoIterator<Item = WorkspaceId>) {
-        self.pending_pins.extend(pinned);
+        for workspace_id in pinned {
+            self.restored.entry(workspace_id).or_default().pinned = true;
+        }
     }
 
     /// Every non-default board height in stable workspace order, rounded to
     /// the same whole logical pixels the resize path stores.
     pub fn heights(&self) -> Vec<(WorkspaceId, u16)> {
         let mut heights: Vec<_> = self
-            .heights
+            .workspaces
             .iter()
-            .map(|(workspace_id, height)| (*workspace_id, round_positive_f32_to_u16(*height)))
+            .filter_map(|(workspace_id, board)| {
+                Some((*workspace_id, round_positive_f32_to_u16(board.height?)))
+            })
             .collect();
         heights.sort_by_key(|(workspace_id, _)| workspace_id.as_uuid());
         heights
@@ -1263,11 +1318,10 @@ impl BeadsBoards {
     /// later in the same record cannot make the first row unreadable.
     pub fn restore_heights(&mut self, heights: impl IntoIterator<Item = (WorkspaceId, u16)>) {
         let floor = Self::min_height();
-        self.pending_heights.extend(
-            heights
-                .into_iter()
-                .map(|(workspace_id, height)| (workspace_id, f32::from(height).max(floor))),
-        );
+        for (workspace_id, height) in heights {
+            self.restored.entry(workspace_id).or_default().height =
+                Some(f32::from(height).max(floor));
+        }
     }
 
     /// Take the lane pins a previous run of this window left behind — the
@@ -1277,8 +1331,11 @@ impl BeadsBoards {
         &mut self,
         pinned: impl IntoIterator<Item = (WorkspaceId, BeadsIssueQueue)>,
     ) {
-        self.pending_lane_pins
-            .extend(pinned.into_iter().filter(|(_, queue)| collapsible_queue(*queue)));
+        for (workspace_id, queue) in pinned {
+            if collapsible_queue(queue) {
+                self.restored.entry(workspace_id).or_default().lane_pin = Some(queue);
+            }
+        }
     }
 
     /// Drop every workspace this window no longer shows a region for.
@@ -1288,38 +1345,21 @@ impl BeadsBoards {
     /// for a workspace nobody can see, every thirty seconds, forever.
     pub fn retain_regions(&mut self, live: &HashSet<WorkspaceId>) {
         for workspace_id in live {
-            if self.pending_pins.remove(workspace_id) {
-                self.pinned.insert(*workspace_id);
+            let Some(restored) = self.restored.remove(workspace_id) else { continue };
+            let board = self.workspaces.entry(*workspace_id).or_default();
+            if restored.pinned {
+                board.pinned = true;
             }
-            if let Some(queue) = self.pending_lane_pins.remove(workspace_id) {
-                self.lane_pinned.insert(*workspace_id, queue);
+            if let Some(queue) = restored.lane_pin {
+                board.lane_pinned = Some(queue);
             }
-            if let Some(height) = self.pending_heights.remove(workspace_id)
+            if let Some(height) = restored.height
                 && (height - BEADS_BOARD_HEIGHT).abs() >= f32::EPSILON
             {
-                self.heights.insert(*workspace_id, height);
+                board.height = Some(height);
             }
         }
-        self.states.retain(|workspace_id, _| live.contains(workspace_id));
-        self.retry_after.retain(|workspace_id, _| live.contains(workspace_id));
-        self.hover_expires.retain(|workspace_id, _| live.contains(workspace_id));
-        self.hovered.retain(|workspace_id, _| live.contains(workspace_id));
-        self.pinned.retain(|workspace_id| live.contains(workspace_id));
-        self.lane_pinned.retain(|workspace_id, _| live.contains(workspace_id));
-        self.lane_hovered.retain(|workspace_id, _| live.contains(workspace_id));
-        self.lane_hover_expires.retain(|workspace_id, _| live.contains(workspace_id));
-        self.heights.retain(|workspace_id, _| live.contains(workspace_id));
-        self.lane_scroll.retain(|workspace_id, _| live.contains(workspace_id));
-        self.optimistic_drops.retain(|(workspace_id, _), _| live.contains(workspace_id));
-        self.flows.retain(|workspace_id, _| live.contains(workspace_id));
-        self.flow_open_order.retain(|workspace_id| live.contains(workspace_id));
-        self.pending_flows.retain(|workspace_id, _| live.contains(workspace_id));
-        self.flow_requests.retain(|(workspace_id, _)| live.contains(workspace_id));
-        if self.card_press.as_ref().is_some_and(|press| !live.contains(&press.workspace_id))
-            || self.card_drag.as_ref().is_some_and(|drag| !live.contains(&drag.workspace_id))
-        {
-            self.end_card_drag();
-        }
+        self.forget_where(|workspace_id| !live.contains(&workspace_id));
     }
 
     /// Report the pointer entering or leaving one of the things that keep
@@ -1331,17 +1371,15 @@ impl BeadsBoards {
     /// does the board start closing, and even then a grace period covers the
     /// gap the pointer crosses on its way from the bead.
     pub fn hover(&mut self, workspace_id: WorkspaceId, source: HoverSource, hovered: bool) {
-        let sources = self.hovered.entry(workspace_id).or_default();
+        let board = self.workspaces.entry(workspace_id).or_default();
+        let sources = board.hovered.get_or_insert(0);
         if hovered {
             *sources |= source as u8;
         } else {
             *sources &= !(source as u8);
         }
-        if *sources == 0 {
-            self.hover_expires.insert(workspace_id, Instant::now() + Duration::from_millis(150));
-        } else {
-            self.hover_expires.remove(&workspace_id);
-        }
+        let idle = *sources == 0;
+        board.hover_expires = idle.then(|| Instant::now() + Duration::from_millis(150));
     }
 
     /// Report the pointer or keyboard focus entering or leaving one of the
@@ -1364,7 +1402,7 @@ impl BeadsBoards {
         if !collapsible_queue(queue) {
             return false;
         }
-        let tracked = self.lane_hovered.get(&workspace_id).copied();
+        let tracked = self.workspaces.get(&workspace_id).and_then(|board| board.lane_hovered);
         let next = match tracked {
             Some((current, sources)) if current == queue => {
                 (queue, if entered { sources | source as u8 } else { sources & !(source as u8) })
@@ -1375,13 +1413,10 @@ impl BeadsBoards {
         if tracked == Some(next) {
             return false;
         }
-        if next.1 == 0 {
-            self.lane_hover_expires
-                .insert(workspace_id, Instant::now() + Duration::from_millis(150));
-        } else {
-            self.lane_hover_expires.remove(&workspace_id);
-        }
-        self.lane_hovered.insert(workspace_id, next);
+        let board = self.workspaces.entry(workspace_id).or_default();
+        board.lane_hover_expires =
+            (next.1 == 0).then(|| Instant::now() + Duration::from_millis(150));
+        board.lane_hovered = Some(next);
         true
     }
 
@@ -1390,14 +1425,17 @@ impl BeadsBoards {
     /// touches it, and a queue that is not the one currently tracked (or not
     /// Blocked/Done at all) is a no-op.
     pub fn close_lane_drawer(&mut self, workspace_id: WorkspaceId, queue: BeadsIssueQueue) -> bool {
-        if !collapsible_queue(queue) || self.lane_pinned.get(&workspace_id) == Some(&queue) {
+        if !collapsible_queue(queue) {
             return false;
         }
-        if !self.lane_hovered.get(&workspace_id).is_some_and(|(tracked, _)| *tracked == queue) {
+        let Some(board) = self.workspaces.get_mut(&workspace_id) else { return false };
+        if board.lane_pinned == Some(queue)
+            || !board.lane_hovered.is_some_and(|(tracked, _)| tracked == queue)
+        {
             return false;
         }
-        self.lane_hovered.remove(&workspace_id);
-        self.lane_hover_expires.remove(&workspace_id);
+        board.lane_hovered = None;
+        board.lane_hover_expires = None;
         true
     }
 
@@ -1405,13 +1443,13 @@ impl BeadsBoards {
     /// a bare Escape does (specs/028's "Escape closes only a transient
     /// drawer" closed decision) when no more specific target -- a workspace,
     /// a queue -- is available to a window-wide keystroke. A pinned lane is
-    /// never in `lane_hovered`, so this can never unpin one. Returns whether
+    /// never a hovered one, so this can never unpin one. Returns whether
     /// anything closed.
     pub fn close_any_lane_drawer(&mut self) -> bool {
         let open: Vec<(WorkspaceId, BeadsIssueQueue)> = self
-            .lane_hovered
+            .workspaces
             .iter()
-            .map(|(workspace_id, (queue, _))| (*workspace_id, *queue))
+            .filter_map(|(workspace_id, board)| Some((*workspace_id, board.lane_hovered?.0)))
             .collect();
         let mut closed = false;
         for (workspace_id, queue) in open {
@@ -1424,32 +1462,43 @@ impl BeadsBoards {
         let now = Instant::now();
         let held_resize = self.resizing();
         let held_drag = self.card_drag.as_ref().map(|drag| drag.workspace_id);
-        let due: Vec<WorkspaceId> = self
-            .hover_expires
-            .iter()
-            .filter(|(_, deadline)| now >= **deadline)
-            .map(|(workspace_id, _)| *workspace_id)
+        let mut expired = false;
+        for (workspace_id, board) in &mut self.workspaces {
             // A drag takes the pointer off its board; closing that board
             // mid-gesture would discard either resize or card state.
-            .filter(|workspace_id| {
-                held_resize != Some(*workspace_id) && held_drag != Some(*workspace_id)
-            })
-            .collect();
-        for workspace_id in &due {
-            self.hovered.remove(workspace_id);
-            self.hover_expires.remove(workspace_id);
+            let held = held_resize == Some(*workspace_id) || held_drag == Some(*workspace_id);
+            if !held && board.hover_expires.is_some_and(|deadline| now >= deadline) {
+                board.hovered = None;
+                board.hover_expires = None;
+                expired = true;
+            }
+            if board.lane_hover_expires.is_some_and(|deadline| now >= deadline) {
+                board.lane_hovered = None;
+                board.lane_hover_expires = None;
+                expired = true;
+            }
         }
-        let lane_due: Vec<WorkspaceId> = self
-            .lane_hover_expires
-            .iter()
-            .filter(|(_, deadline)| now >= **deadline)
-            .map(|(workspace_id, _)| *workspace_id)
-            .collect();
-        for workspace_id in &lane_due {
-            self.lane_hovered.remove(workspace_id);
-            self.lane_hover_expires.remove(workspace_id);
+        expired
+    }
+}
+
+impl WorkspaceBoard {
+    /// Return every lane whose membership `snapshot` changed to its own first
+    /// row (A2-I7), before `snapshot` replaces the state held here.
+    ///
+    /// A scroll offset is an index into rows that no longer exist once the
+    /// queue holding them is re-ordered, drained, or refilled, so it is reset
+    /// per queue rather than per board: a card leaving Ready must not move
+    /// Backlog under a pointer that is reading it. Membership, not the whole
+    /// snapshot, is the test -- every 60-second poll carries fresh ages, and
+    /// resetting on those would undo a scroll nobody touched.
+    fn reset_moved_lane_scroll(&mut self, snapshot: Option<&BeadsBoardSnapshot>) {
+        let previous = self.state.as_ref().and_then(state_snapshot);
+        for queue in QUEUES {
+            if !same_queue_membership(previous, snapshot, queue) {
+                *self.lane_scroll.at_mut(queue) = 0.0;
+            }
         }
-        !due.is_empty() || !lane_due.is_empty()
     }
 }
 
@@ -1467,57 +1516,44 @@ impl CardDragGhost {
 }
 
 impl CardDragPaint {
-    /// Whether a drop on `lane_index` would write (A2-BD6), so an accepted
+    /// Whether a drop on `target` would write (A2-BD6), so an accepted
     /// target and a rejected one never wear the same treatment as the guarded
     /// write queue.
-    fn accepts(&self, lane_index: u8) -> bool {
-        card_drop_verb(self.source_lane, lane_index).is_some()
+    fn accepts(&self, target: BeadsIssueQueue) -> bool {
+        card_drop_verb(self.source_lane, target).is_some()
     }
 }
 
 /// The only A2-BD6 card-drop matrix: native lanes can move to Ready, claim in
 /// In progress, or close in Done. Paint and guarded writes both derive from it.
-pub(crate) fn card_drop_verb(source_lane: u8, target_lane: u8) -> Option<BeadsIssueWrite> {
-    if source_lane > 2 {
+pub(crate) fn card_drop_verb(
+    source_lane: BeadsIssueQueue,
+    target_lane: BeadsIssueQueue,
+) -> Option<BeadsIssueWrite> {
+    if !card_drag_source(source_lane) {
         return None;
     }
     match target_lane {
-        1 if source_lane != 1 => {
+        BeadsIssueQueue::Ready if source_lane != BeadsIssueQueue::Ready => {
             Some(BeadsIssueWrite::SetStatus { status: "open".into(), clear_defer: true })
         }
-        2 if source_lane != 2 => Some(BeadsIssueWrite::Claim),
-        4 => Some(BeadsIssueWrite::CloseIssue),
-        _ => None,
+        BeadsIssueQueue::InProgress if source_lane != BeadsIssueQueue::InProgress => {
+            Some(BeadsIssueWrite::Claim)
+        }
+        BeadsIssueQueue::Done => Some(BeadsIssueWrite::CloseIssue),
+        BeadsIssueQueue::Backlog
+        | BeadsIssueQueue::Ready
+        | BeadsIssueQueue::InProgress
+        | BeadsIssueQueue::Blocked => None,
     }
 }
 
-fn card_drag_source(lane: u8) -> bool {
-    lane <= 2
-}
-
-/// `queue`'s index in the five-lane order every drag, snapshot, and write
-/// path already speaks ([`lane_cards_mut`],
-/// [`crate::beads_panel::BeadsPanels::queue_card_drop`]).
-fn lane_index(queue: BeadsIssueQueue) -> u8 {
-    match queue {
-        BeadsIssueQueue::Backlog => 0,
-        BeadsIssueQueue::Ready => 1,
-        BeadsIssueQueue::InProgress => 2,
-        BeadsIssueQueue::Blocked => 3,
-        BeadsIssueQueue::Done => 4,
-    }
-}
-
-/// The inverse of `lane_index`: `lane`'s queue, if it names one of the five
-/// (A2-I6's own row announces its keyboard-armed target by name).
-fn queue_for_lane(lane: u8) -> Option<BeadsIssueQueue> {
+/// Whether a card in `lane` can be lifted at all: Blocked and Done never arm
+/// a drag or a keyboard move.
+fn card_drag_source(lane: BeadsIssueQueue) -> bool {
     match lane {
-        0 => Some(BeadsIssueQueue::Backlog),
-        1 => Some(BeadsIssueQueue::Ready),
-        2 => Some(BeadsIssueQueue::InProgress),
-        3 => Some(BeadsIssueQueue::Blocked),
-        4 => Some(BeadsIssueQueue::Done),
-        _ => None,
+        BeadsIssueQueue::Backlog | BeadsIssueQueue::Ready | BeadsIssueQueue::InProgress => true,
+        BeadsIssueQueue::Blocked | BeadsIssueQueue::Done => false,
     }
 }
 
@@ -1529,7 +1565,11 @@ fn collapsible_queue(queue: BeadsIssueQueue) -> bool {
     matches!(queue, BeadsIssueQueue::Blocked | BeadsIssueQueue::Done)
 }
 
-fn state_snapshot(state: &BeadsBoardState) -> Option<&BeadsBoardSnapshot> {
+/// The snapshot a board state can paint from, if it carries one.
+///
+/// `pub(crate)` so the detail panel reads a state through this same mapping
+/// instead of writing its own.
+pub(crate) fn state_snapshot(state: &BeadsBoardState) -> Option<&BeadsBoardSnapshot> {
     match state {
         BeadsBoardState::Loading { cached } => cached.as_ref(),
         BeadsBoardState::Ready { snapshot, .. } => Some(snapshot),
@@ -1566,53 +1606,23 @@ fn same_queue_membership(
     }
 }
 
-fn lane_cards_mut(snapshot: &mut BeadsBoardSnapshot, lane: u8) -> Option<&mut Vec<BeadsBoardItem>> {
-    match lane {
-        0 => Some(&mut snapshot.backlog),
-        1 => Some(&mut snapshot.ready),
-        2 => Some(&mut snapshot.in_progress),
-        3 => Some(&mut snapshot.blocked),
-        4 => Some(&mut snapshot.done),
-        _ => None,
-    }
-}
-
-fn lane_total_mut(snapshot: &mut BeadsBoardSnapshot, lane: u8) -> Option<&mut u32> {
-    match lane {
-        0 => Some(&mut snapshot.backlog_total),
-        1 => Some(&mut snapshot.ready_total),
-        2 => Some(&mut snapshot.in_progress_total),
-        3 => Some(&mut snapshot.blocked_total),
-        4 => Some(&mut snapshot.done_total),
-        _ => None,
-    }
-}
-
 fn move_snapshot_card(
     snapshot: &mut BeadsBoardSnapshot,
-    source_lane: u8,
-    target_lane: u8,
+    source_lane: BeadsIssueQueue,
+    target_lane: BeadsIssueQueue,
     issue_id: &str,
 ) -> bool {
-    if source_lane > 4 || target_lane > 4 {
-        return false;
-    }
-    let Some(index) = lane_cards_mut(snapshot, source_lane)
-        .and_then(|cards| cards.iter().position(|card| card.id == issue_id))
-    else {
+    let source = queue_items_mut(snapshot, source_lane);
+    let Some(index) = source.iter().position(|card| card.id == issue_id) else {
         return false;
     };
-    let Some(card) = lane_cards_mut(snapshot, source_lane).map(|cards| cards.remove(index)) else {
-        return false;
-    };
-    let Some(source_total) = lane_total_mut(snapshot, source_lane) else { return false };
+    let card = source.remove(index);
+    let source_total = queue_total_mut(snapshot, source_lane);
     *source_total = source_total.saturating_sub(1);
-    let Some(target_total) = lane_total_mut(snapshot, target_lane) else { return false };
+    let target_total = queue_total_mut(snapshot, target_lane);
     *target_total = target_total.saturating_add(1);
-    lane_cards_mut(snapshot, target_lane).is_some_and(|cards| {
-        cards.push(card);
-        true
-    })
+    queue_items_mut(snapshot, target_lane).push(card);
+    true
 }
 
 fn card_drag_point(position: Point<Pixels>) -> CardDragPoint {
@@ -1904,9 +1914,8 @@ const DRAG_TARGET_WASH: f32 = 0.15;
 /// A collapsed tab's own `‹` cue (not the lane overflow `‹CHEV_*` marks
 /// above): 11x11px, a 7px gap off the tab's bottom edge, 2px corner radius
 /// for the chip its hot background paints. Not part of the generated machine
-/// contract, the same way `PINNED_LANE_SHARE` in `beads_board_a2` is not:
-/// `gen-contract.py` extracts no `.dr .tab .cue` box geometry, only the
-/// structural CSS it already asserts against.
+/// contract: `gen-contract.py` extracts no `.dr .tab .cue` box geometry, only
+/// the structural CSS it already asserts against.
 const TAB_CUE_SIZE: f32 = 11.0;
 const TAB_CUE_RADIUS: f32 = 2.0;
 const TAB_CUE_MARGIN_BOTTOM: f32 = 7.0;
@@ -1969,8 +1978,8 @@ pub struct BeadsBoardRender {
     pub rail: RailState,
     /// How far each of this board's five lanes is wheeled down its own rows
     /// (A2-I7), read under that same guard. An input rather than a paint-time
-    /// lookup for the same reason `rail` and `flow` are: the strip paints
-    /// inside the guard and cannot retake a non-reentrant lock.
+    /// lookup for the same reason `rail` and `flow` are: the cached strip
+    /// repaints only when a diffed input changes.
     pub lane_scroll: LaneScroll,
     /// Stable Tab stops for Blocked's and Done's own collapsible-lane
     /// control, held by the view across frames the same way
@@ -2005,8 +2014,9 @@ pub struct BeadsBoardRender {
     /// `None` when the strip is painting lanes.
     ///
     /// Read by the caller under the guard it already holds rather than looked
-    /// up here: painting runs inside that guard, so a second lock on the same
-    /// non-reentrant mutex would deadlock the board rather than fail.
+    /// up here: the strip paints later, from its cache, and
+    /// [`BoardStrip::same_inputs`] can only invalidate that cache for a
+    /// change it is handed.
     pub flow: Option<FlowStripSnapshot>,
 }
 
@@ -2028,6 +2038,11 @@ pub struct BeadsBoardRender {
 /// — server-pushed snapshots, flow graphs, geometry, palette, focus-handle
 /// churn — flows through the root's per-frame [`BoardStrip::same_inputs`]
 /// diff, which notifies this entity only on a real change.
+///
+/// The second edge only works if paint reads nothing but those diffed
+/// inputs. The strip renders after the root has let go of the board store,
+/// so a paint-time store read would not deadlock; it would silently escape
+/// the diff and replay stale until some unrelated repaint.
 pub struct BoardStrip {
     pub name: String,
     pub state: Option<BeadsBoardState>,
@@ -2050,26 +2065,48 @@ impl BoardStrip {
         state: Option<&BeadsBoardState>,
         wiring: &BeadsBoardRender,
     ) -> bool {
-        let ours = &self.wiring;
+        // Destructured without `..` on purpose: a field added to
+        // `BeadsBoardRender` does not compile here until it is compared or
+        // explicitly left out, so paint cannot gain an input this diff does
+        // not see.
+        let BeadsBoardRender {
+            rect,
+            overlay,
+            hover_state: _,
+            panel_state: _,
+            workspace_id,
+            card_drag,
+            key_move,
+            rail,
+            lane_scroll,
+            blocked_tab_focus,
+            done_tab_focus,
+            row_focus,
+            scale,
+            colors,
+            flow_controls,
+            flow_band,
+            flow,
+        } = &self.wiring;
         self.name == name
             && self.state.as_ref() == state
-            && ours.rect == wiring.rect
-            && ours.overlay == wiring.overlay
-            && ours.workspace_id == wiring.workspace_id
-            && ours.card_drag == wiring.card_drag
-            && ours.key_move == wiring.key_move
-            && ours.rail == wiring.rail
-            && ours.lane_scroll == wiring.lane_scroll
-            && ours.blocked_tab_focus == wiring.blocked_tab_focus
-            && ours.done_tab_focus == wiring.done_tab_focus
-            && ours.row_focus == wiring.row_focus
+            && *rect == wiring.rect
+            && *overlay == wiring.overlay
+            && *workspace_id == wiring.workspace_id
+            && *card_drag == wiring.card_drag
+            && *key_move == wiring.key_move
+            && *rail == wiring.rail
+            && *lane_scroll == wiring.lane_scroll
+            && *blocked_tab_focus == wiring.blocked_tab_focus
+            && *done_tab_focus == wiring.done_tab_focus
+            && *row_focus == wiring.row_focus
             // Exact-bits is the right cache test: any scale change repaints,
             // and equal bits paint equal strips.
-            && ours.scale.to_bits() == wiring.scale.to_bits()
-            && ours.colors == wiring.colors
-            && same_flow_controls(&ours.flow_controls, &wiring.flow_controls)
-            && same_flow_band(ours, wiring)
-            && ours.flow == wiring.flow
+            && scale.to_bits() == wiring.scale.to_bits()
+            && *colors == wiring.colors
+            && same_flow_controls(flow_controls, &wiring.flow_controls)
+            && same_flow_band(flow_band, wiring)
+            && *flow == wiring.flow
     }
 }
 
@@ -2081,10 +2118,11 @@ impl BoardStrip {
 /// the handles come from the root's retained per-workspace map, so identity
 /// is meaningful. `on_exit` is rebuilt every call and stays out of the diff:
 /// its behaviour is fixed by the workspace id and store handle, both stable.
-fn same_flow_band(ours: &BeadsBoardRender, theirs: &BeadsBoardRender) -> bool {
+fn same_flow_band(ours: &FlowBandControl, theirs: &BeadsBoardRender) -> bool {
+    let FlowBandControl { back_focus, lanes_focus, on_exit: _ } = ours;
     theirs.flow.is_none()
-        || (ours.flow_band.back_focus == theirs.flow_band.back_focus
-            && ours.flow_band.lanes_focus == theirs.flow_band.lanes_focus)
+        || (*back_focus == theirs.flow_band.back_focus
+            && *lanes_focus == theirs.flow_band.lanes_focus)
 }
 
 impl gpui::Render for BoardStrip {
@@ -2120,10 +2158,11 @@ fn same_flow_controls(
 ) -> bool {
     ours.len() == theirs.len()
         && ours.iter().all(|(id, control)| {
+            let FlowNodeControl { focus, on_activate, on_hover } = control;
             theirs.get(id).is_some_and(|other| {
-                control.focus == other.focus
-                    && std::sync::Arc::ptr_eq(&control.on_activate, &other.on_activate)
-                    && std::sync::Arc::ptr_eq(&control.on_hover, &other.on_hover)
+                *focus == other.focus
+                    && std::sync::Arc::ptr_eq(on_activate, &other.on_activate)
+                    && std::sync::Arc::ptr_eq(on_hover, &other.on_hover)
             })
         })
 }
@@ -2475,8 +2514,8 @@ const FLOW_WHEEL_LINE: f32 = 20.0;
 
 /// Everything the Flow strip needs from the board around it.
 struct FlowStrip<'a> {
-    /// Wheel target only. Event closures run after the caller's guard is
-    /// dropped, so locking there is safe; locking during paint is not.
+    /// Wheel target only. Event closures lock it; paint never reads it,
+    /// because a cached strip repaints only for an input the diff was handed.
     wheel_state: &'a std::sync::Arc<std::sync::Mutex<BeadsBoards>>,
     /// `None` paints lanes. Owned rather than looked up here — see
     /// [`BeadsBoards::flow_snapshot`].
@@ -2577,7 +2616,7 @@ fn scale_button(
         .justify_center()
         // The mock's `+`/`−` are the board's own sans; GPUI has no generic
         // `sans-serif` family, so the glyphs simply inherit the UI face.
-        .text_size(px(11.0))
+        .text_size(px(beads_board_a2::ZOOM_GLYPH_SIZE))
         .line_height(px(ZOOM_GLYPH_H))
         // Quiet at rest, lifting to title ink on hover/focus (A2-C8).
         .text_color(colors.quiet)
@@ -2637,17 +2676,17 @@ impl<'a> LaneCtx<'a> {
     }
 
     /// Whether the drag or armed keyboard move in flight is over
-    /// `lane_index`, and if so whether dropping there would write (A2-S4,
+    /// `queue`'s track, and if so whether dropping there would write (A2-S4,
     /// A2-BD6, A2-I6). `None` covers no move in flight and a move over some
     /// other track, which paint the same: untouched. A pointer drag and a
     /// keyboard move are never both in flight, but checking the pointer
     /// first costs nothing either way.
-    fn drag_target(&self, lane_index: u8) -> Option<bool> {
+    fn drag_target(&self, queue: BeadsIssueQueue) -> Option<bool> {
         if let Some(drag) = self.stores.drag {
-            return (drag.target_lane == Some(lane_index)).then(|| drag.accepts(lane_index));
+            return (drag.target_lane == Some(queue)).then(|| drag.accepts(queue));
         }
         let key_move = self.stores.key_move?;
-        (key_move.target_lane == Some(lane_index)).then(|| key_move.accepts(lane_index))
+        (key_move.target_lane == Some(queue)).then(|| key_move.accepts(queue))
     }
 }
 
@@ -2722,9 +2761,9 @@ fn lanes(
     // is ever `Some`; the drawer paints after every track (see `lane_drawer`)
     // so it lays over the lanes as an overlay instead of joining their row.
     let open_drawer = if effective_rail.blocked == CollapsedLaneState::Open {
-        Some(lane_drawer(&layout.blocked, 3, colors.blocked_state, ctx))
+        Some(lane_drawer(&layout.blocked, colors.blocked_state, ctx))
     } else if effective_rail.done == CollapsedLaneState::Open {
-        Some(lane_drawer(&layout.done, 4, colors.done_state, ctx))
+        Some(lane_drawer(&layout.done, colors.done_state, ctx))
     } else {
         None
     };
@@ -2745,20 +2784,18 @@ fn lanes(
         // out of the scroll hit test, so it claims its own (see
         // `lane_drawer`).
         .on_scroll_wheel(lane_wheel(stores.boards, stores.workspace_id, stores.rect))
-        .child(queue_column(&layout.backlog, None, 0, colors.backlog_state, ctx))
-        .child(queue_column(&layout.ready, None, 1, colors.ready_state, ctx))
-        .child(queue_column(&layout.in_progress, None, 2, colors.progress_state, ctx))
+        .child(queue_column(&layout.backlog, None, colors.backlog_state, ctx))
+        .child(queue_column(&layout.ready, None, colors.ready_state, ctx))
+        .child(queue_column(&layout.in_progress, None, colors.progress_state, ctx))
         .child(queue_column(
             &layout.blocked,
             tab_mode(rail.blocked, effective_rail.blocked),
-            3,
             colors.blocked_state,
             ctx,
         ))
         .child(queue_column(
             &layout.done,
             tab_mode(rail.done, effective_rail.done),
-            4,
             colors.done_state,
             ctx,
         ))
@@ -2803,13 +2840,12 @@ fn lane_wheel(
 fn queue_column(
     lane: &QueueLane<'_>,
     tab: Option<TabMode>,
-    lane_index: u8,
     state_color: Rgba,
     ctx: LaneCtx<'_>,
 ) -> AnyElement {
-    let target = ctx.drag_target(lane_index);
+    let target = ctx.drag_target(lane.queue);
     tab.map_or_else(
-        || ledger_lane(lane, lane_index, state_color, ctx, target),
+        || ledger_lane(lane, state_color, ctx, target),
         |mode| collapsed_tab(lane, state_color, ctx, mode, target),
     )
 }
@@ -2821,7 +2857,6 @@ fn queue_column(
 /// unpin control from `lane.queue` alone rather than a parameter here.
 fn ledger_lane(
     lane: &QueueLane<'_>,
-    lane_index: u8,
     state_color: Rgba,
     ctx: LaneCtx<'_>,
     target: Option<bool>,
@@ -2841,7 +2876,6 @@ fn ledger_lane(
         .child(lane_seam(state_color, lane.void.is_some(), 0.0))
         .child(lane_body(
             lane,
-            lane_index,
             state_color,
             ctx,
             drag_target_ground(target, state_color, ctx.colors.ground).unwrap_or(ctx.colors.ground),
@@ -2871,9 +2905,9 @@ fn drag_target_edge(color: Rgba) -> AnyElement {
 /// swallowing the release here would strand the drag instead of dropping it,
 /// on the collapsed Done tab above all. The pairing still holds while it is
 /// suspended: the press this release matches was swallowed by the row that
-/// armed the drag, not by this control, and `release_board` consumes the
-/// release before the terminal sees it (`forward_mouse_release` swallows it a
-/// second time for the same reason).
+/// armed the drag, not by this control, and `release_board` ends the drag
+/// (`forward_mouse_release` sends a release only for a press it forwarded,
+/// and this press was never forwarded).
 fn swallows_release(drag: Option<&CardDragPaint>) -> bool {
     drag.is_none()
 }
@@ -2916,7 +2950,7 @@ fn lane_head(lane: &QueueLane<'_>, state_color: Rgba, ctx: LaneCtx<'_>) -> AnyEl
         .child(
             div()
                 .flex_none()
-                .text_size(px(9.5))
+                .text_size(px(beads_board_a2::QNAME_SIZE))
                 .line_height(px(beads_board_a2::HEAD_H))
                 .font_weight(FontWeight(700.0))
                 .text_color(name_color)
@@ -2926,7 +2960,7 @@ fn lane_head(lane: &QueueLane<'_>, state_color: Rgba, ctx: LaneCtx<'_>) -> AnyEl
             div()
                 .flex_none()
                 .font_family(TERMINAL_FONT_FAMILY)
-                .text_size(px(11.0))
+                .text_size(px(beads_board_a2::QCOUNT_SIZE))
                 .line_height(px(beads_board_a2::HEAD_H))
                 .font_weight(FontWeight(600.0))
                 .text_color(count_color)
@@ -2943,7 +2977,7 @@ fn lane_head(lane: &QueueLane<'_>, state_color: Rgba, ctx: LaneCtx<'_>) -> AnyEl
                     div()
                         .min_w(px(0.0))
                         .truncate()
-                        .text_size(px(9.5))
+                        .text_size(px(beads_board_a2::EPIC_SIZE))
                         .line_height(px(14.0))
                         .text_color(colors.muted)
                         .child(name.to_owned())
@@ -3033,7 +3067,6 @@ fn unpin_accessible_label(lane: &QueueLane<'_>) -> String {
 /// fade into it.
 fn lane_body(
     lane: &QueueLane<'_>,
-    lane_index: u8,
     state_color: Rgba,
     ctx: LaneCtx<'_>,
     ground: Rgba,
@@ -3051,7 +3084,7 @@ fn lane_body(
                     workspace_id: ctx.stores.workspace_id,
                     state: ctx.stores.boards,
                     panels: ctx.stores.panels,
-                    lane: lane_index,
+                    lane: lane.queue,
                     board_rect: ctx.stores.rect,
                     colors: ctx.colors,
                     metrics: ctx.metrics,
@@ -3235,7 +3268,7 @@ fn collapsed_tab(
             .flex()
             .items_center()
             .font_family(TERMINAL_FONT_FAMILY)
-            .text_size(px(11.0))
+            .text_size(px(beads_board_a2::TAB_COUNT_SIZE))
             .text_color(count_color)
             .child(lane.total.to_string()),
     )
@@ -3336,8 +3369,8 @@ fn tab_spine(spine: &str, color: Rgba) -> AnyElement {
         .gap(px(1.0))
         .children(spine.chars().map(move |glyph| {
             div()
-                .text_size(px(9.5))
-                .line_height(px(10.5))
+                .text_size(px(beads_board_a2::TAB_SPINE_SIZE))
+                .line_height(px(beads_board_a2::TAB_SPINE_LINE_H))
                 .font_weight(FontWeight(700.0))
                 .text_color(color)
                 .child(glyph.to_string())
@@ -3421,12 +3454,7 @@ fn tab_accessible_label(lane: &QueueLane<'_>, mode: TabMode) -> String {
 /// covers; the paired mouse-down/mouse-up stops keep that same click from
 /// reaching the terminal underneath, the rule scribe-uu2y established for
 /// every new click target.
-fn lane_drawer(
-    lane: &QueueLane<'_>,
-    lane_index: u8,
-    state_color: Rgba,
-    ctx: LaneCtx<'_>,
-) -> AnyElement {
+fn lane_drawer(lane: &QueueLane<'_>, state_color: Rgba, ctx: LaneCtx<'_>) -> AnyElement {
     let queue = lane.queue;
     let workspace_id = ctx.stores.workspace_id;
     let hover_boards = std::sync::Arc::clone(ctx.stores.boards);
@@ -3436,7 +3464,7 @@ fn lane_drawer(
     // An open drawer is a drop target like the tab it came from: the drag hit
     // test resolves the pointer to the queue the drawer previews, so the
     // drawer has to say so too (A2-S4).
-    let target = ctx.drag_target(lane_index);
+    let target = ctx.drag_target(queue);
     let ground =
         drag_target_ground(target, state_color, ctx.colors.band).unwrap_or(ctx.colors.band);
     div()
@@ -3502,7 +3530,7 @@ fn lane_drawer(
         })
         .child(drawer_head(lane, state_color, ctx.colors))
         .child(lane_seam(state_color, lane.void.is_some(), beads_board_a2::DRAWER_PAD_H))
-        .child(lane_body(lane, lane_index, state_color, ctx, ground))
+        .child(lane_body(lane, state_color, ctx, ground))
         .when(lane.overflow, |el| el.child(overflow_chevron(ctx.colors)))
         .when_some(target, |el, accepted| {
             el.child(drag_target_edge(if accepted { state_color } else { ctx.colors.muted }))
@@ -3524,7 +3552,7 @@ fn drawer_head(lane: &QueueLane<'_>, state_color: Rgba, colors: &BeadsBoardColor
         .child(
             div()
                 .flex_none()
-                .text_size(px(9.5))
+                .text_size(px(beads_board_a2::QNAME_SIZE))
                 .line_height(px(beads_board_a2::HEAD_H))
                 .font_weight(FontWeight(700.0))
                 .text_color(name_color)
@@ -3534,7 +3562,7 @@ fn drawer_head(lane: &QueueLane<'_>, state_color: Rgba, colors: &BeadsBoardColor
             div()
                 .flex_none()
                 .font_family(TERMINAL_FONT_FAMILY)
-                .text_size(px(11.0))
+                .text_size(px(beads_board_a2::QCOUNT_SIZE))
                 .line_height(px(beads_board_a2::HEAD_H))
                 .font_weight(FontWeight(600.0))
                 .text_color(colors.queue_name)
@@ -3545,7 +3573,7 @@ fn drawer_head(lane: &QueueLane<'_>, state_color: Rgba, colors: &BeadsBoardColor
                 .ml(px(2.0))
                 .min_w(px(0.0))
                 .truncate()
-                .text_size(px(9.5))
+                .text_size(px(beads_board_a2::EPIC_SIZE))
                 .line_height(px(14.0))
                 .text_color(colors.muted)
                 .child(name.to_owned())
@@ -3680,7 +3708,7 @@ fn row_accessible_label(
     if let Some(mv) = key_move.filter(|mv| mv.source_id == item.id)
         && let Some(target_lane) = mv.target_lane
     {
-        let target = queue_for_lane(target_lane).map_or("its lane", queue_name);
+        let target = queue_name(target_lane);
         let verdict = if mv.accepts(target_lane) { "moves it there" } else { "no change" };
         return format!(
             "Grabbed issue {}, target {target}, {verdict}. Left or Right changes lane, Enter or \
@@ -3720,11 +3748,16 @@ fn row_key_move(
         .on_key_down(key_handler)
 }
 
-/// Queue and, if accepted, optimistically apply one completed keyboard move
-/// through the exact `queue_card_drop`/`apply_card_drop` pair
-/// `TerminalView::release_board` already calls for a pointer drop, so a
-/// keyboard drop is never a second write path.
-fn apply_drop(
+/// Queue one completed card move and, if the write queue accepts it, paint
+/// it in its target lane at once.
+///
+/// The only place the two halves of a drop are paired. A pointer release
+/// (`TerminalView::release_board`) and a keyboard drop ([`row_key_handler`])
+/// both end here, so neither is a second write path and the order is written
+/// once: the panel store's guarded queue decides, and only an accepted move
+/// reaches the board store's optimistic overlay. The two stores are locked
+/// one after the other, never together.
+pub fn commit_card_drop(
     boards: &std::sync::Arc<std::sync::Mutex<BeadsBoards>>,
     panels: &std::sync::Arc<std::sync::Mutex<BeadsPanels>>,
     drag: CardDragState,
@@ -3740,7 +3773,7 @@ fn apply_drop(
 
 /// [`row_key_move`]'s keyboard wiring for A2-I6: Space arms the move on
 /// this eligible row, Left/Right step its target lane, Enter or Space drop
-/// it through [`apply_drop`], and Escape cancels with no write and
+/// it through [`commit_card_drop`], and Escape cancels with no write and
 /// restores focus.
 ///
 /// While armed this row owns every key, not only the five above -- the same
@@ -3781,7 +3814,7 @@ fn row_key_handler(
                 let drag = guard.take_key_move(workspace_id);
                 drop(guard);
                 if let Some(drag) = drag {
-                    apply_drop(&boards, &panels, drag);
+                    commit_card_drop(&boards, &panels, drag);
                 }
             }
             "escape" => {
@@ -3842,7 +3875,7 @@ fn row_title_line(
                 .flex_none()
                 .w(metrics.at(beads_board_a2::ROW_PRIORITY_W))
                 .font_family(TERMINAL_FONT_FAMILY)
-                .text_size(metrics.at(9.5))
+                .text_size(metrics.at(beads_board_a2::ROW_PRIORITY_SIZE))
                 .line_height(metrics.at(beads_board_a2::ROW_TITLE_H))
                 .font_weight(FontWeight(700.0))
                 .text_color(mark)
@@ -3853,7 +3886,7 @@ fn row_title_line(
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .text_size(metrics.at(12.0))
+                .text_size(metrics.at(beads_board_a2::ROW_TITLE_SIZE))
                 .line_height(metrics.at(beads_board_a2::ROW_TITLE_H))
                 .font_weight(FontWeight(600.0))
                 .text_color(colors.title)
@@ -3887,7 +3920,7 @@ fn row_sub_line(row: &RowView<'_>, now_epoch_s: i64, card: CardContext<'_>) -> A
                 div()
                     .flex_none()
                     .font_family(TERMINAL_FONT_FAMILY)
-                    .text_size(metrics.at(9.5))
+                    .text_size(metrics.at(beads_board_a2::ROW_ID_SIZE))
                     .line_height(metrics.at(beads_board_a2::ROW_SUB_H))
                     .font_weight(FontWeight(500.0))
                     .text_color(colors.muted),
@@ -3898,7 +3931,7 @@ fn row_sub_line(row: &RowView<'_>, now_epoch_s: i64, card: CardContext<'_>) -> A
             div()
                 .flex_none()
                 .font_family(TERMINAL_FONT_FAMILY)
-                .text_size(metrics.at(9.5))
+                .text_size(metrics.at(beads_board_a2::ROW_AGE_SIZE))
                 .line_height(metrics.at(beads_board_a2::ROW_SUB_H))
                 .font_weight(FontWeight(500.0))
                 .text_color(colors.quiet)
@@ -3924,7 +3957,7 @@ fn row_sub_line(row: &RowView<'_>, now_epoch_s: i64, card: CardContext<'_>) -> A
                             div()
                                 .min_w(px(0.0))
                                 .truncate()
-                                .text_size(metrics.at(9.5))
+                                .text_size(metrics.at(beads_board_a2::EPIC_SIZE))
                                 .line_height(metrics.at(beads_board_a2::ROW_SUB_H))
                                 .text_color(colors.muted),
                             colors,
@@ -3996,7 +4029,7 @@ struct CardContext<'a> {
     workspace_id: WorkspaceId,
     state: &'a std::sync::Arc<std::sync::Mutex<BeadsBoards>>,
     panels: &'a std::sync::Arc<std::sync::Mutex<BeadsPanels>>,
-    lane: u8,
+    lane: BeadsIssueQueue,
     board_rect: Rect,
     colors: &'a BeadsBoardColors,
     metrics: Metrics,
@@ -4228,7 +4261,7 @@ mod tests {
     /// [749.33, 1086) In progress, [1102, 1138) Blocked tab, and
     /// [1154, 1190) Done tab. Every hit-test expectation below is that split
     /// plus [`drag_board`]'s own 100px origin.
-    fn busy_board(source_lane: u8) -> BeadsBoardState {
+    fn busy_board(source_lane: BeadsIssueQueue) -> BeadsBoardState {
         let mut snapshot = BeadsBoardSnapshot {
             backlog_total: 2,
             ready_total: 2,
@@ -4237,23 +4270,34 @@ mod tests {
             done_total: 559,
             ..Default::default()
         };
-        if let Some(cards) = lane_cards_mut(&mut snapshot, source_lane) {
-            cards.push(drag_item());
-        }
+        queue_items_mut(&mut snapshot, source_lane).push(drag_item());
         BeadsBoardState::Ready { snapshot, stale: false, refresh_error: None }
     }
 
     /// Lift `source_lane`'s card on a busy 1200px board and report where the
     /// pointer at `x` lands, in the workspace's current rail state.
-    fn lane_under(boards: &mut BeadsBoards, workspace: WorkspaceId, x: f32) -> Option<u8> {
-        boards.arm_card_drag(workspace, drag_item(), 1, drag_point(150.0, 100.0));
+    fn lane_under(
+        boards: &mut BeadsBoards,
+        workspace: WorkspaceId,
+        x: f32,
+    ) -> Option<BeadsIssueQueue> {
+        boards.arm_card_drag(
+            workspace,
+            drag_item(),
+            BeadsIssueQueue::Ready,
+            drag_point(150.0, 100.0),
+        );
         assert!(boards.start_card_drag(drag_point(x, 100.0), drag_board()));
         let lane = boards.card_drag().and_then(|drag| drag.hovered_lane);
         boards.end_card_drag();
         lane
     }
 
-    fn drag_state(workspace_id: WorkspaceId, source_lane: u8, target_lane: u8) -> CardDragState {
+    fn drag_state(
+        workspace_id: WorkspaceId,
+        source_lane: BeadsIssueQueue,
+        target_lane: BeadsIssueQueue,
+    ) -> CardDragState {
         CardDragState {
             workspace_id,
             source: drag_item(),
@@ -4263,24 +4307,20 @@ mod tests {
         }
     }
 
-    fn drag_snapshot(lane: u8) -> BeadsBoardState {
+    fn drag_snapshot(lane: BeadsIssueQueue) -> BeadsBoardState {
         let mut snapshot = BeadsBoardSnapshot::default();
-        if let Some(cards) = lane_cards_mut(&mut snapshot, lane) {
-            cards.push(drag_item());
-        }
-        if let Some(total) = lane_total_mut(&mut snapshot, lane) {
-            *total = 1;
-        }
+        queue_items_mut(&mut snapshot, lane).push(drag_item());
+        *queue_total_mut(&mut snapshot, lane) = 1;
         BeadsBoardState::Ready { snapshot, stale: false, refresh_error: None }
     }
 
-    fn board_card_lane(boards: &BeadsBoards, workspace_id: WorkspaceId) -> Option<u8> {
+    fn board_card_lane(boards: &BeadsBoards, workspace_id: WorkspaceId) -> Option<BeadsIssueQueue> {
         let snapshot = match boards.state(workspace_id)? {
             BeadsBoardState::Loading { cached } => cached.as_ref(),
             BeadsBoardState::Ready { snapshot, .. } => Some(snapshot),
             BeadsBoardState::NotDetected | BeadsBoardState::Unavailable { .. } => None,
         }?;
-        snapshot_card(snapshot, "scribe-drag.1").map(|(lane, _)| lane)
+        find_card(snapshot, "scribe-drag.1").map(|(lane, _)| lane)
     }
 
     // @lat: [[test#GPUI Client Headless Suites#Beads card drag tracking]]
@@ -4289,12 +4329,22 @@ mod tests {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
 
-        assert!(boards.arm_card_drag(workspace, drag_item(), 1, drag_point(150.0, 100.0)));
+        assert!(boards.arm_card_drag(
+            workspace,
+            drag_item(),
+            BeadsIssueQueue::Ready,
+            drag_point(150.0, 100.0)
+        ));
         assert!(!boards.start_card_drag(drag_point(152.0, 100.0), drag_board()));
         assert!(boards.card_drag().is_none(), "exactly 2px must remain a click");
         assert!(!boards.end_card_drag(), "a within-threshold release swallowed the click");
 
-        assert!(boards.arm_card_drag(workspace, drag_item(), 1, drag_point(150.0, 100.0)));
+        assert!(boards.arm_card_drag(
+            workspace,
+            drag_item(),
+            BeadsIssueQueue::Ready,
+            drag_point(150.0, 100.0)
+        ));
         assert!(boards.start_card_drag(drag_point(152.001, 100.0), drag_board()));
         assert!(boards.card_drag().is_some(), "travel past 2px did not lift the card");
     }
@@ -4303,17 +4353,18 @@ mod tests {
     fn accepted_drop_moves_optimistically_until_its_generation_snapshot() {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        let _ = boards.update(workspace, drag_snapshot(1));
-        let drag = drag_state(workspace, 1, 2);
+        let _ = boards.update(workspace, drag_snapshot(BeadsIssueQueue::Ready));
+        let drag = drag_state(workspace, BeadsIssueQueue::Ready, BeadsIssueQueue::InProgress);
 
         boards.apply_card_drop(drag.clone());
-        assert_eq!(board_card_lane(&boards, workspace), Some(2));
+        assert_eq!(board_card_lane(&boards, workspace), Some(BeadsIssueQueue::InProgress));
         assert_eq!(
             boards
-                .optimistic_drops
-                .get(&(workspace, drag.source.id.clone()))
+                .workspaces
+                .get(&workspace)
+                .and_then(|board| board.optimistic_drops.get(&drag.source.id))
                 .map(|drop| { (drop.source_lane, drop.target_lane, drop.generation) }),
-            Some((1, 2, None))
+            Some((BeadsIssueQueue::Ready, BeadsIssueQueue::InProgress, None))
         );
 
         boards.finish_card_drop(
@@ -4323,41 +4374,52 @@ mod tests {
         );
         assert_eq!(
             boards
-                .optimistic_drops
-                .get(&(workspace, drag.source.id.clone()))
+                .workspaces
+                .get(&workspace)
+                .and_then(|board| board.optimistic_drops.get(&drag.source.id))
                 .map(|drop| drop.generation),
             Some(Some(17))
         );
 
-        assert!(boards.update(workspace, drag_snapshot(2)).is_empty());
-        assert_eq!(board_card_lane(&boards, workspace), Some(2));
-        assert!(!boards.optimistic_drops.contains_key(&(workspace, drag.source.id)));
+        assert!(boards.update(workspace, drag_snapshot(BeadsIssueQueue::InProgress)).is_empty());
+        assert_eq!(board_card_lane(&boards, workspace), Some(BeadsIssueQueue::InProgress));
+        assert!(
+            boards
+                .workspaces
+                .get(&workspace)
+                .is_none_or(|board| !board.optimistic_drops.contains_key(&drag.source.id))
+        );
     }
 
     #[test]
     fn failed_drop_reverts_to_its_source_lane() {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        let _ = boards.update(workspace, drag_snapshot(0));
-        let drag = drag_state(workspace, 0, 4);
+        let _ = boards.update(workspace, drag_snapshot(BeadsIssueQueue::Backlog));
+        let drag = drag_state(workspace, BeadsIssueQueue::Backlog, BeadsIssueQueue::Done);
         boards.apply_card_drop(drag.clone());
 
         boards.finish_card_drop(
             workspace,
             &drag.source.id,
-            &BeadsIssueWriteResult::Failed { reason: "bd rejected close".into() },
+            &BeadsIssueWriteResult::Failed { reason: "bd rejected close".into(), timed_out: false },
         );
 
-        assert_eq!(board_card_lane(&boards, workspace), Some(0));
-        assert!(!boards.optimistic_drops.contains_key(&(workspace, drag.source.id)));
+        assert_eq!(board_card_lane(&boards, workspace), Some(BeadsIssueQueue::Backlog));
+        assert!(
+            boards
+                .workspaces
+                .get(&workspace)
+                .is_none_or(|board| !board.optimistic_drops.contains_key(&drag.source.id))
+        );
     }
 
     #[test]
     fn fence_stale_snapshot_reverts_an_applied_overlay() {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        let _ = boards.update(workspace, drag_snapshot(1));
-        let drag = drag_state(workspace, 1, 4);
+        let _ = boards.update(workspace, drag_snapshot(BeadsIssueQueue::Ready));
+        let drag = drag_state(workspace, BeadsIssueQueue::Ready, BeadsIssueQueue::Done);
         boards.apply_card_drop(drag.clone());
         boards.finish_card_drop(
             workspace,
@@ -4365,18 +4427,23 @@ mod tests {
             &BeadsIssueWriteResult::Applied { generation: 19 },
         );
 
-        assert!(boards.update(workspace, drag_snapshot(1)).is_empty());
+        assert!(boards.update(workspace, drag_snapshot(BeadsIssueQueue::Ready)).is_empty());
 
-        assert_eq!(board_card_lane(&boards, workspace), Some(1));
-        assert!(!boards.optimistic_drops.contains_key(&(workspace, drag.source.id)));
+        assert_eq!(board_card_lane(&boards, workspace), Some(BeadsIssueQueue::Ready));
+        assert!(
+            boards
+                .workspaces
+                .get(&workspace)
+                .is_none_or(|board| !board.optimistic_drops.contains_key(&drag.source.id))
+        );
     }
 
     #[test]
     fn authoritative_classifier_lane_wins_with_a_notice_outcome() {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        let _ = boards.update(workspace, drag_snapshot(1));
-        let drag = drag_state(workspace, 1, 4);
+        let _ = boards.update(workspace, drag_snapshot(BeadsIssueQueue::Ready));
+        let drag = drag_state(workspace, BeadsIssueQueue::Ready, BeadsIssueQueue::Done);
         boards.apply_card_drop(drag.clone());
         boards.finish_card_drop(
             workspace,
@@ -4384,10 +4451,18 @@ mod tests {
             &BeadsIssueWriteResult::Applied { generation: 23 },
         );
 
-        assert_eq!(boards.update(workspace, drag_snapshot(3)), [(drag.source.clone(), 3)]);
+        assert_eq!(
+            boards.update(workspace, drag_snapshot(BeadsIssueQueue::Blocked)),
+            [(drag.source.clone(), BeadsIssueQueue::Blocked)]
+        );
 
-        assert_eq!(board_card_lane(&boards, workspace), Some(3));
-        assert!(!boards.optimistic_drops.contains_key(&(workspace, drag.source.id)));
+        assert_eq!(board_card_lane(&boards, workspace), Some(BeadsIssueQueue::Blocked));
+        assert!(
+            boards
+                .workspaces
+                .get(&workspace)
+                .is_none_or(|board| !board.optimistic_drops.contains_key(&drag.source.id))
+        );
     }
 
     #[test]
@@ -4395,11 +4470,11 @@ mod tests {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
 
-        for lane in 0..=4 {
+        for lane in QUEUES {
             assert_eq!(
                 boards.arm_card_drag(workspace, drag_item(), lane, drag_point(150.0, 100.0)),
-                lane <= 2,
-                "lane {lane} source restriction"
+                queue_position(lane) <= 2,
+                "lane {lane:?} source restriction"
             );
             boards.end_card_drag();
         }
@@ -4410,11 +4485,11 @@ mod tests {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
 
-        for lane in 0..=4 {
+        for lane in QUEUES {
             assert_eq!(
                 boards.arm_key_move(workspace, drag_item(), lane),
-                lane <= 2,
-                "lane {lane} source restriction"
+                queue_position(lane) <= 2,
+                "lane {lane:?} source restriction"
             );
             boards.cancel_key_move(workspace);
         }
@@ -4424,24 +4499,35 @@ mod tests {
     fn arming_a_keyboard_move_targets_its_own_lane_first() {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        assert!(boards.arm_key_move(workspace, drag_item(), 1));
+        assert!(boards.arm_key_move(workspace, drag_item(), BeadsIssueQueue::Ready));
 
         let paint = boards.key_move_paint(workspace).expect("armed move paints");
-        assert_eq!(paint.source_lane, 1);
-        assert_eq!(paint.target_lane, Some(1));
-        assert!(!paint.accepts(1), "the source lane is never its own accepted target");
+        assert_eq!(paint.source_lane, BeadsIssueQueue::Ready);
+        assert_eq!(paint.target_lane, Some(BeadsIssueQueue::Ready));
+        assert!(
+            !paint.accepts(BeadsIssueQueue::Ready),
+            "the source lane is never its own accepted target"
+        );
     }
 
     #[test]
     fn a_keyboard_moves_target_lane_clamps_at_both_ends() {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        assert!(boards.arm_key_move(workspace, drag_item(), 0));
+        assert!(boards.arm_key_move(workspace, drag_item(), BeadsIssueQueue::Backlog));
 
         assert!(!boards.step_key_move(workspace, false), "left of Backlog stays put");
-        assert_eq!(boards.key_move_paint(workspace).and_then(|paint| paint.target_lane), Some(0));
+        assert_eq!(
+            boards.key_move_paint(workspace).and_then(|paint| paint.target_lane),
+            Some(BeadsIssueQueue::Backlog)
+        );
 
-        for expected in 1..=4 {
+        for expected in [
+            BeadsIssueQueue::Ready,
+            BeadsIssueQueue::InProgress,
+            BeadsIssueQueue::Blocked,
+            BeadsIssueQueue::Done,
+        ] {
             assert!(boards.step_key_move(workspace, true));
             assert_eq!(
                 boards.key_move_paint(workspace).and_then(|paint| paint.target_lane),
@@ -4449,14 +4535,17 @@ mod tests {
             );
         }
         assert!(!boards.step_key_move(workspace, true), "right of Done stays put");
-        assert_eq!(boards.key_move_paint(workspace).and_then(|paint| paint.target_lane), Some(4));
+        assert_eq!(
+            boards.key_move_paint(workspace).and_then(|paint| paint.target_lane),
+            Some(BeadsIssueQueue::Done)
+        );
     }
 
     #[test]
     fn escape_cancels_the_armed_move_with_no_write() {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        assert!(boards.arm_key_move(workspace, drag_item(), 1));
+        assert!(boards.arm_key_move(workspace, drag_item(), BeadsIssueQueue::Ready));
         assert!(boards.step_key_move(workspace, true));
 
         assert!(boards.cancel_key_move(workspace));
@@ -4470,14 +4559,14 @@ mod tests {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
         let item = drag_item();
-        assert!(boards.arm_key_move(workspace, item.clone(), 0));
+        assert!(boards.arm_key_move(workspace, item.clone(), BeadsIssueQueue::Backlog));
         assert!(boards.step_key_move(workspace, true));
 
         let drag = boards.take_key_move(workspace).expect("armed move");
         assert_eq!(drag.workspace_id, workspace);
         assert_eq!(drag.source, item);
-        assert_eq!(drag.source_lane, 0);
-        assert_eq!(drag.hovered_lane, Some(1));
+        assert_eq!(drag.source_lane, BeadsIssueQueue::Backlog);
+        assert_eq!(drag.hovered_lane, Some(BeadsIssueQueue::Ready));
         assert!(boards.key_move_paint(workspace).is_none(), "taking clears the armed move");
     }
 
@@ -4485,10 +4574,15 @@ mod tests {
     fn arming_a_keyboard_move_clears_an_armed_pointer_press() {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        assert!(boards.arm_card_drag(workspace, drag_item(), 0, drag_point(150.0, 100.0)));
+        assert!(boards.arm_card_drag(
+            workspace,
+            drag_item(),
+            BeadsIssueQueue::Backlog,
+            drag_point(150.0, 100.0)
+        ));
         assert!(boards.blocks_pty_mouse());
 
-        assert!(boards.arm_key_move(workspace, drag_item(), 1));
+        assert!(boards.arm_key_move(workspace, drag_item(), BeadsIssueQueue::Ready));
         assert!(!boards.blocks_pty_mouse(), "the keyboard move replaced the pointer press");
     }
 
@@ -4496,9 +4590,14 @@ mod tests {
     fn arming_a_pointer_press_clears_an_armed_keyboard_move() {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        assert!(boards.arm_key_move(workspace, drag_item(), 1));
+        assert!(boards.arm_key_move(workspace, drag_item(), BeadsIssueQueue::Ready));
 
-        assert!(boards.arm_card_drag(workspace, drag_item(), 0, drag_point(150.0, 100.0)));
+        assert!(boards.arm_card_drag(
+            workspace,
+            drag_item(),
+            BeadsIssueQueue::Backlog,
+            drag_point(150.0, 100.0)
+        ));
         assert!(
             boards.key_move_paint(workspace).is_none(),
             "the pointer press replaced the keyboard move"
@@ -4511,7 +4610,7 @@ mod tests {
         let other = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
         let item = drag_item();
-        assert!(boards.arm_key_move(workspace, item.clone(), 1));
+        assert!(boards.arm_key_move(workspace, item.clone(), BeadsIssueQueue::Ready));
 
         assert!(boards.key_move_paint(workspace).is_some());
         assert!(boards.key_move_paint(other).is_none());
@@ -4527,10 +4626,9 @@ mod tests {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
         let mut snapshot = BeadsBoardSnapshot::default();
-        for (lane, id) in [(0, "b1"), (1, "r1"), (2, "p1"), (3, "x1"), (4, "d1")] {
-            if let Some(cards) = lane_cards_mut(&mut snapshot, lane) {
-                cards.push(BeadsBoardItem { id: id.into(), ..drag_item() });
-            }
+        for (lane, id) in QUEUES.into_iter().zip(["b1", "r1", "p1", "x1", "d1"]) {
+            queue_items_mut(&mut snapshot, lane)
+                .push(BeadsBoardItem { id: id.into(), ..drag_item() });
         }
         let _ = boards.update(
             workspace,
@@ -4546,8 +4644,13 @@ mod tests {
         let missing = WorkspaceId::new();
         let neighbour = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        boards.arm_key_move(missing, drag_item(), 1);
-        boards.arm_card_drag(neighbour, drag_item(), 1, drag_point(150.0, 100.0));
+        boards.arm_key_move(missing, drag_item(), BeadsIssueQueue::Ready);
+        boards.arm_card_drag(
+            neighbour,
+            drag_item(),
+            BeadsIssueQueue::Ready,
+            drag_point(150.0, 100.0),
+        );
 
         let _ = boards.update(missing, BeadsBoardState::NotDetected);
 
@@ -4559,22 +4662,27 @@ mod tests {
     fn card_drag_tracks_source_pointer_and_lane_or_no_target() {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        let _ = boards.update(workspace, busy_board(0));
+        let _ = boards.update(workspace, busy_board(BeadsIssueQueue::Backlog));
         let item = drag_item();
-        boards.arm_card_drag(workspace, item.clone(), 0, drag_point(150.0, 100.0));
+        boards.arm_card_drag(
+            workspace,
+            item.clone(),
+            BeadsIssueQueue::Backlog,
+            drag_point(150.0, 100.0),
+        );
         assert!(boards.start_card_drag(drag_point(160.0, 100.0), drag_board()));
 
         let initial_drag = boards.card_drag().expect("active card drag");
         assert_eq!(initial_drag.workspace_id, workspace);
         assert_eq!(initial_drag.source, item);
-        assert_eq!(initial_drag.source_lane, 0);
+        assert_eq!(initial_drag.source_lane, BeadsIssueQueue::Backlog);
         assert_eq!(initial_drag.pointer, drag_point(160.0, 100.0));
-        assert_eq!(initial_drag.hovered_lane, Some(0));
+        assert_eq!(initial_drag.hovered_lane, Some(BeadsIssueQueue::Backlog));
 
         assert!(boards.update_card_drag(workspace, drag_point(600.0, 120.0), drag_board()));
         let moved_drag = boards.card_drag().expect("updated card drag");
         assert_eq!(moved_drag.pointer, drag_point(600.0, 120.0));
-        assert_eq!(moved_drag.hovered_lane, Some(1));
+        assert_eq!(moved_drag.hovered_lane, Some(BeadsIssueQueue::Ready));
 
         // GPUI reports a drag move to every board in the window; a neighbour
         // reporting its own rect must not retarget this workspace's drag.
@@ -4583,7 +4691,10 @@ mod tests {
             drag_point(200.0, 120.0),
             Rect { x: 1400.0, y: 50.0, width: 1200.0, height: BEADS_BOARD_HEIGHT }
         ));
-        assert_eq!(boards.card_drag().and_then(|state| state.hovered_lane), Some(1));
+        assert_eq!(
+            boards.card_drag().and_then(|state| state.hovered_lane),
+            Some(BeadsIssueQueue::Ready)
+        );
 
         assert!(boards.update_card_drag(workspace, drag_point(1400.0, 120.0), drag_board()));
         assert_eq!(boards.card_drag().and_then(|state| state.hovered_lane), None);
@@ -4600,14 +4711,14 @@ mod tests {
     fn every_collapsed_track_takes_the_drop_its_own_width_covers() {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        let _ = boards.update(workspace, busy_board(1));
+        let _ = boards.update(workspace, busy_board(BeadsIssueQueue::Ready));
 
         for (x, expected, what) in [
-            (200.0, Some(0), "Backlog"),
-            (600.0, Some(1), "Ready"),
-            (1000.0, Some(2), "In progress"),
-            (1220.0, Some(3), "the collapsed Blocked tab"),
-            (1272.0, Some(4), "the collapsed Done tab"),
+            (200.0, Some(BeadsIssueQueue::Backlog), "Backlog"),
+            (600.0, Some(BeadsIssueQueue::Ready), "Ready"),
+            (1000.0, Some(BeadsIssueQueue::InProgress), "In progress"),
+            (1220.0, Some(BeadsIssueQueue::Blocked), "the collapsed Blocked tab"),
+            (1272.0, Some(BeadsIssueQueue::Done), "the collapsed Done tab"),
             (1194.0, None, "the gap between In progress and the Blocked tab"),
             (120.0, None, "the left control gutter"),
             (1295.0, None, "the right padding"),
@@ -4621,16 +4732,16 @@ mod tests {
     fn a_pinned_lane_and_an_open_drawer_take_the_drop_where_they_are_painted() {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        let _ = boards.update(workspace, busy_board(1));
+        let _ = boards.update(workspace, busy_board(BeadsIssueQueue::Ready));
         // Under two tabs this x is In progress; a pinned Blocked lane takes
         // 0.85 of an active share out of the same rail and lands on it.
-        assert_eq!(lane_under(&mut boards, workspace, 1100.0), Some(2));
+        assert_eq!(lane_under(&mut boards, workspace, 1100.0), Some(BeadsIssueQueue::InProgress));
 
         boards.pin_lane(workspace, BeadsIssueQueue::Blocked);
-        assert_eq!(lane_under(&mut boards, workspace, 1100.0), Some(3));
+        assert_eq!(lane_under(&mut boards, workspace, 1100.0), Some(BeadsIssueQueue::Blocked));
         assert_eq!(
             lane_under(&mut boards, workspace, 1272.0),
-            Some(4),
+            Some(BeadsIssueQueue::Done),
             "Done stays a 36px tab at the rail's right edge while Blocked is pinned"
         );
 
@@ -4638,10 +4749,10 @@ mod tests {
         boards.hover_lane(workspace, BeadsIssueQueue::Done, LaneHoverSource::Tab, true);
         // The drawer overlays the lanes without reflowing them, so a pointer
         // inside it drops on Done rather than on the track it covers.
-        assert_eq!(lane_under(&mut boards, workspace, 900.0), Some(4));
+        assert_eq!(lane_under(&mut boards, workspace, 900.0), Some(BeadsIssueQueue::Done));
         assert_eq!(
             lane_under(&mut boards, workspace, 700.0),
-            Some(1),
+            Some(BeadsIssueQueue::Ready),
             "a point left of the drawer still belongs to the lane it is over"
         );
     }
@@ -4655,19 +4766,28 @@ mod tests {
     fn a_drop_on_the_collapsed_done_tab_queues_the_guarded_close_and_undo() {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        let _ = boards.update(workspace, busy_board(1));
+        let _ = boards.update(workspace, busy_board(BeadsIssueQueue::Ready));
         let mut panels = BeadsPanels::default();
         panels.set_enabled(true);
         panels.set_write_enabled(true);
 
-        boards.arm_card_drag(workspace, drag_item(), 1, drag_point(150.0, 100.0));
+        boards.arm_card_drag(
+            workspace,
+            drag_item(),
+            BeadsIssueQueue::Ready,
+            drag_point(150.0, 100.0),
+        );
         assert!(boards.start_card_drag(drag_point(1272.0, 100.0), drag_board()));
         let drag = boards.take_card_drag().expect("a lifted card");
-        assert_eq!(drag.hovered_lane, Some(4), "the collapsed Done tab is the drop target");
+        assert_eq!(
+            drag.hovered_lane,
+            Some(BeadsIssueQueue::Done),
+            "the collapsed Done tab is the drop target"
+        );
 
         assert!(panels.queue_card_drop(&drag));
         boards.apply_card_drop(drag.clone());
-        assert_eq!(board_card_lane(&boards, workspace), Some(4));
+        assert_eq!(board_card_lane(&boards, workspace), Some(BeadsIssueQueue::Done));
         let write = panels.take_write().expect("a guarded write");
         assert_eq!(write.verb, scribe_common::protocol::BeadsIssueWrite::CloseIssue);
         assert_eq!(write.guards.if_status.as_deref(), Some("open"));
@@ -4691,29 +4811,43 @@ mod tests {
     fn a_drop_on_the_collapsed_blocked_tab_writes_nothing() {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        let _ = boards.update(workspace, busy_board(1));
+        let _ = boards.update(workspace, busy_board(BeadsIssueQueue::Ready));
         let mut panels = BeadsPanels::default();
         panels.set_enabled(true);
         panels.set_write_enabled(true);
 
-        boards.arm_card_drag(workspace, drag_item(), 1, drag_point(150.0, 100.0));
+        boards.arm_card_drag(
+            workspace,
+            drag_item(),
+            BeadsIssueQueue::Ready,
+            drag_point(150.0, 100.0),
+        );
         assert!(boards.start_card_drag(drag_point(1220.0, 100.0), drag_board()));
         let drag = boards.take_card_drag().expect("a lifted card");
-        assert_eq!(drag.hovered_lane, Some(3));
+        assert_eq!(drag.hovered_lane, Some(BeadsIssueQueue::Blocked));
 
         assert!(!panels.queue_card_drop(&drag));
         assert_eq!(panels.take_write(), None);
-        assert_eq!(board_card_lane(&boards, workspace), Some(1), "the card stays in Ready");
+        assert_eq!(
+            board_card_lane(&boards, workspace),
+            Some(BeadsIssueQueue::Ready),
+            "the card stays in Ready"
+        );
     }
 
     #[test]
     fn card_drag_ghost_exists_only_for_the_active_gesture() {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        let _ = boards.update(workspace, busy_board(1));
+        let _ = boards.update(workspace, busy_board(BeadsIssueQueue::Ready));
         assert!(boards.card_drag_ghost(1.0).is_none());
 
-        boards.arm_card_drag(workspace, drag_item(), 1, drag_point(150.0, 100.0));
+        boards.arm_card_drag(
+            workspace,
+            drag_item(),
+            BeadsIssueQueue::Ready,
+            drag_point(150.0, 100.0),
+        );
         boards.start_card_drag(drag_point(160.0, 100.0), drag_board());
         let ghost = boards.card_drag_ghost(1.0).expect("active ghost");
         assert_eq!(ghost.source.id, "scribe-drag.1");
@@ -4726,10 +4860,44 @@ mod tests {
         assert!(boards.card_drag_ghost(1.0).is_none());
     }
 
+    /// The pairing a pointer release and a keyboard drop share: the write
+    /// queue decides, and only a move it accepts is painted in its target.
+    #[test]
+    fn a_card_drop_reaches_the_board_only_when_the_write_queue_accepts_it() {
+        let workspace = WorkspaceId::new();
+        let boards = std::sync::Arc::new(std::sync::Mutex::new(BeadsBoards::default()));
+        let panels = std::sync::Arc::new(std::sync::Mutex::new(BeadsPanels::default()));
+        let _ = boards
+            .lock()
+            .expect("board store")
+            .update(workspace, drag_snapshot(BeadsIssueQueue::Ready));
+        let lane = || board_card_lane(&boards.lock().expect("board store"), workspace);
+        let claim = || drag_state(workspace, BeadsIssueQueue::Ready, BeadsIssueQueue::InProgress);
+
+        commit_card_drop(&boards, &panels, claim());
+        assert_eq!(lane(), Some(BeadsIssueQueue::Ready), "writes are off, so nothing moves");
+        assert!(panels.lock().expect("panel store").take_write().is_none());
+
+        {
+            let mut panels = panels.lock().expect("panel store");
+            panels.set_enabled(true);
+            panels.set_write_enabled(true);
+        }
+        let refused = drag_state(workspace, BeadsIssueQueue::Ready, BeadsIssueQueue::Backlog);
+        commit_card_drop(&boards, &panels, refused);
+        assert_eq!(lane(), Some(BeadsIssueQueue::Ready), "Backlog is never a drop target");
+        assert!(panels.lock().expect("panel store").take_write().is_none());
+
+        commit_card_drop(&boards, &panels, claim());
+        assert_eq!(lane(), Some(BeadsIssueQueue::InProgress));
+        let write = panels.lock().expect("panel store").take_write();
+        assert_eq!(write.map(|write| write.verb), Some(BeadsIssueWrite::Claim));
+    }
+
     #[test]
     fn card_drop_paint_and_queue_agree_for_every_lane_pair() {
-        for source_lane in 0..=4 {
-            for target_lane in 0..=4 {
+        for source_lane in QUEUES {
+            for target_lane in QUEUES {
                 let mut panels = BeadsPanels::default();
                 panels.set_enabled(true);
                 panels.set_write_enabled(true);
@@ -4749,7 +4917,7 @@ mod tests {
                 assert_eq!(
                     paint.accepts(target_lane),
                     panels.queue_card_drop(&drag),
-                    "source {source_lane} -> target {target_lane}"
+                    "source {source_lane:?} -> target {target_lane:?}"
                 );
             }
         }
@@ -4760,18 +4928,26 @@ mod tests {
         let workspace = WorkspaceId::new();
         let other = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
-        let _ = boards.update(workspace, busy_board(1));
-        boards.arm_card_drag(workspace, drag_item(), 1, drag_point(150.0, 100.0));
+        let _ = boards.update(workspace, busy_board(BeadsIssueQueue::Ready));
+        boards.arm_card_drag(
+            workspace,
+            drag_item(),
+            BeadsIssueQueue::Ready,
+            drag_point(150.0, 100.0),
+        );
         boards.start_card_drag(drag_point(1272.0, 100.0), drag_board());
 
         let paint = boards.card_drag_paint(workspace).expect("the lifted board paints its drag");
         assert_eq!(paint.source_id, "scribe-drag.1");
-        assert_eq!(paint.source_lane, 1);
-        assert_eq!(paint.target_lane, Some(4));
-        assert!(paint.accepts(4), "the collapsed Done tab closes the issue");
-        assert!(paint.accepts(2));
-        assert!(!paint.accepts(0) && !paint.accepts(3), "Backlog and Blocked never write");
-        assert!(!paint.accepts(1), "the source lane is not a move");
+        assert_eq!(paint.source_lane, BeadsIssueQueue::Ready);
+        assert_eq!(paint.target_lane, Some(BeadsIssueQueue::Done));
+        assert!(paint.accepts(BeadsIssueQueue::Done), "the collapsed Done tab closes the issue");
+        assert!(paint.accepts(BeadsIssueQueue::InProgress));
+        assert!(
+            !paint.accepts(BeadsIssueQueue::Backlog) && !paint.accepts(BeadsIssueQueue::Blocked),
+            "Backlog and Blocked never write"
+        );
+        assert!(!paint.accepts(BeadsIssueQueue::Ready), "the source lane is not a move");
         assert_eq!(boards.card_drag_paint(other), None);
 
         // The tab, drawer, and unpin control swallow a click's release so it
@@ -4788,7 +4964,12 @@ mod tests {
         let mut boards = BeadsBoards::default();
         assert!(!boards.blocks_pty_mouse());
 
-        boards.arm_card_drag(workspace, drag_item(), 1, drag_point(150.0, 100.0));
+        boards.arm_card_drag(
+            workspace,
+            drag_item(),
+            BeadsIssueQueue::Ready,
+            drag_point(150.0, 100.0),
+        );
         assert!(boards.blocks_pty_mouse(), "the press phase must not leak pointer motion");
         boards.start_card_drag(drag_point(160.0, 100.0), drag_board());
         assert!(boards.blocks_pty_mouse());
@@ -4803,11 +4984,15 @@ mod tests {
         let mut boards = BeadsBoards::default();
         boards.hover(workspace, HoverSource::Board, true);
         boards.hover(workspace, HoverSource::Board, false);
-        boards.hover_expires.insert(
-            workspace,
+        boards.workspaces.entry(workspace).or_default().hover_expires = Some(
             Instant::now().checked_sub(Duration::from_millis(1)).expect("one millisecond fits"),
         );
-        boards.arm_card_drag(workspace, drag_item(), 1, drag_point(150.0, 100.0));
+        boards.arm_card_drag(
+            workspace,
+            drag_item(),
+            BeadsIssueQueue::Ready,
+            drag_point(150.0, 100.0),
+        );
         boards.start_card_drag(drag_point(160.0, 100.0), drag_board());
 
         assert!(!boards.expire_hover());
@@ -5067,6 +5252,38 @@ mod tests {
         );
         assert!((restored.height(workspace) - height).abs() < f32::EPSILON);
         assert!((restored.text_scale() - 1.6).abs() < f32::EPSILON);
+    }
+
+    /// The same restart through the geometry record, the way both restore
+    /// sites take it: the store's furniture into the record, the record through
+    /// its file format, and the furniture read back into a fresh store.
+    // @lat: [[test#Window geometry compat#Board furniture travels as one value]]
+    #[test]
+    fn board_furniture_survives_the_geometry_record() {
+        use crate::window_state::WindowGeometry;
+
+        let workspace = WorkspaceId::new();
+        let mut before = BeadsBoards::default();
+        before.toggle_pin(workspace);
+        before.pin_lane(workspace, BeadsIssueQueue::Done);
+        before.start_resize(workspace, 100.0);
+        before.resize_to(163.0, 600.0);
+        before.adjust_text_scale(6);
+        let furniture = before.furniture();
+        assert_eq!(furniture.pinned, vec![workspace]);
+        assert_eq!(furniture.lane_pinned, vec![(workspace, BeadsIssueQueue::Done)]);
+        assert_eq!(furniture.heights.len(), 1);
+        assert_eq!(furniture.text_scale_steps, 6);
+
+        let record = WindowGeometry::default().with_boards(furniture.clone());
+        let text = toml::to_string_pretty(&record).expect("serialize");
+        let read: WindowGeometry = toml::from_str(&text).expect("parse");
+        assert_eq!(read.boards(), furniture);
+
+        let mut restored = BeadsBoards::default();
+        restored.restore(&read.boards());
+        restored.retain_regions(&HashSet::from([workspace]));
+        assert_eq!(restored.furniture(), furniture, "every piece came back");
     }
 
     /// Dragging one board's bottom bar resizes that board and no other, stays
@@ -5402,6 +5619,29 @@ mod tests {
         assert!(!boards.set_focused_issue(second, None), "clearing twice changes nothing");
     }
 
+    /// The server forgets its bindings with the connection, so a reconnect has
+    /// to forget them here too or the later clear never arrives.
+    // @lat: [[client#Client#Beads Flow Layout Engine#Reading liveness from a node]]
+    #[test]
+    fn a_reconnect_drops_every_focused_issue_binding() {
+        let mut boards = BeadsBoards::default();
+        let session = SessionId::new();
+        assert!(!boards.reconnected(), "the first welcome has nothing to drop");
+
+        boards.set_focused_issue(session, Some("flow-2".into()));
+        boards.set_focused_issue(SessionId::new(), Some("flow-3".into()));
+        assert!(boards.reconnected());
+        assert!(boards.live_issue_ids().is_empty());
+
+        // The server now holds no binding for the session, so the clear it
+        // would send when the agent ends is skipped; nothing may be left for
+        // that missing frame to remove.
+        assert!(!boards.set_focused_issue(session, None));
+        // A still-running agent re-reports and gets its halo back.
+        assert!(boards.set_focused_issue(session, Some("flow-2".into())));
+        assert_eq!(boards.live_issue_ids(), HashSet::from(["flow-2".to_owned()]));
+    }
+
     /// An agent moving between issues is one binding moving, never two.
     // @lat: [[client#Client#Beads Flow Layout Engine#Reading liveness from a node]]
     #[test]
@@ -5533,21 +5773,34 @@ mod tests {
         boards.start_resize(missing, 100.0);
         boards.resize_to(160.0, 600.0);
         assert!((boards.height(missing) - BEADS_BOARD_HEIGHT).abs() > f32::EPSILON);
-        boards.arm_card_drag(missing, drag_item(), 1, drag_point(150.0, 100.0));
+        boards.arm_card_drag(
+            missing,
+            drag_item(),
+            BeadsIssueQueue::Ready,
+            drag_point(150.0, 100.0),
+        );
 
         let _ = boards.update(missing, BeadsBoardState::NotDetected);
 
         assert_eq!(visible_sorted(&boards), [(neighbour, true)]);
         assert!((boards.height(missing) - BEADS_BOARD_HEIGHT).abs() < f32::EPSILON);
-        assert!(!boards.hover_expires.contains_key(&missing));
+        assert!(boards.workspaces.get(&missing).is_none_or(|board| board.hover_expires.is_none()));
         assert_eq!(boards.resizing(), None);
         assert!(!boards.blocks_pty_mouse());
         assert!(boards.is_pinned(neighbour));
-        assert_eq!(boards.hovered.get(&neighbour), Some(&(HoverSource::Board as u8)));
+        assert_eq!(
+            boards.workspaces.get(&neighbour).and_then(|board| board.hovered),
+            Some(HoverSource::Board as u8)
+        );
 
         boards.toggle_pin(missing);
         boards.start_resize(missing, 100.0);
-        boards.arm_card_drag(missing, drag_item(), 1, drag_point(150.0, 100.0));
+        boards.arm_card_drag(
+            missing,
+            drag_item(),
+            BeadsIssueQueue::Ready,
+            drag_point(150.0, 100.0),
+        );
         assert!(boards.start_card_drag(drag_point(160.0, 100.0), drag_board()));
 
         let _ = boards.update(missing, BeadsBoardState::NotDetected);
@@ -5632,11 +5885,12 @@ mod flow_mode_tests {
 
     /// The regression guard for the deadlock that blanked the whole board.
     ///
-    /// `render` is called with the board guard still held, so anything the
-    /// paint path needs must already be owned by the time it starts. This
-    /// pins that shape from inside a held guard: `try_lock` proving the mutex
-    /// is unavailable is the same condition the renderer runs under, and a
-    /// paint-time `lock()` there would not fail, it would hang forever.
+    /// `render` was then called with the board guard still held, so anything
+    /// the paint path needed had to be owned by the time it started, and a
+    /// paint-time `lock()` would not fail, it would hang forever. The strip
+    /// is a cached view now and renders after the root lets the guard go, but
+    /// the shape this pins is still the rule: the root copies the snapshot
+    /// out under its guard and hands it to the strip, and paint never locks.
     #[test]
     fn the_flow_paint_input_is_read_under_the_guard_the_renderer_runs_inside() {
         let workspace = WorkspaceId::new();
@@ -5910,6 +6164,106 @@ mod flow_mode_tests {
         assert!(boards.flow(left).is_none());
         assert!(!boards.apply_epic_graph(right, EPIC, graph()));
         assert_eq!(boards.take_flow_request(), None);
+    }
+
+    /// Give `workspace` one of everything a board can hold, with a resize
+    /// and a keyboard move both still in flight.
+    fn busy_board(boards: &mut BeadsBoards, workspace: WorkspaceId) {
+        let snapshot = BeadsBoardSnapshot {
+            ready_total: 1,
+            ready: vec![card("a", Some(EPIC))],
+            ..Default::default()
+        };
+        let _ = boards.update(
+            workspace,
+            BeadsBoardState::Ready { snapshot, stale: false, refresh_error: None },
+        );
+        boards.toggle_pin(workspace);
+        boards.hover(workspace, HoverSource::Board, true);
+        assert!(boards.pin_lane(workspace, BeadsIssueQueue::Blocked));
+        assert!(boards.hover_lane(workspace, BeadsIssueQueue::Done, LaneHoverSource::Tab, true));
+        boards.start_resize(workspace, 100.0);
+        assert!(boards.resize_to(160.0, 600.0));
+        boards.request_card_flow(workspace, &card("a", Some(EPIC)));
+        assert_eq!(boards.take_flow_request(), Some((workspace, EPIC.to_owned())));
+        assert!(boards.apply_epic_graph(workspace, EPIC, graph()));
+        boards.request_card_flow(workspace, &card("b", Some(EPIC)));
+        assert!(boards.arm_key_move(workspace, card("a", Some(EPIC)), BeadsIssueQueue::Ready));
+    }
+
+    /// Everything [`busy_board`] set, read back through the public queries a
+    /// frame makes: a forgotten workspace answers each like one never seen.
+    fn assert_board_forgotten(boards: &mut BeadsBoards, workspace: WorkspaceId) {
+        assert!(boards.visible().is_empty());
+        assert!(!boards.is_pinned(workspace));
+        assert!(boards.lane_pinned().is_empty());
+        for queue in [BeadsIssueQueue::Blocked, BeadsIssueQueue::Done] {
+            assert_eq!(
+                boards.collapsed_lane_state(workspace, queue),
+                Some(CollapsedLaneState::Tab)
+            );
+        }
+        assert!((boards.height(workspace) - BEADS_BOARD_HEIGHT).abs() < f32::EPSILON);
+        assert!(boards.heights().is_empty());
+        assert_eq!(boards.lane_scroll(workspace), LaneScroll::default());
+        assert!(boards.eligible_row_ids(workspace).is_empty());
+        assert!(boards.flow(workspace).is_none());
+        assert!(!boards.exit_latest_flow(), "no strip is left to return to lanes");
+        assert_eq!(boards.resizing(), None, "the bar drag ended with its board");
+        assert!(!boards.key_move_armed(workspace, "a"), "the armed move ended with its board");
+        assert!(boards.key_move_paint(workspace).is_none());
+        assert_eq!(boards.take_flow_request(), None, "no request leaves for a board that is gone");
+        assert!(!boards.apply_epic_graph(workspace, EPIC, graph()), "the reply fence is gone");
+    }
+
+    /// A closed region and a lost project end a board through one reset, so
+    /// neither leaves something the other clears. They used to be two
+    /// hand-written lists: closing a region left that workspace's bar drag
+    /// and armed keyboard move in place.
+    #[test]
+    fn a_closed_region_takes_its_whole_board_with_it() {
+        let workspace = WorkspaceId::new();
+        let mut boards = enabled();
+        busy_board(&mut boards, workspace);
+
+        boards.retain_regions(&HashSet::new());
+
+        assert_board_forgotten(&mut boards, workspace);
+        assert!(boards.state(workspace).is_none());
+        assert!(boards.needs_refresh(workspace, Duration::from_secs(30)));
+    }
+
+    /// The other half of the same reset: a lost project used to leave that
+    /// workspace's parked epic-graph request to be sent on the next frame.
+    /// The state itself stays, so the absence is known rather than unasked.
+    #[test]
+    fn a_lost_project_ends_its_board_the_same_way() {
+        let workspace = WorkspaceId::new();
+        let mut boards = enabled();
+        busy_board(&mut boards, workspace);
+
+        let _ = boards.update(workspace, BeadsBoardState::NotDetected);
+
+        assert_board_forgotten(&mut boards, workspace);
+        assert_eq!(boards.state(workspace), Some(&BeadsBoardState::NotDetected));
+    }
+
+    /// The one deliberate difference between the two endings: a pin restored
+    /// from the window record waits out a region that has not appeared yet,
+    /// but a project that is gone takes its restored pin with it.
+    #[test]
+    fn a_restored_pin_outlives_a_missing_region_but_not_a_lost_project() {
+        let waiting = WorkspaceId::new();
+        let lost = WorkspaceId::new();
+        let mut boards = BeadsBoards::default();
+        boards.restore_pins([waiting, lost]);
+
+        boards.retain_regions(&HashSet::new());
+        let _ = boards.update(lost, BeadsBoardState::NotDetected);
+        boards.retain_regions(&HashSet::from([waiting, lost]));
+
+        assert!(boards.is_pinned(waiting));
+        assert!(!boards.is_pinned(lost));
     }
 
     #[test]
@@ -6421,8 +6775,7 @@ mod lane_tests {
         );
         assert!(!boards.expire_hover());
 
-        boards.lane_hover_expires.insert(
-            workspace,
+        boards.workspaces.entry(workspace).or_default().lane_hover_expires = Some(
             Instant::now().checked_sub(Duration::from_millis(1)).expect("one millisecond fits"),
         );
         assert!(boards.expire_hover());
@@ -6534,9 +6887,9 @@ mod lane_tests {
         let workspace = WorkspaceId::new();
         let mut boards = BeadsBoards::default();
         boards.pin_lane(workspace, BeadsIssueQueue::Blocked);
-        boards.lane_hovered.insert(workspace, (BeadsIssueQueue::Blocked, 0));
-        boards.lane_hover_expires.insert(
-            workspace,
+        boards.workspaces.entry(workspace).or_default().lane_hovered =
+            Some((BeadsIssueQueue::Blocked, 0));
+        boards.workspaces.entry(workspace).or_default().lane_hover_expires = Some(
             Instant::now().checked_sub(Duration::from_millis(1)).expect("one millisecond fits"),
         );
 
@@ -6892,8 +7245,8 @@ mod strip_cache_tests {
             let mut dragging = wiring.clone();
             dragging.card_drag = Some(CardDragPaint {
                 source_id: "scribe-cache.1".into(),
-                source_lane: 0,
-                target_lane: Some(1),
+                source_lane: BeadsIssueQueue::Backlog,
+                target_lane: Some(BeadsIssueQueue::Ready),
             });
             assert!(!strip.same_inputs("ws", Some(&ready_state(1_000)), &dragging), "card drag");
 
@@ -7073,7 +7426,13 @@ mod strip_cache_tests {
             .expect("draw both cached strips");
         let mut test_window = gpui::VisualTestContext::from_window(window.into(), cx);
         let hovered = |workspace_id| {
-            shared.lock().expect("probe store").hovered.get(&workspace_id).copied().unwrap_or(0)
+            shared
+                .lock()
+                .expect("probe store")
+                .workspaces
+                .get(&workspace_id)
+                .and_then(|board| board.hovered)
+                .unwrap_or(0)
                 & HoverSource::Board as u8
                 != 0
         };

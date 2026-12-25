@@ -556,8 +556,8 @@ fn read_peer_process(stream: &UnixStream) -> Result<PeerProcess, PeerRejection> 
     let pid = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerPid)
         .map_err(|_| PeerRejection::Pid)?;
     let executable =
-        scribe_server::macos_proc::macos_proc_exe_path(pid).ok_or(PeerRejection::Process)?;
-    let args = scribe_server::macos_proc::macos_proc_args(pid).ok_or(PeerRejection::Process)?;
+        scribe_common::macos_proc::macos_proc_exe_path(pid).ok_or(PeerRejection::Process)?;
+    let args = scribe_common::macos_proc::macos_proc_args(pid).ok_or(PeerRejection::Process)?;
     Ok(PeerProcess { uid: uid.as_raw(), pid, executable, args })
 }
 
@@ -671,12 +671,118 @@ fn probe_focus_endpoint(
     Ok(peer)
 }
 
-/// Parse a command from a connected client.
+/// What a peer asked the standalone settings window to do over `settings.sock`.
+#[derive(Debug, Clone, Copy)]
+pub enum SettingsSingletonRequest {
+    /// A second `--settings` launch: raise the window, over the launcher's
+    /// rectangle when it sent one.
+    Focus(Option<SettingsWindowAnchor>),
+    /// The app is shutting down: close the window and exit.
+    Quit,
+}
+
+/// Accept commands on the settings singleton socket and hand each one to the
+/// returned receiver.
 ///
-/// Reads a single newline-terminated JSON line and returns the `cmd` field.
-pub fn read_command(stream: &UnixStream) -> Option<SettingsWindowCommand> {
-    // Set a short read timeout to avoid blocking the GTK loop.
-    drop(stream.set_read_timeout(Some(std::time::Duration::from_millis(100))));
+/// [`acquire`] returns a non-blocking listener, so this switches it back to
+/// blocking and gives it a dedicated accept thread, the same shape the terminal
+/// singleton listener uses. A connection is only read when its peer is the
+/// current user, and a frame that does not parse, or names a command this
+/// window does not know, is dropped.
+pub fn start_settings_listener(
+    listener: UnixListener,
+) -> Result<tokio::sync::mpsc::UnboundedReceiver<SettingsSingletonRequest>, String> {
+    listener
+        .set_nonblocking(false)
+        .map_err(|error| format!("failed to configure settings singleton listener: {error}"))?;
+    let (request_tx, request_rx) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::Builder::new()
+        .name("scribe-settings-singleton".to_owned())
+        .spawn(move || {
+            while let Some(stream) = accept_connection(&listener, "settings singleton") {
+                let Some(request) = read_settings_request(&stream) else { continue };
+                if request_tx.send(request).is_err() {
+                    // The window that would have acted on it is gone.
+                    return;
+                }
+            }
+        })
+        .map_err(|error| format!("failed to start settings singleton listener: {error}"))?;
+    Ok(request_rx)
+}
+
+/// Shortest and longest wait between `accept` attempts after one failed.
+const ACCEPT_RETRY_BASE: Duration = Duration::from_millis(50);
+const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(2);
+
+/// Accept the next connection on a singleton socket, waiting out failures
+/// that will pass. `listener_name` says which socket in the log.
+///
+/// `accept` fails for reasons that have nothing to do with the listener: the
+/// process is out of descriptors for a moment, a peer hung up between the
+/// handshake and the call. Ending the thread on those left the socket bound
+/// with nobody reading it, so the next launch found it stale: a second
+/// settings process for `--settings`, a second terminal client where the
+/// first should have been focused. Returns `None` only when the listener
+/// itself is no longer one.
+pub fn accept_connection(listener: &UnixListener, listener_name: &str) -> Option<UnixStream> {
+    let mut failures = 0_u32;
+    loop {
+        let error = match listener.accept() {
+            Ok((stream, _)) => return Some(stream),
+            Err(error) => error,
+        };
+        let Some(delay) = accept_retry_delay(&error, failures) else {
+            tracing::warn!(%error, listener = listener_name, "singleton listener stopped");
+            return None;
+        };
+        tracing::warn!(
+            %error,
+            ?delay,
+            listener = listener_name,
+            "singleton accept failed; trying again"
+        );
+        failures = failures.saturating_add(1);
+        std::thread::sleep(delay);
+    }
+}
+
+/// How long to wait before accepting again after `error`, the wait doubling
+/// with each consecutive failure up to [`ACCEPT_RETRY_MAX`]; or `None` when
+/// the descriptor is no longer a listening socket and retrying cannot help.
+fn accept_retry_delay(error: &std::io::Error, consecutive_failures: u32) -> Option<Duration> {
+    use nix::errno::Errno;
+
+    if matches!(
+        error.raw_os_error().map(Errno::from_raw),
+        Some(Errno::EBADF | Errno::EINVAL | Errno::ENOTSOCK)
+    ) {
+        return None;
+    }
+    let doubled = ACCEPT_RETRY_BASE.saturating_mul(2_u32.saturating_pow(consecutive_failures));
+    Some(doubled.min(ACCEPT_RETRY_MAX))
+}
+
+/// Authenticate one accepted connection and decode the request it carries.
+fn read_settings_request(stream: &UnixStream) -> Option<SettingsSingletonRequest> {
+    if !verify_peer_uid(stream) {
+        return None;
+    }
+    let command = read_command(stream)?;
+    match command.cmd.as_str() {
+        "focus" => Some(SettingsSingletonRequest::Focus(command.anchor)),
+        "quit" => Some(SettingsSingletonRequest::Quit),
+        other => {
+            tracing::warn!(command = other, "ignored unknown settings singleton command");
+            None
+        }
+    }
+}
+
+/// Read one newline-terminated JSON command from a connected peer.
+fn read_command(stream: &UnixStream) -> Option<SettingsWindowCommand> {
+    // A peer that connects and never writes must not park the accept thread.
+    drop(stream.set_read_timeout(Some(FOCUS_IO_TIMEOUT)));
 
     let mut reader = std::io::BufReader::new(stream.take((MAX_COMMAND_LINE_BYTES + 1) as u64));
     let mut line = String::new();
@@ -835,13 +941,26 @@ mod tests {
         ))
     }
 
+    fn next_settings_request(
+        requests: &mut tokio::sync::mpsc::UnboundedReceiver<SettingsSingletonRequest>,
+    ) -> SettingsSingletonRequest {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(request) = requests.try_recv() {
+                return request;
+            }
+            assert!(Instant::now() < deadline, "the settings listener delivered no request");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// The singleton focus-handoff contract: the first `acquire_at` becomes the
     /// `Primary` and binds the socket; a second `acquire_at` against the same
     /// paths finds the live socket, sends a `focus` command carrying the launch
-    /// anchor, and returns `AlreadyRunning`. The primary then accepts the
-    /// connection, verifies the peer UID, and reads back exactly that focus
-    /// command — proving the second launch hands focus to the running window
-    /// instead of opening a duplicate.
+    /// anchor, and returns `AlreadyRunning`. The primary's listener thread, the
+    /// one `run_settings` starts, then accepts the connection, verifies the
+    /// peer UID and delivers exactly that focus request, and delivers the
+    /// server's `quit` frame the same way.
     // @lat: [[test#Test Harness#Terminal Client Singleton#Duplicate launch sends focus without waiting]]
     #[test]
     fn focus_handoff_routes_second_launch_to_primary() {
@@ -878,35 +997,57 @@ mod tests {
             "second acquire must return AlreadyRunning after sending focus"
         );
 
-        // The primary accepts the handoff connection and reads the focus command.
-        // The listener is non-blocking; spin briefly for the pending connection.
-        let mut accepted = None;
-        for _ in 0..100 {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    accepted = Some(stream);
-                    break;
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(e) => panic!("accept failed: {e}"),
-            }
-        }
-        let stream = accepted.expect("primary should accept the handoff connection");
-        assert!(verify_peer_uid(&stream), "handoff peer must be the same UID");
-
-        let command = read_command(&stream).expect("primary should read a focus command");
-        assert_eq!(command.cmd, "focus", "handoff command must be a focus request");
-        let received = command.anchor.expect("focus command must carry the launch anchor");
+        // The primary's own listener thread accepts the handoff, checks the peer
+        // and delivers the request the window acts on.
+        let mut requests =
+            start_settings_listener(listener).expect("settings listener should start");
+        let SettingsSingletonRequest::Focus(received) = next_settings_request(&mut requests) else {
+            panic!("a second launch must ask the primary to focus");
+        };
+        let received = received.expect("focus command must carry the launch anchor");
         assert_eq!(received.x, anchor.x);
         assert_eq!(received.y, anchor.y);
         assert_eq!(received.width, anchor.width);
         assert_eq!(received.height, anchor.height);
 
+        // The server's shutdown path writes this exact frame; a frame naming a
+        // command the window does not know is dropped without stopping the
+        // listener, so the quit behind it still arrives.
+        for frame in [b"{\"cmd\":\"restart\"}\n".as_slice(), b"{\"cmd\":\"quit\"}\n".as_slice()] {
+            let mut stream = UnixStream::connect(&socket_path).expect("peer should connect");
+            stream.write_all(frame).expect("peer should write its command");
+        }
+        assert!(matches!(next_settings_request(&mut requests), SettingsSingletonRequest::Quit));
+
         cleanup_socket(&socket_path);
         second_thread.join().expect("second acquire thread should exit");
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    // @lat: [[test#GPUI Settings Window#Singleton focus handoff]]
+    #[test]
+    fn a_failed_accept_is_waited_out_unless_the_listener_is_gone() {
+        use nix::errno::Errno;
+
+        let failed = |errno: Errno| std::io::Error::from_raw_os_error(errno as i32);
+
+        // Out of descriptors, a peer that hung up, an interrupted call: all
+        // pass, so the listener waits and tries again, a little longer each
+        // time and never longer than the cap.
+        for errno in
+            [Errno::EMFILE, Errno::ENFILE, Errno::ECONNABORTED, Errno::EINTR, Errno::ENOMEM]
+        {
+            assert_eq!(accept_retry_delay(&failed(errno), 0), Some(ACCEPT_RETRY_BASE), "{errno}");
+        }
+        assert_eq!(accept_retry_delay(&failed(Errno::EMFILE), 1), Some(ACCEPT_RETRY_BASE * 2));
+        assert_eq!(accept_retry_delay(&failed(Errno::EMFILE), 3), Some(ACCEPT_RETRY_BASE * 8));
+        assert_eq!(accept_retry_delay(&failed(Errno::EMFILE), 12), Some(ACCEPT_RETRY_MAX));
+        assert_eq!(accept_retry_delay(&failed(Errno::EMFILE), u32::MAX), Some(ACCEPT_RETRY_MAX));
+
+        // The descriptor is not a listening socket any more: stop.
+        for errno in [Errno::EBADF, Errno::EINVAL, Errno::ENOTSOCK] {
+            assert_eq!(accept_retry_delay(&failed(errno), 0), None, "{errno}");
+        }
     }
 
     // @lat: [[test#Test Harness#Terminal Client Singleton#Dead owner socket is reclaimed]]

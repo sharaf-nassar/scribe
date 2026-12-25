@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -67,6 +68,200 @@ class FakeInstaller extends UpdateApi {
     handed = File(path).readAsBytesSync();
     if (refusal != null) throw refusal!;
   }
+}
+
+/// A computer for tests, dialled without the bridge. Hand [dial] to a
+/// `Connection`: each dial takes the next of [answers], the link to hand
+/// over or the [Failure] to refuse with, and a dial with none left is refused
+/// as a computer that is not there.
+class FakeHost {
+  final answers = <Object>[];
+
+  /// How many dials were made.
+  var dials = 0;
+
+  Dial dial() => _FakeDial(this);
+}
+
+class _FakeDial implements Dial {
+  _FakeDial(this._host);
+
+  final FakeHost _host;
+
+  Future<RemoteSession> _answer() async {
+    _host.dials++;
+    final answer = _host.answers.isEmpty
+        ? const Failure(code: FailureCode.connection, message: 'Nothing there.')
+        : _host.answers.removeAt(0);
+    if (answer is RemoteSession) return answer;
+    throw answer;
+  }
+
+  @override
+  Future<RemoteSession> connect({required ConnectionOptions options}) =>
+      _answer();
+
+  @override
+  Future<RemoteSession> connectDemo() => _answer();
+
+  @override
+  void cancel() {}
+
+  @override
+  void dispose() => isDisposed = true;
+
+  @override
+  bool isDisposed = false;
+}
+
+/// One link to a [FakeHost]: it answers every request from what a test set,
+/// and fails the requests a test names.
+class FakeRemote implements RemoteSession {
+  FakeRemote({this.rows = const [], this.screen});
+
+  /// The sessions the computer lists.
+  List<SessionRow> rows;
+
+  /// What a read of the open session answers.
+  DisplayFrame? screen;
+
+  /// Requests that fail, by method name, each with what it throws.
+  final failing = <String, Object>{};
+
+  /// Every request made, by method name, in order.
+  final asked = <String>[];
+
+  /// The text and keys sent, in order.
+  final sent = <String>[];
+
+  /// While set, a send waits on it, as one still crossing the link does.
+  Completer<void>? held;
+
+  /// Requests the computer has not answered yet, by method name: `attach`
+  /// and `sessions` wait on theirs.
+  final unanswered = <String, Completer<void>>{};
+
+  void _ask(String request) {
+    asked.add(request);
+    final failure = failing[request];
+    if (failure != null) throw failure;
+  }
+
+  Future<void> _send(String request, String what) async {
+    _ask(request);
+    await held?.future;
+    sent.add(what);
+  }
+
+  @override
+  Future<List<SessionRow>> sessions() async {
+    _ask('sessions');
+    await unanswered['sessions']?.future;
+    return rows;
+  }
+
+  @override
+  Future<void> attach({required String sessionId}) async {
+    _ask('attach');
+    await unanswered['attach']?.future;
+  }
+
+  @override
+  Future<void> detach() async => _ask('detach');
+
+  @override
+  Future<DisplayFrame?> frame({
+    required int historyOffset,
+    required bool force,
+    BigInt? knownRevision,
+    required List<String> knownKeys,
+  }) async {
+    _ask('frame');
+    return screen;
+  }
+
+  @override
+  Future<ControlState> takeControl() async {
+    _ask('takeControl');
+    return controllingState;
+  }
+
+  @override
+  Future<ControlState> releaseControl() async {
+    _ask('releaseControl');
+    return viewing;
+  }
+
+  @override
+  Future<void> resize({required int columns, required int rows}) async =>
+      _ask('resize');
+
+  @override
+  Future<void> sendText({required String text, required bool submit}) =>
+      _send('sendText', submit ? '$text\n' : text);
+
+  @override
+  Future<void> sendPaste({required String text}) => _send('sendPaste', text);
+
+  @override
+  Future<void> sendKey({required TerminalKey key, required Held held}) =>
+      _send('sendKey', key.name);
+
+  @override
+  Future<void> sendChord({required String character, required Held held}) =>
+      _send('sendChord', character);
+
+  @override
+  Future<void> sendWheel({
+    required int column,
+    required int row,
+    required bool up,
+  }) => _send('sendWheel', up ? 'up' : 'down');
+
+  @override
+  bool layoutAvailable() => false;
+
+  @override
+  Future<List<WindowView>?> windows({required bool force}) async {
+    _ask('windows');
+    return null;
+  }
+
+  @override
+  Future<List<PanePreview>> previews({required List<String> sessionIds}) async {
+    _ask('previews');
+    return const [];
+  }
+
+  /// Whether the computer says what a workspace's project shows.
+  var describesProjects = false;
+
+  @override
+  bool projectAvailable() => describesProjects;
+
+  @override
+  Future<ProjectView?> project({
+    required String workspaceId,
+    BigInt? known,
+  }) async {
+    _ask('project');
+    return null;
+  }
+
+  @override
+  Future<BoardView?> board({required String workspaceId, BigInt? known}) async {
+    _ask('board');
+    return null;
+  }
+
+  @override
+  void close() => asked.add('close');
+
+  @override
+  void dispose() => isDisposed = true;
+
+  @override
+  bool isDisposed = false;
 }
 
 /// Stand a fresh test phone in for the real one, until the test ends.

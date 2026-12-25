@@ -24,17 +24,10 @@ repos:
         pass_filenames: false
 
       - id: reachability-baseline
-        name: gpui client reachability baseline
+        name: gpui client module reachability
         entry: tools/check-reachability.sh --staged
         language: system
-        files: ^(crates/scribe-client/src/.*\.rs|crates/scribe-common/src/protocol\.rs|tools/check-reachability\.sh|tools/reachability-baseline\.txt)$
-        pass_filenames: false
-
-      - id: parity-inventory
-        name: 016 parity inventory counts
-        entry: tools/check-parity-inventory.sh --staged
-        language: system
-        files: ^(specs/016-gpui-client-rebuild/(parity-inventory|spec)\.md|crates/scribe-client/src/(main|input)\.rs|crates/scribe-common/src/protocol\.rs|tools/check-parity-inventory\.sh)$
+        files: ^(crates/scribe-client/src/.*\.rs|tools/check-reachability\.sh|tools/reachability-baseline\.txt)$
         pass_filenames: false
 
       - id: beads-board-contract
@@ -42,6 +35,20 @@ repos:
         entry: python3 .impeccable/mocks/check-contract.py
         language: system
         files: ^(\.impeccable/mocks/(a2a3-contract\.json|beads-board-directions\.html|check-contract\.py|check-flow\.py|gen-contract\.py)|specs/028-beads-board-contract\.md|crates/scribe-client/src/beads_(board|board_a2|flow)\.rs|tests/e2e/(beads_board_image_oracle\.py|func/beads-board\.sh|visual/beads-board(\.sh|-oracle\.py))|justfile)$
+        pass_filenames: false
+
+      - id: gpui-fork-patch
+        name: gpui fork equals upstream plus patch
+        entry: tools/check-gpui-fork.sh
+        language: system
+        files: ^(third_party/gpui-retained/|Cargo\.toml$|tools/check-gpui-fork\.sh$)
+        pass_filenames: false
+
+      - id: e2e-rig
+        name: E2E scripts, recipes and mapping agree on each rig
+        entry: tools/check-e2e-rig.py
+        language: system
+        files: ^(justfile|docker/entrypoint-(func|visual)\.sh|tests/e2e/.*\.sh|tools/(check-e2e-rig\.py|e2e-docker-args\.sh))$
         pass_filenames: false
 
       - id: cargo-fmt

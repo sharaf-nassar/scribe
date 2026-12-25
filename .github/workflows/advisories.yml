@@ -1,0 +1,31 @@
+name: Dependency advisories
+
+# RustSec advisories are checked here rather than in the Quality workflow: a
+# new advisory is news about the dependency graph already on main, not about
+# whichever pull request happens to run next.
+on:
+  schedule:
+    - cron: '43 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: RustSec advisories
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@1.95.0
+
+      - name: Install cargo-deny
+        run: bash dist/ci/install-tool.sh cargo-deny
+
+      # Fails on a vulnerability, unsound or unmaintained advisory that
+      # deny.toml does not list with an owner and a review date.
+      - name: Check advisories
+        run: cargo deny --locked check advisories

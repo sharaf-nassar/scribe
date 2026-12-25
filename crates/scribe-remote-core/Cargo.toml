@@ -12,6 +12,10 @@ workspace = true
 [features]
 default = []
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:x509-parser", "dep:sha2"]
+# The device identity type: key and certificate handling with no key storage.
+# Its own feature so the server and the desktop client share it without the
+# server taking the session client that `client` builds.
+identity = ["tls", "dep:rcgen"]
 client = ["tls", "dep:rcgen", "tokio/net", "tokio/time"]
 
 [dependencies]

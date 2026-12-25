@@ -30,6 +30,18 @@ process_pids_for_binary() {
     done
 }
 
+# Run a command as the user being upgraded. The state directory below is
+# theirs, and this script is root: anything root creates, chmods or chowns
+# there by name can be redirected with a symlink the user planted first. So
+# those writes are made with the user's own privileges, as postinst does.
+as_user() {
+    if [ -n "$PRIVILEGED_USER_UID" ]; then
+        sudo -u "#${PRIVILEGED_USER_UID}" "$@"
+    else
+        "$@"
+    fi
+}
+
 case "$1" in
     upgrade|install)
         TARGET_UID="${PRIVILEGED_USER_UID:-$(id -u)}"
@@ -37,25 +49,41 @@ case "$1" in
         # to prevent symlink attacks from other local users.
         STATE_DIR="/run/user/${TARGET_UID}/${APP_SLUG}"
         # Ensure state directory exists (may not if server hasn't run yet).
-        mkdir -p "${STATE_DIR}" 2>/dev/null || true
-        chmod 0700 "${STATE_DIR}" 2>/dev/null || true
-        chown "${TARGET_UID}:${TARGET_UID}" "${STATE_DIR}" 2>/dev/null || true
+        if [ ! -L "${STATE_DIR}" ]; then
+            as_user mkdir -p "${STATE_DIR}" 2>/dev/null || true
+            as_user chmod 0700 "${STATE_DIR}" 2>/dev/null || true
+        fi
 
         # Record PIDs of running components BEFORE the upgrade so postinst
         # can detect which processes were replaced and act accordingly.
         # Use -f (full cmdline) — comm is truncated to 15 chars, breaking -x
-        # for "scribe-dev-settings" (19 chars).
-        process_pids_for_binary "$CLIENT_BIN_PATH" | tr '\n' ' ' > "${STATE_DIR}/upgrade-client-pids" || true
+        # for "scribe-dev-settings" (19 chars). The list is written as the
+        # user, over whatever is at the name rather than through it, and
+        # postinst treats what it reads back as untrusted.
+        process_pids_for_binary "$CLIENT_BIN_PATH" | tr '\n' ' ' | as_user sh -c '
+            umask 077
+            rm -f -- "$1"
+            set -C
+            cat > "$1"
+        ' _ "${STATE_DIR}/upgrade-client-pids" 2>/dev/null || true
 
         # dpkg replaces /usr/bin/scribe-client during unpack, before postinst
-        # can ask the new binary whether Vulkan is available. Keep an
-        # owner-private copy now so postinst can restore it if the probe fails.
-        CLIENT_STASH_PATH="${STATE_DIR}/upgrade-client-binary"
-        rm -f "${CLIENT_STASH_PATH}" "${STATE_DIR}/upgrade-client-stashed" 2>/dev/null || true
-        if [ -x "${CLIENT_BIN_PATH}" ] && cp "${CLIENT_BIN_PATH}" "${CLIENT_STASH_PATH}" 2>/dev/null; then
+        # can ask the new binary whether Vulkan is available. Keep a copy now
+        # so postinst can restore it if the probe fails.
+        #
+        # The copy is one root later installs over /usr/bin, so it must be one
+        # only root can write. It used to sit in the user's state directory,
+        # owned by the user: any process of theirs could swap it between the
+        # two scripts and have root install the swap for every user of the
+        # machine. /run is root's, so nothing can be planted at this name.
+        CLIENT_STASH_DIR="/run/${APP_SLUG}-upgrade"
+        CLIENT_STASH_PATH="${CLIENT_STASH_DIR}/client-binary"
+        rm -f "${CLIENT_STASH_PATH}" 2>/dev/null || true
+        rm -f "${STATE_DIR}/upgrade-client-binary" "${STATE_DIR}/upgrade-client-stashed" 2>/dev/null || true
+        if [ -x "${CLIENT_BIN_PATH}" ] && mkdir -p "${CLIENT_STASH_DIR}" 2>/dev/null && \
+            [ ! -L "${CLIENT_STASH_DIR}" ] && chmod 0700 "${CLIENT_STASH_DIR}" 2>/dev/null; then
+            cp "${CLIENT_BIN_PATH}" "${CLIENT_STASH_PATH}" 2>/dev/null || true
             chmod 0700 "${CLIENT_STASH_PATH}" 2>/dev/null || true
-            chown "${TARGET_UID}:${TARGET_UID}" "${CLIENT_STASH_PATH}" 2>/dev/null || true
-            printf '%s\n' "${CLIENT_STASH_PATH}" > "${STATE_DIR}/upgrade-client-stashed"
         fi
         ;;
 esac

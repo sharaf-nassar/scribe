@@ -1,6 +1,8 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-visual-remote-window-adopt)." >&2; exit 99; }
 # e2e-timeout: 300
+# e2e-env: SCRIBE_SHARE_TAP=1
+# e2e-config: remote-window-adopt-config.toml
 # Visual + scripted E2E: a window another device created opens on the owning
 # machine by itself.
 # @lat: [[test#Test Harness#Visual E2E Tests#Remote-created windows open here]]
@@ -19,8 +21,9 @@
 #   4. the opened window is saved for a cold restart;
 #   5. a click in it makes it an ordinary participant.
 #
-# Requires: visual container with SCRIBE_SHARE_TAP=1 and
-# remote-window-adopt-config.toml.
+# The wire tap and the seeded config are declared above: remote control on and
+# windows shared, so the client polls the window list and may join the window
+# it is told about.
 set -euo pipefail
 
 # shellcheck source=tests/e2e/visual/relaunch-common.bash

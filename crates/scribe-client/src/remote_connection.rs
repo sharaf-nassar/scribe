@@ -1,20 +1,23 @@
 //! Recovery belongs to one remote desktop, never to the local upgrade queue.
 
+use std::convert::Infallible;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, SystemTime};
 
+use scribe_client::lan_dial::{LanDialError, LanDialErrorKind};
 use scribe_client::remote::{PickerKey, PickerView, ReconnectAction, ReconnectOverlay};
-use scribe_common::protocol::{LanRefusal, WindowInfo};
+use scribe_common::ids::WindowId;
+use scribe_common::protocol::{LanRefusal, ServerMessage, WindowInfo};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::{
-    IpcSink, IpcThread, LanConnectOutcome, RemoteChrome, RemoteTarget, Shared, Transport,
-    redial_for_reclaim, remote_dial, serve_connection,
+    IpcSink, IpcThread, LanConnectOutcome, RemoteTarget, Shared, Transport, redial_for_reclaim,
+    remote_dial, serve_connection,
 };
 
 #[cfg(test)]
@@ -24,12 +27,50 @@ const MAX_RETRIES: u32 = 8;
 const PROBE_INTERVAL: Duration = Duration::from_secs(30);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Why a served connection ended on purpose, on either transport.
+///
+/// A stream that merely failed (I/O, a protocol fault, the watchdog, a torn
+/// writer) is the `Err` beside this in the connection's `Result`. These are
+/// the ends a supervisor has to tell apart. They once travelled as `Ok(())`,
+/// as an error string, or as a flag the supervisor read back out of shared
+/// state after the fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkEnd {
+    /// The server acknowledged this window's own close. Nothing is left to
+    /// redial for, and a redial would claim a window the server destroyed.
+    WindowClosed,
+    /// The host ended the link by policy and said why. Remote only.
+    Severed(LanRefusal),
+    /// Every terminal this window showed exited while its link was down, so
+    /// the window quits as it would after a live last-session exit. Remote only.
+    SessionsGone,
+    /// The host released the window this connection was displaced from, so a
+    /// plain claim can have it back. Remote only.
+    RejoinAvailable,
+}
+
+/// Why an attempt never produced a served connection, or why the one it
+/// produced was lost.
 #[derive(Debug)]
 pub enum Failure {
     Transport(String),
+    /// This machine could not present its own device identity, so the peer
+    /// was never contacted. Retried like a lost link, described as ours.
+    Local(String),
     Refused(LanRefusal),
     ChangedPeer,
     Cancelled,
+}
+
+/// The one mapping from a failed dial to what the supervisor does about it.
+impl From<LanDialError> for Failure {
+    fn from(error: LanDialError) -> Self {
+        match error.kind() {
+            LanDialErrorKind::Local => Self::Local(error.to_string()),
+            LanDialErrorKind::Unreachable => Self::Transport(error.to_string()),
+            LanDialErrorKind::PeerChanged => Self::ChangedPeer,
+        }
+    }
 }
 
 /// Only a real approval hold gets the host's full two-minute decision budget.
@@ -82,12 +123,16 @@ impl Recovery {
         self.prompt.lock().ok()?.as_ref().map(|prompt| prompt.overlay.view())
     }
 
-    fn retire(&self, shared: &Shared) {
+    pub(super) fn retire(&self, shared: &Shared) {
         if let Ok(mut bridge) = shared.clipboard.lock() {
             *bridge = super::ClipboardBridge::default();
         }
         if let Ok(mut prompts) = shared.agent_prompt.lock() {
             *prompts = super::AgentPromptSlot::default();
+        }
+        // The host has already failed these to their callers.
+        if let Ok(mut remote) = shared.remote.lock() {
+            remote.retire_actions();
         }
         self.retire_consent.store(true, Ordering::Release);
         shared.generation.bump();
@@ -130,9 +175,14 @@ fn settled(
         Failure::Refused(reason) if reason != LanRefusal::Busy => {
             Some(ReconnectOverlay::settled_refused(peer(), reason))
         }
-        Failure::Refused(_) | Failure::Transport(_) if established && attempt < MAX_RETRIES => None,
+        Failure::Refused(_) | Failure::Transport(_) | Failure::Local(_)
+            if established && attempt < MAX_RETRIES =>
+        {
+            None
+        }
         Failure::Refused(reason) => Some(ReconnectOverlay::settled_refused(peer(), reason)),
         Failure::Transport(_) => Some(ReconnectOverlay::settled_unreachable(peer(), target.route)),
+        Failure::Local(_) => Some(ReconnectOverlay::settled_local(peer())),
     }
 }
 
@@ -142,7 +192,7 @@ async fn attempt<S: AsyncRead + AsyncWrite + Unpin>(
     number: u32,
     first: bool,
     dial: &impl AsyncFn(&Shared, &RemoteTarget) -> Result<S, Failure>,
-) -> Result<(), Failure> {
+) -> Result<LinkEnd, Failure> {
     let response = (number > 0).then(|| {
         target
             .recovery
@@ -151,9 +201,6 @@ async fn attempt<S: AsyncRead + AsyncWrite + Unpin>(
     let run = async {
         if number > 0 {
             sleep(delay(number)).await;
-        }
-        if !first && let Ok(mut remote) = ctx.shared.remote.lock() {
-            *remote = RemoteChrome::new();
         }
         let stream = dial(&ctx.shared, target).await?;
         if !first {
@@ -171,6 +218,49 @@ async fn attempt<S: AsyncRead + AsyncWrite + Unpin>(
         biased;
         Ok(ReconnectAction::Cancel) = response => Err(Failure::Cancelled),
         result = run => result,
+    }
+}
+
+/// What the supervisor does with the attempt that just ended.
+enum Step {
+    /// The window is finished; the supervisor returns.
+    Stop,
+    /// The user asked for a displaced window back: dial at once, fresh budget.
+    Reclaim,
+    /// Dial again after the next backoff step, spending one retry.
+    Retry,
+    /// Stop dialling and show this until the user answers it.
+    Settle(ReconnectOverlay),
+}
+
+/// Decide the next step from how the attempt ended.
+///
+/// `reclaim` is consulted only for a window that still exists, so a reclaim
+/// request is never consumed on behalf of a closed one. A released window is
+/// rejoined on the ordinary retry budget and backoff whether or not this
+/// window was usable before: the host has just admitted this device and said
+/// the window is free, so there is nothing for the user to confirm, and the
+/// budget still bounds a host that keeps displacing and releasing.
+fn next_step(
+    target: &RemoteTarget,
+    result: &Result<LinkEnd, Failure>,
+    reclaim: impl FnOnce() -> bool,
+    established: bool,
+    attempt: u32,
+) -> Step {
+    let settle = |failure: &Failure| {
+        settled(target, failure, established, attempt).map_or(Step::Retry, Step::Settle)
+    };
+    match result {
+        Ok(LinkEnd::WindowClosed) => Step::Stop,
+        _ if reclaim() => Step::Reclaim,
+        Ok(LinkEnd::SessionsGone) => Step::Stop,
+        Ok(LinkEnd::Severed(reason)) => settle(&Failure::Refused(*reason)),
+        Ok(LinkEnd::RejoinAvailable) if attempt < MAX_RETRIES => Step::Retry,
+        Ok(LinkEnd::RejoinAvailable) => {
+            Step::Settle(ReconnectOverlay::settled_unreachable(target.label.clone(), target.route))
+        }
+        Err(failure) => settle(failure),
     }
 }
 
@@ -192,26 +282,21 @@ pub async fn supervise<S: AsyncRead + AsyncWrite + Unpin>(
         }
         ctx.sink.reset_remote_outbox();
         target.recovery.retire(&ctx.shared);
-        if ctx.shared.lifecycle.lock().is_ok_and(|state| state.window_closed()) {
-            return;
-        }
-        if redial_for_reclaim(&ctx.shared.reclaim, &mut reclaiming) {
-            number = 0;
-            continue;
-        }
-        let severed = ctx.shared.remote.lock().ok().and_then(|remote| remote.severed());
-        let failure = match (severed, result) {
-            (Some(reason), _) => Failure::Refused(reason),
-            (_, Err(failure)) => failure,
-            (_, Ok(())) => return,
+        let reclaim = || redial_for_reclaim(&ctx.shared.reclaim, &mut reclaiming);
+        let overlay = match next_step(target, &result, reclaim, established, number) {
+            Step::Stop => return,
+            Step::Reclaim => {
+                number = 0;
+                continue;
+            }
+            Step::Retry => {
+                log_attempt_end(&result, number);
+                number += 1;
+                continue;
+            }
+            Step::Settle(overlay) => overlay,
         };
-        if let Failure::Transport(error) = &failure {
-            tracing::warn!(%error, attempt = number, "remote connection failed");
-        }
-        let Some(overlay) = settled(target, &failure, established, number) else {
-            number += 1;
-            continue;
-        };
+        log_attempt_end(&result, number);
         let response = target.recovery.show(overlay, &ctx.shared);
         if !matches!(response.await, Ok(ReconnectAction::Reconnect)) {
             if let Ok(mut lifecycle) = ctx.shared.lifecycle.lock() {
@@ -224,6 +309,21 @@ pub async fn supervise<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+fn log_attempt_end(result: &Result<LinkEnd, Failure>, attempt: u32) {
+    match result {
+        Err(Failure::Transport(error)) => {
+            tracing::warn!(%error, attempt, "remote connection failed");
+        }
+        Err(Failure::Local(error)) => {
+            tracing::warn!(%error, attempt, "this machine could not start the remote dial");
+        }
+        Ok(LinkEnd::RejoinAvailable) => {
+            tracing::info!(attempt, "remote window was released; claiming it again");
+        }
+        _ => {}
+    }
+}
+
 /// A stale TCP connection may still occupy the window on the host after wake.
 /// Wait for a release or a free seat, then try another *plain* claim. Names
 /// alone cannot prove that the incumbent is our old connection.
@@ -231,9 +331,136 @@ pub async fn supervise<S: AsyncRead + AsyncWrite + Unpin>(
 pub struct Occupancy(Option<usize>);
 
 impl Occupancy {
-    pub(super) fn released(&mut self, window: &WindowInfo) -> bool {
+    fn released(&mut self, window: &WindowInfo) -> bool {
         let previous = self.0.replace(window.participant_count);
         !window.connected || previous.is_some_and(|count| window.participant_count < count)
+    }
+}
+
+/// What the reader has already seen on this connection, as the gate needs it.
+#[derive(Debug, Clone, Copy)]
+pub struct Seen {
+    /// `Welcome` has assigned this connection its window.
+    pub adopted: bool,
+    /// No `SessionList` has been dispatched on this connection yet.
+    pub first_session_list: bool,
+}
+
+/// The gate's ruling on one frame from a remote host.
+///
+/// The gate only decides. Every effect a ruling implies is carried out by the
+/// reader, which is what lets the rules be tested without a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admit {
+    /// Hand the frame to the dispatcher.
+    Dispatch,
+    /// Dispatch it, and let the window ask for its first shell: none was ever
+    /// acknowledged and the host's inventory is still empty.
+    DispatchArmingShell,
+    /// Drop it. A displaced connection is no longer the window's.
+    Skip,
+    /// A probe reply for the watchdog. The first one of a window being
+    /// restored is acknowledged only `after_drain`: once the replayed output
+    /// has been applied.
+    Reply { after_drain: bool },
+    /// The window is no longer this connection's: raise the banner, and tell
+    /// the watchdog this is all the inventory there will be.
+    Displaced,
+    /// The connection is over for this reason.
+    End(LinkEnd),
+    /// The host broke the protocol; the stream cannot be trusted further.
+    Reject(&'static str),
+}
+
+/// The admission rules for frames from a remote host, in the order they
+/// apply. Nothing reaches the dispatcher before `Welcome`, a second or
+/// mismatched `Welcome` is refused, and a displaced connection passes only
+/// what lets the window leave.
+pub struct RemoteGate {
+    /// This window has seen a session list before, so this is a redial.
+    resuming: bool,
+    standing: Standing,
+    occupancy: Occupancy,
+    claim: Option<WindowId>,
+}
+
+/// Where this connection stands with the window it claimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// The window is this connection's, and its first probe reply has not
+    /// yet waited for the restored output.
+    Restoring,
+    /// The window is this connection's and has been restored.
+    Live,
+    /// Another controller holds the window, or its share ended. Nothing on
+    /// this connection undoes that; only a new one can claim it.
+    Displaced,
+}
+
+impl RemoteGate {
+    pub(super) fn new(resuming: bool, claim: Option<WindowId>) -> Self {
+        Self { resuming, standing: Standing::Restoring, occupancy: Occupancy::default(), claim }
+    }
+
+    /// Rule on one frame. `attached` says whether this window had terminals
+    /// attached; it is asked only for an empty first inventory on a redial.
+    pub(super) fn admit(
+        &mut self,
+        message: &ServerMessage,
+        seen: Seen,
+        attached: impl FnOnce() -> bool,
+    ) -> Admit {
+        match message {
+            ServerMessage::RemoteDisconnect { reason } => Admit::End(LinkEnd::Severed(*reason)),
+            ServerMessage::Welcome { window_id, .. }
+                if seen.adopted || self.claim.is_some_and(|id| id != *window_id) =>
+            {
+                Admit::Reject("unexpected remote window assignment")
+            }
+            ServerMessage::Welcome { .. } => Admit::Dispatch,
+            _ if !seen.adopted => Admit::Reject("remote application frame arrived before Welcome"),
+            ServerMessage::WindowList { windows } => self.probe_reply(windows, seen),
+            // A share that ended is this connection's last word on the window
+            // too: the host refuses what it asks about it from then on. The
+            // host says `WindowTakenOver` next, but hosts from before
+            // 2026-12-24 left it at this when their own window closed.
+            ServerMessage::ShareEnded { .. } if self.standing != Standing::Displaced => {
+                self.standing = Standing::Displaced;
+                Admit::Displaced
+            }
+            ServerMessage::WindowTakenOver { .. } => {
+                self.standing = Standing::Displaced;
+                Admit::Displaced
+            }
+            ServerMessage::QuitRequested | ServerMessage::WindowClosed { .. } => Admit::Dispatch,
+            _ if self.standing == Standing::Displaced => Admit::Skip,
+            ServerMessage::SessionList { sessions, .. }
+                if self.resuming && seen.first_session_list && sessions.is_empty() =>
+            {
+                if attached() {
+                    Admit::End(LinkEnd::SessionsGone)
+                } else {
+                    Admit::DispatchArmingShell
+                }
+            }
+            _ => Admit::Dispatch,
+        }
+    }
+
+    fn probe_reply(&mut self, windows: &[WindowInfo], seen: Seen) -> Admit {
+        if self.resuming
+            && self.standing == Standing::Displaced
+            && seen.first_session_list
+            && let Some(window) = windows.iter().find(|row| Some(row.window_id) == self.claim)
+            && self.occupancy.released(window)
+        {
+            return Admit::End(LinkEnd::RejoinAvailable);
+        }
+        let after_drain = self.standing == Standing::Restoring;
+        if after_drain {
+            self.standing = Standing::Live;
+        }
+        Admit::Reply { after_drain }
     }
 }
 
@@ -313,7 +540,11 @@ impl LinkWatch {
         Ok(())
     }
 
-    pub(super) async fn monitor(&self, shared: &Shared, sink: &IpcSink) -> Result<(), String> {
+    pub(super) async fn monitor(
+        &self,
+        shared: &Shared,
+        sink: &IpcSink,
+    ) -> Result<Infallible, String> {
         let Some(target) = &shared.remote_target else { return std::future::pending().await };
         timeout(REPLY_TIMEOUT, self.inventory.notified())
             .await

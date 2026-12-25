@@ -43,6 +43,7 @@ use scribe_common::ids::SessionId;
 use scribe_common::protocol::TerminalSize;
 
 use crate::ipc_bridge::IpcSink;
+use crate::key_router::ForwardedPresses;
 use crate::mirror_size::{self, MirrorSize};
 use crate::terminal::{
     Cell, Content, DisplayOnlyTerminal, Flags, PaneFrame, ShellCursor, ViewportPoint,
@@ -275,17 +276,22 @@ impl TerminalView {
     /// Bound layout and overlay chords act on this window's own panes and
     /// tabs, which the mirror is not, so of those only paste is honoured and
     /// the rest are dropped rather than encoded; terminal-shortcut bytes still
-    /// reach the session. Returns whether a guarded Ctrl+Z was swallowed, so
-    /// the mirror can pair the release itself.
+    /// reach the session.
+    ///
+    /// `owed` is the mirror's own record of presses its session received. Only
+    /// a press that goes through the encoder is added to it, so a release is
+    /// later forwarded for that press and for no other: not for a bound chord,
+    /// and not for the Ctrl+Z the guard swallows.
     pub fn mirror_key_down(
         &mut self,
         session_id: SessionId,
         event: &KeyDownEvent,
+        owed: &mut ForwardedPresses,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         // An exited session must not be recreated by the handle lookup below.
         if self.shared.panes.lock().ok().and_then(|panes| panes.frame(session_id)).is_none() {
-            return false;
+            return;
         }
         if let Some(input) = KeyInput::from_key_down(event)
             && let Some(action) = translate_key_action(&input, self.config.bindings())
@@ -300,10 +306,10 @@ impl TerminalView {
                 | KeyAction::OpenCommandPalette
                 | KeyAction::OpenFind => {}
             }
-            return false;
+            return;
         }
         if self.guards_suspend(session_id, &event.keystroke) {
-            return true;
+            return;
         }
         let mode = self.session_terminal_mode(session_id);
         let codex = self.session_is_codex(session_id);
@@ -313,13 +319,29 @@ impl TerminalView {
             .or_else(|| encode_key_down(event, mode));
         if let Some(bytes) = bytes {
             self.send_session_key_bytes(session_id, bytes);
+            owed.sent(Some(session_id), &event.keystroke.key, mode.kitty.report_event_types());
         }
-        false
     }
 
     /// Route a key release the mirror received, through the release encoder.
-    pub fn mirror_key_up(&self, session_id: SessionId, event: &KeyUpEvent) {
-        if let Some(bytes) = encode_key_up(event, self.session_terminal_mode(session_id)) {
+    ///
+    /// Forwarded only when the press of the same key was sent to the session
+    /// through this mirror, the rule the terminal window follows.
+    pub fn mirror_key_up(
+        &self,
+        session_id: SessionId,
+        event: &KeyUpEvent,
+        owed: &mut ForwardedPresses,
+    ) {
+        let mode = self.session_terminal_mode(session_id);
+        if !mode.kitty.report_event_types() {
+            owed.clear();
+            return;
+        }
+        let Some(release) = owed.release_for(Some(session_id), event) else {
+            return;
+        };
+        if let Some(bytes) = encode_key_up(&release, mode) {
             self.send_session_key_bytes(session_id, bytes);
         }
     }
@@ -449,8 +471,8 @@ pub struct MirrorView {
     title: String,
     pin: Pin,
     focus: FocusHandle,
-    /// Pairs a swallowed Ctrl+Z press with its release.
-    swallowed_suspend_z: bool,
+    /// The presses this mirror sent to its session, each owed a release.
+    forwarded: ForwardedPresses,
     /// A left press on the strip that becomes a window move once it travels.
     move_armed: bool,
     /// The resize edge under the pointer, kept so the cursor repaints on change.
@@ -509,7 +531,7 @@ impl MirrorView {
             title,
             pin,
             focus: cx.focus_handle(),
-            swallowed_suspend_z: false,
+            forwarded: ForwardedPresses::default(),
             move_armed: false,
             resize_edge: None,
             opened_size: MirrorSize::of(opened),
@@ -813,6 +835,9 @@ impl MirrorView {
         if self.scrollback.take().is_some() {
             cx.notify();
         }
+        if !event.is_held {
+            self.forwarded.begin_press(&event.keystroke.key);
+        }
         let Some(parent) = self.parent.upgrade() else { return };
         let zoom = KeyInput::from_key_down(event)
             .and_then(|input| translate_key_action(&input, parent.read(cx).config.bindings()));
@@ -824,22 +849,14 @@ impl MirrorView {
             return;
         }
         let session = self.session_id;
-        if !event.is_held && event.keystroke.key.eq_ignore_ascii_case("z") {
-            self.swallowed_suspend_z = false;
-        }
-        if parent.update(cx, |view, cx| view.mirror_key_down(session, event, cx)) {
-            self.swallowed_suspend_z = true;
-        }
+        let owed = &mut self.forwarded;
+        parent.update(cx, |view, cx| view.mirror_key_down(session, event, owed, cx));
     }
 
     fn on_key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        if event.keystroke.key.eq_ignore_ascii_case("z") && self.swallowed_suspend_z {
-            self.swallowed_suspend_z = false;
-            return;
-        }
         let Some(parent) = self.parent.upgrade() else { return };
-        parent.read(cx).mirror_key_up(self.session_id, event);
+        parent.read(cx).mirror_key_up(self.session_id, event, &mut self.forwarded);
     }
 
     /// The grid for this frame: re-wrapped onto the mirror's own cells; on the
@@ -1131,7 +1148,14 @@ pub fn rewrap(history: &[Arc<Vec<Cell>>], content: &Content, cols: usize, rows: 
         let row = row.checked_sub(start)?;
         Some(ShellCursor { point: ViewportPoint { row, col }, shape: cursor.shape })
     });
-    Content { rows: visible, display_offset: 0, pin_rows: 0, vi_cursor: None, shell_cursor }
+    Content {
+        rows: visible,
+        display_offset: 0,
+        pin_rows: 0,
+        first_pin_line: 0,
+        vi_cursor: None,
+        shell_cursor,
+    }
 }
 
 /// `rows` re-wrapped rows ending `below` rows above the bottom of `lines`,

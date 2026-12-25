@@ -4,19 +4,20 @@
 //! Fresh DMG installs have no maintainer script equivalent to Debian's
 //! `postinst`, so Claude Code and Codex never pick up Scribe's hook adapters
 //! unless something explicitly runs `setup-{claude,codex}-hooks.sh`.
-//! Stable macOS launches therefore probe the user's AI-tool configs and invoke
-//! the bundled setup scripts when the current app bundle's hook paths or the
-//! generated agent skill are missing.
+//! Stable macOS launches therefore invoke the bundled setup scripts once for
+//! each installed version ([`repair_if_due`]), and again whenever the user's
+//! AI-tool configs have lost the current app bundle's hook paths or the
+//! generated agent skill.
 //!
 //! [`repair_pi_extension_if_enabled`] runs at packaged startup on every
 //! platform and after a settings-window `terminal.pi_integration` enable
 //! transition. Both call sites share resource discovery and script execution,
-//! so Linux can repair installs whose maintainer script lacked a target user
-//! and behavior cannot drift between platforms.
+//! so behavior cannot drift between platforms. On Linux this is the only
+//! installer of the extension: Debian `postinst` no longer runs the script,
+//! because a root-run second reading of `terminal.pi_integration` could only
+//! disagree with the config loader's.
 
-#[cfg(target_os = "macos")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use scribe_common::app::current_identity;
 #[cfg(target_os = "macos")]
@@ -51,25 +52,101 @@ fn repair_ai_hooks_on_startup_inner() -> Result<(), String> {
         return Err("HOME is not set".to_owned());
     };
 
+    let stamp = setup_stamp(env!("CARGO_PKG_VERSION"), &resources_dir);
+    let state_dir = scribe_common::app::current_state_dir();
+    let stamp_path =
+        |tool: &str| state_dir.as_ref().map(|dir| dir.join(format!("hook-setup-{tool}.stamp")));
+
     let claude_dir = home.join(".claude");
-    if claude_dir.is_dir() && claude_needs_setup(&claude_dir, &resources_dir)? {
-        run_setup_script(
-            &resources_dir.join("setup-claude-hooks.sh"),
-            &resources_dir,
-            "--hook-source",
-        )?;
+    if claude_dir.is_dir() {
+        let missing = claude_needs_setup(&claude_dir, &resources_dir)?;
+        repair_if_due(stamp_path("claude").as_deref(), &stamp, missing, || {
+            run_setup_script(
+                &resources_dir.join("setup-claude-hooks.sh"),
+                &resources_dir,
+                "--hook-source",
+            )
+        })?;
     }
 
     let codex_dir = home.join(".codex");
-    if codex_dir.is_dir() && codex_needs_setup(&codex_dir, &resources_dir)? {
-        run_setup_script(
-            &resources_dir.join("setup-codex-hooks.sh"),
-            &resources_dir,
-            "--hook-source",
-        )?;
+    if codex_dir.is_dir() {
+        let missing = codex_needs_setup(&codex_dir, &resources_dir)?;
+        repair_if_due(stamp_path("codex").as_deref(), &stamp, missing, || {
+            run_setup_script(
+                &resources_dir.join("setup-codex-hooks.sh"),
+                &resources_dir,
+                "--hook-source",
+            )
+        })?;
     }
 
     Ok(())
+}
+
+/// What a build's setup scripts would install, as far as this process can
+/// name it: the app version, and the directory the hook adapters are in.
+///
+/// The scripts own everything they write: the hook table, the status line and
+/// the agent skill, which is rendered from the installed CLI's command tree.
+/// All of it can change from one release to the next, and none of it can
+/// change without one, so the version stands for it. The directory is there
+/// because the registrations name absolute paths under it.
+#[must_use]
+pub fn setup_stamp(version: &str, resources_dir: &Path) -> String {
+    format!("{version}\n{}", resources_dir.display())
+}
+
+/// Whether a tool's setup script should run at this startup: the setup last
+/// run was a different build's, or the registration it left is gone.
+///
+/// `registration_missing` used to decide alone. It is a few substring tests
+/// kept by hand in this file (the adapter path, the newest hook event, the
+/// skill file existing), which say whether a registration is there, not
+/// whether it is the one this build would write. An app updated in place kept
+/// its paths, so once those tests passed the scripts never ran again and a
+/// changed hook table or a re-rendered skill never reached the user. The
+/// stamp makes every new version run them once; the tests are left to notice
+/// a registration that was removed in between.
+#[must_use]
+pub fn setup_is_due(recorded: Option<&str>, current: &str, registration_missing: bool) -> bool {
+    registration_missing || recorded != Some(current)
+}
+
+/// Run one tool's setup if it is due, and record `current` once it succeeded.
+///
+/// `stamp_path` is where the stamp of the last successful run is kept; with
+/// none (no state directory) only a missing registration runs the setup, as
+/// before, since nothing could stop it running at every launch. A setup that
+/// fails records nothing, so the next launch tries again. Returns whether the
+/// setup ran.
+///
+/// # Errors
+/// Returns `run`'s error, or a description of why the stamp could not be
+/// written after a successful run.
+pub fn repair_if_due(
+    stamp_path: Option<&Path>,
+    current: &str,
+    registration_missing: bool,
+    run: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let Some(stamp_path) = stamp_path else {
+        if registration_missing {
+            run()?;
+        }
+        return Ok(registration_missing);
+    };
+    let recorded = std::fs::read_to_string(stamp_path).ok();
+    if !setup_is_due(recorded.as_deref(), current, registration_missing) {
+        return Ok(false);
+    }
+    run()?;
+    let written = stamp_path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(stamp_path, current));
+    written.map_err(|error| format!("failed to record {}: {error}", stamp_path.display()))?;
+    Ok(true)
 }
 
 #[cfg(target_os = "macos")]
@@ -309,6 +386,74 @@ mod tests {
             let config = format!(r#"command = "{command}""#);
             assert_eq!(needs_codex_setup(Some(&config), None, hook), repair, "{config}");
         }
+    }
+}
+
+#[cfg(test)]
+mod setup_stamp_tests {
+    use std::cell::Cell;
+    use std::path::Path;
+
+    use super::{repair_if_due, setup_is_due, setup_stamp};
+
+    const RESOURCES: &str = "/Applications/Scribe.app/Contents/Resources";
+
+    // @lat: [[test#GPUI Client Headless Suites#AI hook setup runs once per installed version]]
+    #[test]
+    fn a_new_version_or_a_moved_bundle_makes_setup_due_with_the_registration_intact() {
+        let installed = setup_stamp("0.9.0", Path::new(RESOURCES));
+
+        // The case the hand-kept check could not see: the registration it
+        // looks for is all there, and the app was updated in place.
+        let updated = setup_stamp("0.9.1", Path::new(RESOURCES));
+        assert!(setup_is_due(Some(&installed), &updated, false));
+        let moved = setup_stamp("0.9.0", Path::new("/Users/me/Applications/Scribe.app/R"));
+        assert!(setup_is_due(Some(&installed), &moved, false));
+        // Never run by this mechanism at all, as on the first launch with it.
+        assert!(setup_is_due(None, &installed, false));
+
+        // Same build, registration intact: nothing to do.
+        assert!(!setup_is_due(Some(&installed), &installed, false));
+        // Same build, registration gone: repaired as before.
+        assert!(setup_is_due(Some(&installed), &installed, true));
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#AI hook setup runs once per installed version]]
+    #[test]
+    fn setup_runs_once_for_a_version_and_again_only_after_it_failed() {
+        let dir = std::env::temp_dir().join(format!("scribe-hook-stamp-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let stamp_path = dir.join("state").join("hook-setup-claude.stamp");
+        let stamp = setup_stamp("0.9.1", Path::new(RESOURCES));
+        let runs = Cell::new(0_u32);
+        let succeed = || {
+            runs.set(runs.get() + 1);
+            Ok(())
+        };
+
+        // A setup that fails is not recorded, so the next launch tries again.
+        let failed = repair_if_due(Some(&stamp_path), &stamp, false, || Err("no python".into()));
+        assert_eq!(failed, Err("no python".to_owned()));
+        assert!(!stamp_path.exists());
+
+        assert_eq!(repair_if_due(Some(&stamp_path), &stamp, false, succeed), Ok(true));
+        assert_eq!(repair_if_due(Some(&stamp_path), &stamp, false, succeed), Ok(false));
+        assert_eq!(runs.get(), 1, "one run for one installed version");
+
+        // A registration that went missing is repaired without a new version.
+        assert_eq!(repair_if_due(Some(&stamp_path), &stamp, true, succeed), Ok(true));
+        // And the next version runs it again.
+        let next = setup_stamp("0.9.2", Path::new(RESOURCES));
+        assert_eq!(repair_if_due(Some(&stamp_path), &next, false, succeed), Ok(true));
+        assert_eq!(runs.get(), 3);
+        assert_eq!(std::fs::read_to_string(&stamp_path).ok().as_deref(), Some(next.as_str()));
+
+        // With nowhere to keep a stamp, only a missing registration runs it:
+        // otherwise it would run at every launch.
+        assert_eq!(repair_if_due(None, &next, false, succeed), Ok(false));
+        assert_eq!(repair_if_due(None, &next, true, succeed), Ok(true));
+        assert_eq!(runs.get(), 4);
+        drop(std::fs::remove_dir_all(&dir));
     }
 }
 

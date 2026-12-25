@@ -139,6 +139,8 @@ pub use scribe_client::scrollbar::{CommandMark, CommandStatus};
 /// it, so the anchor names the row the shell actually drew the prompt on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PromptAnchor {
+    /// The grid's eviction count when the anchor was read.
+    pub evictions: Evictions,
     /// Rows of scrollback above the live screen.
     pub history: usize,
     /// Rows in the live screen.
@@ -147,6 +149,23 @@ pub struct PromptAnchor {
     pub cursor_row: usize,
     /// The cursor's column.
     pub cursor_col: usize,
+}
+
+/// How many rows one display grid has dropped off the top of its scrollback
+/// without an explicit trim: rows the full ring evicted, and rows a rebuild no
+/// longer held.
+///
+/// Absolute rows count from the oldest surviving row, so each of these rows
+/// lowers every absolute row by one. The count only grows for one grid;
+/// `grid` tells a count from a replaced grid apart, where the two are not
+/// comparable. An explicit `TrimScrollback` is not counted here: its caller
+/// reports it through [`PromptMarks::on_trim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Evictions {
+    /// Which grid counted the rows.
+    pub grid: u64,
+    /// Rows dropped so far.
+    pub rows: u64,
 }
 
 /// Which way a prompt jump walks the mark list.
@@ -209,6 +228,31 @@ pub struct PromptMarks {
 struct PaneMarks {
     marks: Vec<CommandMark>,
     input_start: Option<(usize, usize)>,
+    /// The eviction count the positions above already account for.
+    settled: Option<Evictions>,
+}
+
+impl PaneMarks {
+    /// Shift every position past the rows the grid evicted since `settled`.
+    ///
+    /// The first count seen, and a count from another grid, only set the
+    /// baseline: there is nothing to compare them with. An older count than
+    /// the one already applied (a paint reading a frame the drain has since
+    /// moved past) is ignored.
+    fn settle_evictions(&mut self, now: Evictions) {
+        let dropped = match self.settled {
+            Some(seen) if seen.grid == now.grid => {
+                if now.rows <= seen.rows {
+                    return;
+                }
+                now.rows - seen.rows
+            }
+            _ => 0,
+        };
+        self.settled = Some(now);
+        let dropped = usize::try_from(dropped).unwrap_or(usize::MAX);
+        shift_absolute_marks_after_trim(&mut self.marks, &mut self.input_start, dropped);
+    }
 }
 
 impl PromptMarks {
@@ -243,6 +287,9 @@ impl PromptMarks {
         anchor: PromptAnchor,
     ) -> usize {
         let pane = self.panes.entry(session_id).or_default();
+        // Existing marks move to the grid's current origin first, so the new
+        // one is recorded in the same space as the ones it joins.
+        pane.settle_evictions(anchor.evictions);
         match kind {
             PromptMarkKind::PromptStart => {
                 let abs_pos = anchor.history.saturating_add(anchor.cursor_row);
@@ -283,6 +330,19 @@ impl PromptMarks {
         }
         let pane = self.panes.entry(session_id).or_default();
         shift_absolute_marks_after_trim(&mut pane.marks, &mut pane.input_start, dropped_rows);
+    }
+
+    /// Shift `session_id`'s marks past the rows its grid has evicted.
+    ///
+    /// `now` is the grid's running count
+    /// ([`crate::terminal::DisplayOnlyTerminal::evictions`]). Every reader of
+    /// the marks calls this first with the count that belongs to the grid
+    /// state it is about to compare them with. A session with no marks is left
+    /// without a store.
+    pub fn settle_evictions(&mut self, session_id: SessionId, now: Evictions) {
+        if let Some(pane) = self.panes.get_mut(&session_id) {
+            pane.settle_evictions(now);
+        }
     }
 
     /// Drop everything tracked for a session that exited.
@@ -594,7 +654,13 @@ mod tests {
     /// A prompt anchor at `cursor_row` on an 80x24 grid with `history` rows of
     /// scrollback behind it.
     fn anchor_at(history: usize, cursor_row: usize) -> PromptAnchor {
-        PromptAnchor { history, screen_lines: 24, cursor_row, cursor_col: 0 }
+        PromptAnchor {
+            evictions: Evictions::default(),
+            history,
+            screen_lines: 24,
+            cursor_row,
+            cursor_col: 0,
+        }
     }
 
     // @lat: [[client#GPUI Client Spike#Session Lifecycle#Trim shifts marks]]
@@ -607,6 +673,46 @@ mod tests {
 
         assert_eq!(marks, vec![mark(5), mark(20)]);
         assert_eq!(input_start, Some((20, 5)));
+    }
+
+    // @lat: [[client#GPUI Client Spike#Prompt Marks And Jumps#Marks settle against the grid's eviction count]]
+    #[test]
+    fn marks_settle_against_the_grids_eviction_count() {
+        let session = SessionId::new();
+        let mut marks = PromptMarks::new();
+        let at = |grid, rows| Evictions { grid, rows };
+        let positions = |store: &PromptMarks| {
+            store.marks(session).iter().map(|mark| mark.abs_pos).collect::<Vec<_>>()
+        };
+
+        // A session with no marks gets no store from a settle.
+        marks.settle_evictions(session, at(1, 500));
+        assert!(marks.panes.is_empty());
+
+        // The first mark is recorded at the grid's current count.
+        let anchor = |evictions, row| PromptAnchor { evictions, ..anchor_at(row, 0) };
+        marks.record(session, PromptMarkKind::PromptStart, None, anchor(at(1, 500), 30));
+        marks.settle_evictions(session, at(1, 500));
+        assert_eq!(positions(&marks), [30]);
+
+        // Ten more evicted rows move it ten rows down, once.
+        marks.settle_evictions(session, at(1, 510));
+        marks.settle_evictions(session, at(1, 510));
+        assert_eq!(positions(&marks), [20]);
+        // A paint holding an older frame must not move it back or again.
+        marks.settle_evictions(session, at(1, 505));
+        marks.settle_evictions(session, at(1, 510));
+        assert_eq!(positions(&marks), [20]);
+
+        // A new mark settles the old ones before it is added.
+        marks.record(session, PromptMarkKind::PromptStart, None, anchor(at(1, 515), 22));
+        assert_eq!(positions(&marks), [15, 22]);
+
+        // A replaced grid counts from its own zero: only the baseline moves.
+        marks.settle_evictions(session, at(2, 3));
+        assert_eq!(positions(&marks), [15, 22]);
+        marks.settle_evictions(session, at(2, 20));
+        assert_eq!(positions(&marks), [5], "the mark on an evicted row is retired");
     }
 
     // @lat: [[client#GPUI Client Spike#Session Lifecycle#Trim clears input below delta]]
@@ -640,7 +746,13 @@ mod tests {
             session,
             PromptMarkKind::PromptEnd,
             None,
-            PromptAnchor { history: 100, screen_lines: 24, cursor_row: 4, cursor_col: 7 },
+            PromptAnchor {
+                evictions: Evictions::default(),
+                history: 100,
+                screen_lines: 24,
+                cursor_row: 4,
+                cursor_col: 7,
+            },
         );
         marks.record(session, PromptMarkKind::CommandStart, None, anchor_at(100, 5));
         assert_eq!(marks.marks(session)[0].status, CommandStatus::Unknown);

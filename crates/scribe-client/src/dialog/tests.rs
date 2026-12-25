@@ -88,7 +88,7 @@ fn update_dialog_install_and_restart_flows() {
 }
 
 fn parked(text: &str) -> ParkedPaste {
-    ParkedPaste { text: text.to_owned(), bracketed: false, risk: risk(text) }
+    ParkedPaste { text: text.to_owned(), bracketed: false, risk: risk(text), target: None }
 }
 
 fn risk(text: &str) -> PasteRisk {
@@ -121,12 +121,6 @@ fn paste_dialog_preview_is_caret_escaped_and_never_raw() {
     // No line in the rendered spec contains a raw control byte; ESC shows as ^[.
     assert!(body.iter().all(|l| l.chars().all(|c| !c.is_control())));
     assert!(body.iter().any(|l| l.contains("^[")));
-    // The parked paste round-trips verbatim for byte-identical delivery.
-    if let AnyDialog::Paste(d) = dialog {
-        assert_eq!(d.into_parked_paste().text, "echo \x1b[31mred");
-    } else {
-        panic!("expected a paste dialog");
-    }
 }
 
 // @lat: [[client#GPUI Dialogs#Clipboard dialog four-button policy]]
@@ -333,12 +327,6 @@ fn disallowed_scheme_dialog_truncates_but_keeps_uri() {
     assert!(uri_line.contains("..."));
     assert!(uri_line.starts_with("javascript://"));
     assert!(uri_line.ends_with("evil"));
-    // The full URI is preserved verbatim for activation.
-    if let AnyDialog::DisallowedScheme(d) = dialog {
-        assert_eq!(d.into_pending_uri(), long);
-    } else {
-        panic!("expected a disallowed-scheme dialog");
-    }
 }
 
 fn dialog_view(

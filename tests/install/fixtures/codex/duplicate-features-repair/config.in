@@ -1,0 +1,10 @@
+model = "gpt-5"
+
+[features] # experimental toggles
+web_search = true
+
+[tui]
+notifications = true
+
+[features]
+hooks = true

@@ -1,7 +1,10 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe visual e2e container." >&2; exit 99; }
 # e2e-timeout: 300
+# e2e-env: SCRIBE_SHARE_TAP=1
 set -euo pipefail
+
+. /tests/visual/lib.bash
 
 # @lat: [[test#Test Harness#Visual E2E Tests#Tab drag reorders in every bar]]
 . /tests/visual/tab-geometry-common.bash
@@ -9,7 +12,6 @@ set -euo pipefail
 RECORD="${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 ORACLE=/tests/visual/workspace-tree-oracle.py
-oracle() { python3 "$ORACLE" "$RECORD" "$@"; }
 
 fail() {
     echo "FAIL: $1" >&2

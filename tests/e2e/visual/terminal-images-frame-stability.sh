@@ -18,6 +18,8 @@
 # threshold and Constitution principle 4 marks the numeric goals inapplicable.
 set -euo pipefail
 
+. /tests/visual/lib.bash
+
 OUT=/output/terminal-images/linux/client
 CLIENT_LOG=/output/client-frame-stability.log
 WORK=/tmp/image-frame-stability
@@ -108,12 +110,6 @@ color_px() {
         -fill white -opaque "$color" \
         -colorspace Gray -threshold 50% -format '%[fx:mean*w*h]' info:)
     printf '%s' "${value%.*}"
-}
-
-pixel_diff() {
-    local value
-    value=$(compare -metric AE "$1" "$2" null: 2>&1 || true)
-    printf '%s' "${value%%.*}"
 }
 
 record() { printf '%s\t%s\n' "$1" "$2" >>"$EVIDENCE"; }
