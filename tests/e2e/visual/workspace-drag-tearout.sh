@@ -126,6 +126,29 @@ wait_for_tree_change() {
     return 1
 }
 
+# Wait until the client has told the server that the session whose id starts
+# with $1 gained focus.
+wait_for_focus_gain() {
+    local deadline=$((SECONDS + 20))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        python3 - "$RECORD" "$1" <<'PY' && return 0
+import json,sys
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    try:
+        row=json.loads(line)
+    except ValueError:
+        continue
+    message=row.get("message") or {}
+    if (row.get("dir")=="client" and message.get("type")=="FocusChanged"
+            and str(message.get("gained") or "").startswith(sys.argv[2])):
+        sys.exit(0)
+sys.exit(1)
+PY
+        sleep 0.2
+    done
+    return 1
+}
+
 assert_zero_gesture_frames() {
     local counts=$1
     python3 - "$counts" <<'PY'
@@ -289,6 +312,7 @@ echo "PHASE 2 PASS: Escape was zero-diff and the next drag armed normally"
 # next tab creation must land in that exact workspace.
 click_rel "$pill_left" "$title_y"
 left_tabs_before=$(oracle leaf-session-count "$a")
+tabs_opened_before=$(count_log 'opened a new tab')
 send_keys ctrl+shift+t
 for _ in $(seq 1 60); do
     left_tabs_after=$(oracle leaf-session-count "$a")
@@ -297,6 +321,17 @@ for _ in $(seq 1 60); do
 done
 [ "${left_tabs_after:-0}" -gt "$left_tabs_before" ] \
     || fail "plain pill click did not focus workspace $a"
+# The tab is filed under its workspace before the client has it: the relay
+# holds its SessionCreated back, and only then does the client open the tab and
+# move focus to it. Phase 4 counts FocusChanged frames from zero, so that frame
+# has to be on the wire before its first window opens.
+wait_for_log_growth 'opened a new tab' "$tabs_opened_before" 30 \
+    || fail "the client never opened the tab the pill click made room for"
+new_tab=$(last_log_line 'opened a new tab' | sed -n 's/.*session-\([0-9a-f]\{8\}\).*/\1/p')
+[ -n "$new_tab" ] || fail "the client log does not name the new tab's session"
+wait_for_focus_gain "$new_tab" \
+    || fail "the new tab $new_tab never took focus"
+sleep 0.5
 echo "PHASE 3 PASS: pill click focused its region without becoming a drag"
 
 # Corner ties must resolve horizontally. Convert a 12px horizontal inset to
