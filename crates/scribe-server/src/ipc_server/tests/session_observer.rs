@@ -528,12 +528,19 @@ async fn attached_phone(transport: Transport) -> AttachedPhone {
 impl AttachedPhone {
     /// The connection is gone, the host's sessions are not, and the slot it
     /// held on `transport` is free again.
-    async fn assert_severed(mut self, transport: Transport, cap: usize) {
+    async fn assert_severed(mut self, transport: Transport, cap: usize, expected: Refusal) {
         tokio::time::timeout(std::time::Duration::from_secs(3), self.worker)
             .await
             .unwrap()
             .unwrap();
-        assert!(self.viewer.frame(0, false).await.is_err());
+        let result = self.viewer.frame(0, false).await;
+        assert!(
+            matches!(
+                result,
+                Err(scribe_remote_core::client::ClientError::Shutdown(reason)) if reason == expected
+            ),
+            "{result:?}"
+        );
         assert_eq!(self.fixture.server.live_sessions.read().await.len(), 2);
         assert_eq!(self.fixture.server.window_shares.read().await.len(), 1);
         let control = self.control.transport_control(transport);
@@ -602,8 +609,24 @@ async fn silent_tcp_peer_cannot_hold_a_tls_handshake_slot() {
 #[tokio::test]
 async fn authenticated_lan_observer_uses_real_client_and_honors_sever() {
     let phone = attached_phone(Transport::Lan).await;
-    assert_eq!(phone.control.sever_all_connections(Transport::Lan).await, 1);
-    phone.assert_severed(Transport::Lan, LAN_CONNECTION_CAP).await;
+    assert_eq!(phone.control.sever_all_connections(Transport::Lan, Refusal::Disabled).await, 1);
+    phone.assert_severed(Transport::Lan, LAN_CONNECTION_CAP, Refusal::Disabled).await;
+}
+
+/// A network that is not trusted right now, which is also what an unreadable
+/// one looks like, has not ended the phone's approval: it may dial again.
+// @lat: [[test#Test Harness#Mobile Session Observer]]
+#[tokio::test]
+async fn losing_the_trusted_network_is_not_told_to_the_phone_as_a_disable() {
+    let phone = attached_phone(Transport::Lan).await;
+    let sup = RemoteSupervise {
+        networks: &phone.control.trusted_networks,
+        server: &phone.fixture.server,
+    };
+    let target = LanTarget { port: 0, trusted: false, addrs: Vec::new() };
+    let mut state = RemoteListenerState::new(Transport::Lan);
+    phone.control.bind_lan(&mut state, target, &mut RemoteRuntime::default(), sup).await;
+    phone.assert_severed(Transport::Lan, LAN_CONNECTION_CAP, Refusal::NotReady).await;
 }
 
 /// Tailscale is a route to the same handler: the phone approved for the local
@@ -614,9 +637,12 @@ async fn authenticated_lan_observer_uses_real_client_and_honors_sever() {
 #[tokio::test]
 async fn an_approved_phone_attaches_over_tailscale_and_a_revoke_reaches_it() {
     let phone = attached_phone(Transport::Tailnet).await;
-    assert_eq!(phone.control.sever_all_connections(Transport::Lan).await, 0);
-    assert_eq!(phone.control.sever_device_connections(&phone.phone_id).await, 1);
-    phone.assert_severed(Transport::Tailnet, REMOTE_CONNECTION_CAP).await;
+    assert_eq!(phone.control.sever_all_connections(Transport::Lan, Refusal::Disabled).await, 0);
+    assert_eq!(
+        phone.control.sever_device_connections(&phone.phone_id, Refusal::AccessRevoked).await,
+        1
+    );
+    phone.assert_severed(Transport::Tailnet, REMOTE_CONNECTION_CAP, Refusal::AccessRevoked).await;
 }
 
 /// A pin the test can withdraw, standing in for the trusted-device store.
@@ -686,7 +712,7 @@ async fn a_device_revoked_between_handshake_and_preamble_is_refused_at_admission
     // The revoke: the pin goes first, then whatever is registered is severed.
     // The parked connection is not registered yet, so nothing is.
     pins.pinned.store(false, Ordering::SeqCst);
-    assert_eq!(control.sever_device_connections(&phone_id).await, 0);
+    assert_eq!(control.sever_device_connections(&phone_id, Refusal::AccessRevoked).await, 0);
 
     let hello = Preamble::LanHello {
         device_name: "Scribe mobile".into(),
@@ -708,7 +734,7 @@ async fn a_device_revoked_between_handshake_and_preamble_is_refused_at_admission
     assert_eq!(pins.asked.load(Ordering::SeqCst), 2, "once at handshake, once at admission");
     let lan = control.transport_control(Transport::Lan);
     assert_eq!(lan.conn_limit.available_permits(), LAN_CONNECTION_CAP);
-    assert_eq!(control.sever_all_connections(Transport::Lan).await, 0);
+    assert_eq!(control.sever_all_connections(Transport::Lan, Refusal::Disabled).await, 0);
 }
 
 pub(super) async fn response(stream: &mut DuplexStream) -> Response {

@@ -776,6 +776,7 @@ mod reply_tests {
                     // Deadline, cancellation and quota all share this category.
                     category: GraphicsFailureCategory::QuotaExceeded,
                     limit: None,
+                    kitty_chunk: None,
                     quiet,
                     image_id,
                     placement_id: None,

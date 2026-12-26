@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{AppContext as _, Entity, TestAppContext};
 use scribe_common::agent::AgentCapability;
+use scribe_common::ids::SessionId;
 use scribe_common::protocol::{
     AgentPromptContext, ClipboardDecision, ClipboardOp, ClipboardSelection, PromptId,
 };
@@ -88,7 +89,12 @@ fn update_dialog_install_and_restart_flows() {
 }
 
 fn parked(text: &str) -> ParkedPaste {
-    ParkedPaste { text: text.to_owned(), bracketed: false, risk: risk(text), target: None }
+    ParkedPaste {
+        text: text.to_owned(),
+        bracketed: false,
+        risk: risk(text),
+        target: SessionId::new(),
+    }
 }
 
 fn risk(text: &str) -> PasteRisk {

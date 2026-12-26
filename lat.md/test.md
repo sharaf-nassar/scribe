@@ -262,7 +262,11 @@ A LAN listener coming up (which starts real mDNS) is not covered here.
 
 A session's env-capture state leaves memory when the session ends, a kept envelope gets its last pending write, and a deleted one does not come back.
 
-The `tests_lifecycle` module of `crates/scribe-server/src/env_store/mod.rs` drives the persist task against an in-memory envelope store whose writes wait for a permit, so a write can be held in flight under a paused clock. A retired session's armed change is written and then everything is forgotten; a session with nothing pending is forgotten without a write. A write held across forget-then-delete (what `CloseSession` does) is deleted again when it lands and leaves no status behind; the same write for a session that is still there stands and reports `Active`. A write that outlives a move is removed from the window the session left and the next persist lands at the new one; a write that outlives a move away and back, with no export in between, keeps the envelope and writes the current delta over it; a write that outlives an off-and-on leaves the replacement's envelope alone and the newest value saved; `forget_window` forgets only the sessions writing into that window.
+The `tests_lifecycle` module of `crates/scribe-server/src/env_store/mod.rs` drives the persist task against an in-memory envelope store whose writes wait for a permit, so a write can be held in flight under a paused clock. A retired session's armed change is written and then everything is forgotten; a session with nothing pending is forgotten without a write. A write held across `CloseSession` forget is withdrawn before the close delete finishes and leaves no status behind; the same write for a session that is still there stands and reports `Active`. A write that outlives a move is removed from the window the session left and the next persist lands at the new one; a write that outlives a move away and back, with no export in between, keeps the envelope and writes the current delta over it; a write that outlives an off-and-on leaves the replacement's envelope alone and the newest value saved; `forget_window` forgets only the sessions writing into that window.
+
+`a_replacement_save_waits_for_the_old_key_delete` pauses the stale cleanup after unlink but before DEK removal, then schedules and retires a replacement at the same coordinates. Its final save starts only after cleanup completes and remains readable with its key.
+
+`nothing_is_saved_until_a_disable_sweep_is_over` holds the disable transition while an armed persist fires and a replacement scheduler is requested. Neither writes until the transition ends, and then only the replacement does. `disabling_env_persistence_disarms_a_session_that_already_ended` in `crates/scribe-server/src/ipc_server.rs` runs the transition with an empty live registry and checks that the ended session's scheduler is gone.
 
 `the_sweep_retires_env_state_of_sessions_that_are_no_longer_live` in `crates/scribe-server/src/ipc_server.rs` removes one of two fixture sessions from the live registry, as the exit funnel does, and checks that the sweep forgets that one alone.
 
@@ -315,7 +319,9 @@ receive typed refusals, and sending `CloseWindow` closes only the observer.
 Desktop attachment sets, window shares and both sessions remain intact.
 A second test connects the real portable client through the production LAN
 handler over mutual TLS, reads a session, severs its transport and verifies the
-connection slot is released without closing either PTY.
+connection slot is released without closing either PTY. The client must report
+the reason it was severed for: a disable, a revoke, or a lost trusted network,
+which is not a disable.
 A third parks a pinned phone between its TLS handshake and its preamble,
 withdraws the pin, and verifies the late preamble is refused `Declined` with
 no slot or sever registration left behind.
@@ -380,9 +386,10 @@ the Rust side's answer. On the test's own clock it requires a dropped link to
 be redialled after 0.5, 1, 2, 4 and 8 seconds and then left to the user, with
 or without a session open; a redial that connects to reopen that session and
 start the count again; a session gone by then to be reported and not
-reopened; a first dial that fails, and a link ended by a refusal, to redial
-nothing; a refused request that leaves the link up to keep it; control that
-ends to drop unsent strokes and latched modifiers; and input cut off mid-send
+reopened; a first dial that fails or a host that ends access to redial
+nothing; a refused screen read to return to the list over the same link
+without sending queued input; a refused control request to keep the session
+open; control that ends to drop unsent strokes and latched modifiers; and input cut off mid-send
 or left unconfirmed to leave a warning the reconnect keeps, never sent again.
 Scrolling the screen left up while a redial waits must not call the redial
 off; leaving the computer, the background and the user's own redial must.
@@ -401,8 +408,15 @@ A late reply cannot change a newer session or restore a checked warning.
 Queued input and the Enter after a composed paste cannot cross into the next
 session, and competing explicit sends behind queued strokes send once.
 Leaving while a redial has its link but not its list must dial again and
-watch that link's list. In Rust, a computer that ends the connection must be
-told apart from a refusal and count as a lost link.
+watch that link's list. A session's end notice must not land on a newer link.
+Access the computer ended, learned from a screen, list or project read or a
+send, must survive the background and leaving the session with nothing dialled
+until the user reconnects. A denied redial is the last; a busy computer is
+dialled again on return to the app. A screen that is not ready must keep the
+link with typing off, recover on a later read, and after five retries return to
+the list on the same link. In Rust, a computer that ends the connection must be
+told apart from a refusal, with its reason kept for later requests and read
+even when the next request can no longer be written.
 
 The driver passes `--no-uninstall` to `flutter test` and `--keep-app-running`
 to `flutter drive`, because both otherwise uninstall the app when they finish
@@ -753,7 +767,7 @@ The first test registers a repository in two steps, checks the map is free in be
 
 `a_baseline_that_failed_is_taken_by_the_worker_for_everyone_registered` enters a repository, registers it a second time, fails the first registration's baseline, and checks the repository stays entered, the worker takes the baseline, and a push is then reported. `a_baseline_that_keeps_failing_is_retried_with_longer_waits_and_then_given_up` pins the waits (1, 5, 30 s) and, with no worker running, that the repository is released only after the last retry, and never over one failed rescan of a repository that has a baseline.
 
-`the_sweep_resolves_paths_before_it_takes_the_repository_map` hands a symlink to the checkout to the whole sweep, which keeps the repository, and to the half that runs under the map, which does not follow it and releases the repository.
+`the_sweep_resolves_paths_before_it_takes_the_repository_map` hands a symlink to the checkout to the whole sweep, which keeps the repository, and to the half that runs under the map, which does not follow it and releases the repository. `sweep_preserves_new_and_revisited_worktrees_after_the_session_snapshot` takes the session list, registers another repository and revisits an existing linked checkout, then returns the stale list. Both watches survive; the next sweep releases them if neither checkout appears in its list.
 
 #### Git has a deadline
 
@@ -2197,6 +2211,8 @@ Both create and attach name a grid. `session create --cols N --rows N` spawns th
 
 The create path also sends the same `Subscribe` a real client sends, and deliberately no `AttachSessions`: the server attached this connection while it started the session, so re-attaching would only replay a terminal that has emitted nothing.
 
+[[crates/scribe-server/src/ipc_server/tests/attach_authority.rs]] exercises a displaced creator. No announcement or PTY bytes may arrive, no workspace entry may survive a refused launch and its recovered scrollback must remain available for retry. A branch lookup and a control inventory that finish after displacement must not send the old connection a fresh list or control details.
+
 ## Input Simulation
 
 Send keystrokes to a session with escape sequence expansion (`\n`, `\t`, `\\`, `\xNN`).
@@ -2409,6 +2425,13 @@ restores the preinst stash, leaves a running session alive, emits a warning,
 and disables relaunch. A simulated short copy in `preinst` must leave neither
 an incomplete stash nor a previous upgrade's backup available for restore.
 A short copy during restore must leave the installed executable intact.
+The purge helper removes the backup and a temporary copy in a fixture stash,
+but never follows a symlink to that directory.
+A successor that reported readiness and then exited, became a zombie, lost its
+PID to another process or died while the predecessor was being retired must not
+count as a success, and a launch that returned no PID must fall back to a cold
+restart. A partial restore, from the status file or the log, must report its
+counts, keep the successor running and relaunch the client.
 A stubborn predecessor fixture records the real PID,
 start time, and executable hash, then requires the bounded retirement helper to
 escalate and remove that exact process without treating its survival as a
@@ -2443,6 +2466,11 @@ The second install must keep both files' inode and mtime. On Python 3.11+ the
 harness repeats the fixtures with `tomllib` hidden from the installer; it uses
 the real parser to check that both modes produce valid TOML, keep everything outside
 `[features]` and `[hooks]`, and point every trust entry at the hook it names.
+`tests/install/mixed-hook-groups.py` installs twice over groups that mix Scribe
+and user handlers, for Claude and for Codex's JSON, TOML array and nested TOML
+forms, the TOML ones also without `tomllib`. User handlers, matchers, order and
+trust decisions must survive, documented events and metadata Scribe does not use
+must not block the install, and an unsupported layout must leave both files alone.
 Beads diagnostics run with a sanitized PATH,
 proving lookup finds the target user's executable `~/.local/bin/bd` without
 running it; a forced miss must remain nonfatal and explain that boards stay
@@ -2476,7 +2504,7 @@ handoff under the updater's defer flag must stop only the successor and leave
 the old server and its clients untouched; and the same failure with no old
 server left must cold-restart without asking.
 
-Six more cases pin the three hot-reload outcomes of
+Further cases pin the hot-reload outcomes of
 [[server#Server#Handoff#Installer status file]]. A successor that logs nothing
 must be accepted on the status file alone. One that writes `committed` and
 never `ready` must still be alive after both waits, with no cold restart, no
@@ -2486,7 +2514,11 @@ the same holds for a binary without a status file once its log shows
 ready nor shield an uncommitted successor. A successor that dies after
 committing is replaced by a cold restart. `stop_uncommitted_upgrade_server`
 must refuse a successor whose commit landed late, ignore a symlinked status
-file, and stop only a successor with nothing to its name.
+file, and stop only a successor with nothing to its name. A ready marker or
+log left by a dead process cannot authorise success; a zombie and a mismatched
+process start time also fail the check. With either readiness source a partial
+restore reports the surviving count, keeps the server alive and relaunches
+clients without claiming a complete restore.
 
 Two cases use a successor that turns ready only once the old server is gone,
 as one blocked on the singleton lock does, and retire a real captured process.
@@ -4191,6 +4223,8 @@ Both PTY comparisons squeeze out spaces, because 我 is double-width and the sna
 
 `tests/e2e/visual/share-control.sh` is the app-level oracle for the feature-015 share rows: it drives the real client against the real server and asserts both the pixels and the wire.
 
+[[crates/scribe-server/src/ipc_server/tests/share_endings.rs]] interposes a takeover between authorization and close. The old writer must lose both close operations even if its sink is still present. When sharing starts during a host attach, the guest keeps its sink and the host reports a viewport.
+
 Multi-machine sharing needs a second machine, so the run interposes  (`scribe-test share-tap`, enabled with `SCRIBE_SHARE_TAP=1`) between the client and `scribe-server`: the entrypoint renames the real socket to `server-upstream.sock` and the tap binds the original path, so the client's `Hello` handshake, its `SessionList`, and every byte of pane output still come from the real server over the real framed protocol. The tap records every frame in both directions to `/output/share-wire.jsonl` and injects the four notices a remote participant would have caused via  (`scribe-test share-inject`). The daemon connects before the tap is interposed, so the client under test is the injection target. The target is the connection that most recently sent `Hello` ([[crates/scribe-test/src/share_tap.rs#InjectTarget]]), not the newest one: a client also opens short-lived connections for one question each, and the connect picker's dial asks for this machine's device identity that way. When the target was simply the newest connection, that question took it, and every notice injected after a picker dial reached nobody.
 
 The script walks the surface in five phases, screenshotting each: a `ShareRoster` raises the roster panel and the presence badge; a session-control inventory listing a phone puts the device span in the status bar; an inventory carrying that phone's request opens the modal prompt, swallows an ordinary keystroke, and Esc puts `SessionControlDecision { accept: false }` on the wire; an inventory without the request takes the prompt with it; and `ShareEnded` tears the roster down. The wire assertions read the recorded JSONL, so they prove the client emitted the frame rather than that a test constructed it.
@@ -4369,7 +4403,7 @@ Desktop transport regressions run without a live peer. [[crates/scribe-server/sr
 
 [[crates/scribe-server/src/ipc_server/tests/remote_pty.rs]] stalls one input writer while another pane and a window-list probe advance. The tests check paste ordering, displacement, generation invalidation, cancellation and the connection limit on queued input. The overflow test for [[crates/scribe-server/src/ipc_server.rs#repair_session]] holds the terminal lock, injects a final echo before snapshot capture and checks that the stalled viewer receives the replacement followed by the echo. The healthy viewer of the same session gets only the echo.
 
-[[crates/scribe-server/src/ipc_server/tests/local_input.rs]] runs the same loop as a local window. A pane whose program never reads its input is pasted more than its PTY holds, and the same connection must still type into another pane, resize the stuck one and close it, discarding its queued input. The other tests pin the local rules: a full lane loses the excess without a disconnect, a client that hangs up is still heard without waiting on a stuck pane, and an interrupt discards the typing queued behind a blocked write only when the terminal's own modes would flush for it: in the default mode it does, keeping a queued focus report and any earlier interrupt; in raw mode or with `NOFLSH` nothing is discarded; a rebound interrupt character is the one honoured; the key after a literal-next (Ctrl+V) is not an interrupt, though the one after a quoted Ctrl+V is, and Ctrl+V quotes nothing without `IEXTEN`; a later interrupt preserves the partner of a started Ctrl+V but discards a pair still waiting together; and a lane that is refusing input still takes an interrupt. Two more hold a lock a lane job is in line for and require that the connection still ends when its output fails mid-request, and that admitting the next input does not wait behind a job nobody is running.
+[[crates/scribe-server/src/ipc_server/tests/local_input.rs]] runs the same loop as a local window. A pane whose program never reads its input is pasted more than its PTY holds, and the same connection must still type into another pane, resize the stuck one and close it, discarding its queued input. The other tests pin the local rules: a full lane loses the excess without a disconnect, a client that hangs up is still heard without waiting on a stuck pane, and an interrupt discards the typing queued behind a blocked write only when the terminal's own modes would flush for it: in the default mode it does, keeping a queued focus report and any earlier interrupt; in raw mode or with `NOFLSH` nothing is discarded; rebound interrupts and literal-next characters may be printable; a trailing literal-next in a multi-byte key (including Alt+Ctrl+V) survives an empty key, paired quotes cancel, and Ctrl+V quotes nothing without `IEXTEN`; conflicting signal/quote bindings and uncertain paste endings do not cause a speculative flush; a later interrupt preserves the full quote chain of a started write but discards a pair still waiting together; and a lane that is refusing input still takes an interrupt. Two more hold a lock a lane job is in line for and require that the connection still ends when its output fails mid-request, and that admitting the next input does not wait behind a job nobody is running.
 
 [[crates/scribe-server/src/ipc_server/tests/reader_replies.rs]] holds a session's PTY writer the way a parked paste does, has the program ask for device attributes and keep printing, and requires that the later output still reaches the window and that the answer is delivered once the writer is free. Three more park a reader that owes an answer: it acknowledges without waiting on the program and without keeping a place in line for the PTY writer, writes nothing while parked, delivers the answer after a failed handoff and never after a committed one, a reader the handoff gave up on queues its answer without writing it, and one given up on in the middle of its settle, with the clock frozen to hold it there, does not write an answer the PTY would take at that instant. The queue's own tests in [[crates/scribe-server/src/ipc_server/pty_replies.rs]] cover ordering, the drop of the newest answers when full, an OSC 52 answer emptied by a control change while it queued, and a held answer of either kind giving up the PTY writer and being decided again on the retry.
 
@@ -5501,7 +5535,11 @@ Unit coverage for the socket takeover an upgrade receiver performs against the s
 
 Upgrade mode clears stale staging, stages without a singleton lock via [[crates/scribe-server/src/ipc_server.rs#acquire_server_socket]], then atomically publishes the new listener. New connections reach only the successor and no staging socket remains.
 
+The reader tests in [[crates/scribe-server/src/handoff_tests.rs]] leave bytes ready as a pending reader's pause expires. Only the successor may read those bytes. A late session whose reader settles a title and directory report must carry both in the snapshot.
+
 The sender timeout test in [[crates/scribe-server/src/handoff_tests.rs]] stops a peer after publication and before the ACK. The original listener must accept a fresh connection and its PTY reader resume before the peer is released. A late ACK must fail and late cleanup must leave the next successful publication alone.
+
+A socket-pair test lets the receiver send a complete ACK, then closes the sender without reading it and rolls back. The receiver must reject the stale listener both while the sender holds a scratch singleton lock and after it releases the lock. Connections still reach the original listener. When nothing was rolled back, a predecessor that is slow to release the lock only delays the receiver, which then owns it.
 
 With a legacy sender, the receiver still has its rollback link when another listener replaces it. Its late rollback must leave the newer listener accepting connections. A separate test forces the sender’s rollback rename to fail, clears the obstruction, and verifies the receiver can still restore the original listener.
 
@@ -5661,13 +5699,13 @@ Those two are the Linux updater's flag files and share the prefix and the direct
 
 ### The status file names the phase and the owning process
 
-[[crates/scribe-server/src/updater/post_upgrade.rs#write_upgrade_status]] writes exactly `<phase> <pid>` and a later phase replaces the earlier one.
+[[crates/scribe-server/src/updater/post_upgrade.rs#write_upgrade_status]] writes exactly `<phase> <pid>` for a normal upgrade and a later phase replaces the earlier one.
 
-Debian `postinst` parses that line with `read -r phase pid`, so the words and the field order are a compatibility surface (see [[server#Server#Handoff#Installer status file]]).
+Debian `postinst` parses that line with `read -r phase pid detail`, so the words and the field order are a compatibility surface (see [[server#Server#Handoff#Installer status file]]).
 
 ### The phases are published in the order the installer relies on
 
-An [[crates/scribe-server/src/updater/post_upgrade.rs#InstallerStatus]] on a scratch directory writes `committing`, `committed`, then `ready`, and writes nothing for a process that acknowledged no handoff.
+An [[crates/scribe-server/src/updater/post_upgrade.rs#InstallerStatus]] on a scratch directory writes `committing`, `committed`, then `ready`, and writes nothing for a process that acknowledged no handoff. Restoring two of three sessions writes `ready <pid> partial 2/3` instead of bare readiness.
 
 ### An ACK is never on the wire without its marker
 
@@ -6844,7 +6882,7 @@ The test parses the removed-keys TOML into , asserts the live appearance fields 
 
 On macOS the client's startup is the only thing that runs the Claude and Codex setup scripts, and it now runs each once for every installed version as well as when the registration has gone missing.
 
-The decision and the stamp that records a successful run are platform-neutral ([[crates/scribe-client/src/hook_setup.rs#setup_is_due]], [[crates/scribe-client/src/hook_setup.rs#repair_if_due]]) so they are tested on every platform. A new version, or the same version from a moved bundle, makes setup due with the registration intact, which is the case the hand-kept check could not see; the same build with its registration intact does not. A run is recorded only when it succeeded, so one version runs once and a failed run is tried again at the next launch; with no state directory to keep a stamp in, only a missing registration runs the setup.
+The decision and the stamp that records a successful run are platform-neutral ([[crates/scribe-client/src/hook_setup.rs#setup_is_due]], [[crates/scribe-client/src/hook_setup.rs#repair_if_due]]) so they are tested on every platform. A new version, or the same version from a moved bundle, makes setup due with the registration intact, which is the case the hand-kept check could not see; the same build with its registration intact does not. A run is recorded only when it succeeded, so one version runs once and a failed run is tried again at the next launch; with no state directory to keep a stamp in, only a missing registration runs the setup. A Claude setup or stamp that fails must not stop the Codex setup from running and being recorded.
 
 ### A config that cannot be read fails closed
 
@@ -8500,6 +8538,10 @@ Tabs, Panes, Workspaces, Clipboard, Navigation, Application and Terminal editing
 A settings window that opened while `config.toml` did not load shows the fail-closed settings, and no edit made against that copy reaches the file.
 
 While the file is still broken an edit is refused with one line of the error. Once the file loads, the first edit is still not written: the window adopts the user's table (their own Smart Selection rules, not the fallback's stripped defaults) and asks for the edit again; after that edits proceed. A second test drives `commit` itself and checks the guard answers before the write path does.
+
+### Workspace root focus follows the path across a reload
+
+With Remove `/a` focused, a file that lists `/b` first keeps focus on `/a`; one without `/a` moves focus to the path input; roots added above the input leave focus on the input.
 
 ### Leaving a page
 

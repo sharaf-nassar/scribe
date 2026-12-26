@@ -20,13 +20,11 @@
 //!
 //! Every explicit close runs the same three steps, in this order:
 //!
-//! 1. **Take.** Under the `live_sessions` write guard — and only there —
-//!    remove the registry entry and move the session's `PtyGuard` and exit
-//!    gate out of it. Nothing inside that critical section may `.await`.
-//! 2. **Release, then unwire.** Drop the guard before anything else, and only
-//!    then take the `workspace_manager` write guard for the workspace-side
-//!    removal. The two are never held at once, and neither is held while the
-//!    child is signalled or reaped.
+//! 1. **Commit.** Acquire `live_sessions`, `window_shares` and `workspace_manager`
+//!    in order. Validate the closer and remove the registry and workspace
+//!    entries together, retaining the `PtyGuard` and exit gate for teardown.
+//! 2. **Release.** Drop all guards before notifying disconnected peers,
+//!    waiting for storage, signalling the child or reaping it.
 //! 3. **Cancel, tear down, join.** Raise [`SessionExitGate::cancel`], hand the
 //!    `Pty` to the blocking pool via `PtyGuard::teardown`, then wait for the
 //!    reader with [`SessionExitGate::join_reader_by`], bounded by
@@ -41,10 +39,8 @@
 //! registry and the workspace by the time it runs, and a session that has
 //! left the registry is one no connection is attached to.
 //!
-//! That guard pair is the server-wide lock order too — `live_sessions` before
-//! `workspace_manager`, never the reverse, and neither held across an
-//! `.await`. Paths that need a workspace read first release it before they
-//! touch the registry, so the two never overlap in the opposite direction.
+//! Paths that need a workspace read first release it before they touch
+//! the live registry, so the guards never overlap in the opposite direction.
 //!
 //! Process exit is deliberately outside this protocol. A handoff must not
 //! cancel readers on its way out: cancellation drives the funnel, and the
@@ -206,6 +202,11 @@ impl SessionExitGate {
     fn resume(&self) {
         self.wait_abandoned.send_replace(false);
         self.pause_tx.send_replace(false);
+    }
+
+    /// Tell even a reader still inside a pending read to skip its settle.
+    pub(crate) fn abandon_pause_wait(&self) {
+        self.wait_abandoned.send_replace(true);
     }
 
     /// Whether the handoff that raised the current pause has stopped waiting
@@ -537,7 +538,7 @@ async fn wait_gates_parked(gates: &[Arc<SessionExitGate>], timeout: Duration) ->
         if tokio::time::timeout_at(deadline, gate.reader_quiesced()).await.is_err() {
             // The caller snapshots without this reader from here on, so tell
             // it to stop at the first chance rather than settle.
-            gate.wait_abandoned.send_replace(true);
+            gate.abandon_pause_wait();
             unparked = unparked.saturating_add(1);
         }
     }

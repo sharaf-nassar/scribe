@@ -20,7 +20,7 @@
 use std::path::{Path, PathBuf};
 
 use scribe_common::app::current_identity;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 use serde_json::Value;
 
 /// Best-effort startup repair for bundled AI integrations.
@@ -52,36 +52,37 @@ fn repair_ai_hooks_on_startup_inner() -> Result<(), String> {
         return Err("HOME is not set".to_owned());
     };
 
-    let stamp = setup_stamp(env!("CARGO_PKG_VERSION"), &resources_dir);
-    let state_dir = scribe_common::app::current_state_dir();
-    let stamp_path =
-        |tool: &str| state_dir.as_ref().map(|dir| dir.join(format!("hook-setup-{tool}.stamp")));
-
-    let claude_dir = home.join(".claude");
-    if claude_dir.is_dir() {
-        let missing = claude_needs_setup(&claude_dir, &resources_dir)?;
-        repair_if_due(stamp_path("claude").as_deref(), &stamp, missing, || {
-            run_setup_script(
-                &resources_dir.join("setup-claude-hooks.sh"),
-                &resources_dir,
-                "--hook-source",
-            )
-        })?;
-    }
-
-    let codex_dir = home.join(".codex");
-    if codex_dir.is_dir() {
-        let missing = codex_needs_setup(&codex_dir, &resources_dir)?;
-        repair_if_due(stamp_path("codex").as_deref(), &stamp, missing, || {
-            run_setup_script(
-                &resources_dir.join("setup-codex-hooks.sh"),
-                &resources_dir,
-                "--hook-source",
-            )
-        })?;
-    }
-
+    repair_bundled_hooks(&home, &resources_dir, scribe_common::app::current_state_dir().as_deref());
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn repair_bundled_hooks(home: &Path, resources_dir: &Path, state_dir: Option<&Path>) {
+    let stamp = setup_stamp(env!("CARGO_PKG_VERSION"), resources_dir);
+    for tool in ["claude", "codex"] {
+        let dir = home.join(format!(".{tool}"));
+        if !dir.is_dir() {
+            continue;
+        }
+        let missing = if tool == "claude" {
+            claude_needs_setup(&dir, resources_dir)
+        } else {
+            codex_needs_setup(&dir, resources_dir)
+        };
+        let stamp_path = state_dir.map(|state| state.join(format!("hook-setup-{tool}.stamp")));
+        let result = missing.and_then(|missing| {
+            repair_if_due(stamp_path.as_deref(), &stamp, missing, || {
+                run_setup_script(
+                    &resources_dir.join(format!("setup-{tool}-hooks.sh")),
+                    resources_dir,
+                    "--hook-source",
+                )
+            })
+        });
+        if let Err(error) = result {
+            tracing::warn!(tool, %error, "AI hook startup repair failed");
+        }
+    }
 }
 
 /// What a build's setup scripts would install, as far as this process can
@@ -157,7 +158,7 @@ fn bundled_resources_dir() -> Option<PathBuf> {
     resources.is_dir().then_some(resources)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn claude_needs_setup(claude_dir: &Path, resources_dir: &Path) -> Result<bool, String> {
     // The setup scripts also install the generated agent skill; a missing
     // target means a fresh or pre-skill install that needs one run. A foreign
@@ -181,7 +182,7 @@ fn claude_needs_setup(claude_dir: &Path, resources_dir: &Path) -> Result<bool, S
     Ok(needs_claude_setup(&contents, &expected_hook, &expected_statusline))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn codex_needs_setup(codex_dir: &Path, resources_dir: &Path) -> Result<bool, String> {
     if !codex_dir.join("skills/scribe-terminal/SKILL.md").is_file() {
         return Ok(true);
@@ -312,7 +313,7 @@ pub fn repair_pi_extension_if_enabled() -> Result<(), String> {
     )
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn needs_claude_setup(contents: &str, expected_hook: &str, expected_statusline: &str) -> bool {
     let Ok(settings) = serde_json::from_str::<Value>(contents) else {
         return true;
@@ -327,7 +328,7 @@ fn needs_claude_setup(contents: &str, expected_hook: &str, expected_statusline: 
     !has_current_statusline && (!has_statusline || has_scribe_statusline)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn needs_codex_setup(
     config_contents: Option<&str>,
     hooks_contents: Option<&str>,
@@ -337,14 +338,36 @@ fn needs_codex_setup(
         && !hooks_contents.is_some_and(|contents| has_session_end_hook(contents, expected_hook))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn has_session_end_hook(contents: &str, expected_hook: &str) -> bool {
     contents.lines().any(|line| line.contains(expected_hook) && line.contains("session_end"))
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::{needs_claude_setup, needs_codex_setup};
+
+    // @lat: [[test#GPUI Client Headless Suites#AI hook setup runs once per installed version]]
+    #[test]
+    fn claude_setup_and_stamp_failures_do_not_skip_codex_repair() {
+        let home = std::env::temp_dir().join(format!("scribe-hook-repair-{}", std::process::id()));
+        std::fs::create_dir(&home).expect("create fixture home");
+        for tool in ["claude", "codex"] {
+            std::fs::create_dir(home.join(format!(".{tool}"))).expect("create tool directory");
+        }
+        let claude = home.join("setup-claude-hooks.sh");
+        let codex_stamp = home.join("hook-setup-codex.stamp");
+        std::fs::write(home.join("setup-codex-hooks.sh"), "exit 0").expect("stub Codex setup");
+        std::fs::write(&claude, "exit 1").expect("stub failed Claude setup");
+        super::repair_bundled_hooks(&home, &home, Some(&home));
+        std::fs::remove_file(&codex_stamp).expect("Codex ran after failed Claude setup");
+
+        std::fs::write(&claude, "exit 0").expect("stub successful Claude setup");
+        std::fs::create_dir(home.join("hook-setup-claude.stamp")).expect("block Claude stamp");
+        super::repair_bundled_hooks(&home, &home, Some(&home));
+        assert!(codex_stamp.is_file(), "Codex ran after failed Claude stamp");
+        std::fs::remove_dir_all(home).expect("remove fixture home");
+    }
 
     #[test]
     fn claude_repairs_missing_hooks_and_stale_managed_statuslines() {

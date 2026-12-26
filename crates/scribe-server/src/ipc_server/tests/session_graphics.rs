@@ -77,14 +77,14 @@ struct Phone {
     worker: tokio::task::JoinHandle<()>,
     attachment: String,
     /// Held so the server side sees a live revocation channel until `finish`.
-    _revocation: tokio::sync::oneshot::Sender<()>,
+    _revocation: remote::SeverSender,
 }
 
 impl Phone {
     async fn attach(fixture: &TransferFixture, connection: u64) -> Self {
         let (mut socket, host) = tokio::io::duplex(64 * 1024);
         let (read, write) = tokio::io::split(host);
-        let (revocation, severed) = tokio::sync::oneshot::channel::<()>();
+        let (revocation, severed) = tokio::sync::oneshot::channel();
         let server = fixture.server.clone();
         let worker = tokio::spawn(async move {
             let identity = session_access::ObserverIdentity {
@@ -274,4 +274,82 @@ async fn sync_timeout_commits_image_erasure_with_the_text_flush() {
         erased
     })
     .await;
+}
+
+// @lat: [[terminal-images#Terminal Images#Image State Across Handoff]]
+#[tokio::test]
+async fn handoff_restores_the_exact_latch_before_a_viewer_reconnects() {
+    use scribe_common::terminal_images::TerminalImageFeatures;
+
+    let sender = transfer_fixture([None, None]).await;
+    let subset = TerminalImageCapabilities {
+        runtime_enabled: true,
+        features: TerminalImageFeatures::from_bits(
+            TerminalImageFeatures::KITTY_RGB | TerminalImageFeatures::KITTY_CLASSIC_PLACEMENT,
+        ),
+    };
+    let images = {
+        let sessions = sender.server.live_sessions.read().await;
+        let left = &sessions[&sender.left_session].handles;
+        let right = &sessions[&sender.right_session].handles;
+        lock_image_sharing(&left.image_sharing).latch(subset);
+        lock_image_sharing(&right.image_sharing).latch(TerminalImageCapabilities::V1);
+        Arc::clone(&left.terminal_images)
+    };
+    drop(images.lock().await.process_bytes(b"\x1b_Ga=T,f=24,s=3,v=1,i=7,m=1;AQID\x1b\\").unwrap());
+    let (exported, _) = serialize_live_for_handoff(&sender.server.live_sessions).await;
+    let bytes = rmp_serde::to_vec_named(&exported).unwrap();
+    let decoded: Vec<HandoffSession> = rmp_serde::from_slice(&bytes).unwrap();
+    let receiver = transfer_fixture_with_handoff([None, None], |sessions| {
+        for session in decoded {
+            let index = usize::from(session.session_id == sender.right_session);
+            sessions[index].image_state = session.image_state;
+        }
+    })
+    .await;
+    let restored = {
+        let sessions = receiver.server.live_sessions.read().await;
+        let left = &sessions[&receiver.left_session].handles;
+        let right = &sessions[&receiver.right_session].handles;
+        assert_eq!(lock_image_sharing(&left.image_sharing).effective(), subset);
+        assert_eq!(
+            lock_image_sharing(&right.image_sharing).effective(),
+            TerminalImageCapabilities::V1
+        );
+        Arc::clone(&left.terminal_images)
+    };
+    let fd = receiver.slaves[0].try_clone().unwrap();
+    let mut slave = scribe_pty::async_fd::AsyncPtyFd::new(fd).unwrap();
+    slave.write_all(b"\x1b_Gm=1;BAUG\x1b\\\x1b_Gm=0;BwgJ\x1b\\").await.unwrap();
+    wait_for_placements(&restored, 1).await;
+}
+
+#[tokio::test]
+async fn restored_latch_follows_the_sender_and_the_master_switch_not_the_scene() {
+    let mut sender = PtyTerminalImageState::new(TerminalImageProcessPolicy::v1());
+    drop(sender.process_bytes(b"\x1b_Ga=T,f=24,s=2,v=1,i=7,m=1;AQID\x1b\\\x1b_Gm=0;BA").unwrap());
+    let state = sender.export_handoff(&mut |_| None).state;
+    let bytes = rmp_serde::to_vec_named(&state).unwrap();
+    let mut legacy: crate::terminal_image_handoff::SessionImageHandoff =
+        rmp_serde::from_slice(&bytes).unwrap();
+    let id = SessionId::new();
+    let (_, _, legacy_sharing) = new_session_image_seam(id, 8, 16, Some(&legacy), true);
+    assert!(!lock_image_sharing(&legacy_sharing).is_latched());
+
+    legacy.latched = Some(TerminalImageCapabilities::V1);
+    // A burst without its commit is refused; what was negotiated still holds.
+    let mut refused = legacy.clone();
+    refused.records.pop();
+    let (refused_images, _, refused_sharing) =
+        new_session_image_seam(id, 8, 16, Some(&refused), true);
+    assert!(refused_images.lock().await.validation_pending_kitty_decode_state().is_none());
+    assert_eq!(lock_image_sharing(&refused_sharing).effective(), TerminalImageCapabilities::V1);
+
+    let (images, _, sharing) = new_session_image_seam(id, 8, 16, Some(&legacy), false);
+    assert!(!lock_image_sharing(&sharing).is_latched());
+    let mut images = images.lock().await;
+    assert!(images.validation_pending_kitty_decode_state().is_none());
+    let commit = images.process_bytes_with_policy(b"UG\x1b\\", false).unwrap();
+    assert!(matches!(commit.outputs.as_slice(), [SessionTerminalOutput::Image { .. }]));
+    assert!(!images.holds_image_resources());
 }

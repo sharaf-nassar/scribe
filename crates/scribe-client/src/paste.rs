@@ -3,7 +3,7 @@
 //! Ports the winit client's spec-011 paste gate
 //! ([`crate`](../../scribe-client/src/paste_confirmation_dialog.rs)). A paste is
 //! "risky" when it contains a line break or a non-tab control/escape byte AND
-//! the focused pane has NOT enabled bracketed paste AND the
+//! the target pane has NOT enabled bracketed paste AND the
 //! `terminal.paste_confirmation` config is on. Risky pastes are parked behind a
 //! confirmation before any byte reaches the PTY; everything else is delivered
 //! unchanged.
@@ -136,22 +136,19 @@ pub fn classify_paste(text: &str) -> Option<PasteRisk> {
 pub struct ParkedPaste {
     /// The full paste text, rendered display-only in the confirmation dialog.
     pub text: String,
-    /// Whether the focused pane had bracketed paste enabled at request time.
+    /// Whether the target pane had bracketed paste enabled at request time.
     pub bracketed: bool,
     /// Why the paste was gated.
     pub risk: PasteRisk,
-    /// The session the paste was asked for, or `None` for the focused pane. It
-    /// is parked with the bytes so that confirming delivers to the session the
-    /// user was shown the confirmation for, whatever was pasted in between.
-    pub target: Option<SessionId>,
+    /// The session whose mode was checked, even if focus changes before confirmation.
+    pub target: SessionId,
 }
 
 /// Event emitted by [`PasteGate`] for one paste request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PasteGateEvent {
-    /// Deliver `text` now to `target`, or to the focused pane for `None`
-    /// (bracketed flag on the pane).
-    Send { text: String, bracketed: bool, target: Option<SessionId> },
+    /// Deliver `text` to the session resolved at request time.
+    Send { text: String, bracketed: bool, target: SessionId },
     /// Park the paste behind the confirmation dialog before any byte is sent.
     Confirm(ParkedPaste),
 }
@@ -191,8 +188,7 @@ impl PasteGate {
         self.parked.is_some()
     }
 
-    /// Request a paste of `text` into `target` (the focused pane for `None`),
-    /// a pane whose bracketed-paste mode is `bracketed`.
+    /// Request a paste of `text` into `target` with its live `bracketed` mode.
     ///
     /// Emits [`PasteGateEvent::Confirm`] and parks the request iff the gate is
     /// enabled, the pane has not enabled bracketed paste, and the content
@@ -203,7 +199,7 @@ impl PasteGate {
         &mut self,
         text: &str,
         bracketed: bool,
-        target: Option<SessionId>,
+        target: SessionId,
         cx: &mut Context<Self>,
     ) {
         if text.is_empty() {
@@ -308,7 +304,7 @@ mod tests {
         let gate = cx.new(|_| PasteGate::new(true));
         let events = record_events(&gate, cx);
 
-        gate.update(cx, |gate, cx| gate.request("rm -rf /\nyes", false, None, cx));
+        gate.update(cx, |gate, cx| gate.request("rm -rf /\nyes", false, SessionId::new(), cx));
 
         gate.read_with(cx, |gate, _| assert!(gate.is_parked()));
         let events = events.lock().unwrap();
@@ -323,7 +319,7 @@ mod tests {
         let events = record_events(&gate, cx);
 
         // Same risky content, but the pane enabled bracketed paste.
-        gate.update(cx, |gate, cx| gate.request("rm -rf /\nyes", true, None, cx));
+        gate.update(cx, |gate, cx| gate.request("rm -rf /\nyes", true, SessionId::new(), cx));
 
         gate.read_with(cx, |gate, _| assert!(!gate.is_parked()));
         let events = events.lock().unwrap();
@@ -337,7 +333,7 @@ mod tests {
         let gate = cx.new(|_| PasteGate::new(false));
         let events = record_events(&gate, cx);
 
-        gate.update(cx, |gate, cx| gate.request("multi\nline", false, None, cx));
+        gate.update(cx, |gate, cx| gate.request("multi\nline", false, SessionId::new(), cx));
 
         gate.read_with(cx, |gate, _| assert!(!gate.is_parked()));
         assert!(matches!(events.lock().unwrap()[0], PasteGateEvent::Send { bracketed: false, .. }));
@@ -349,7 +345,7 @@ mod tests {
         let gate = cx.new(|_| PasteGate::new(true));
         let events = record_events(&gate, cx);
 
-        gate.update(cx, |gate, cx| gate.request("echo hello", false, None, cx));
+        gate.update(cx, |gate, cx| gate.request("echo hello", false, SessionId::new(), cx));
 
         gate.read_with(cx, |gate, _| assert!(!gate.is_parked()));
         assert!(matches!(events.lock().unwrap()[0], PasteGateEvent::Send { .. }));
@@ -361,7 +357,7 @@ mod tests {
         let gate = cx.new(|_| PasteGate::new(true));
         let events = record_events(&gate, cx);
 
-        gate.update(cx, |gate, cx| gate.request("danger\ncmd", false, None, cx));
+        gate.update(cx, |gate, cx| gate.request("danger\ncmd", false, SessionId::new(), cx));
         gate.update(cx, super::PasteGate::confirm);
 
         gate.read_with(cx, |gate, _| assert!(!gate.is_parked()));
@@ -387,20 +383,20 @@ mod tests {
 
         // A risky paste parks for one session; a harmless paste for another
         // goes straight through while the confirmation is still up.
-        gate.update(cx, |gate, cx| gate.request("danger\ncmd", false, Some(confirmed_for), cx));
-        gate.update(cx, |gate, cx| gate.request("echo hello", false, Some(other), cx));
+        gate.update(cx, |gate, cx| gate.request("danger\ncmd", false, confirmed_for, cx));
+        gate.update(cx, |gate, cx| gate.request("echo hello", false, other, cx));
         gate.update(cx, super::PasteGate::confirm);
 
         let events = events.lock().unwrap();
         assert_eq!(events.len(), 3, "Confirm, the unrelated Send, then the resumed Send");
         assert!(matches!(
             &events[1],
-            PasteGateEvent::Send { text, target, .. } if text == "echo hello" && *target == Some(other)
+            PasteGateEvent::Send { text, target, .. } if text == "echo hello" && *target == other
         ));
         assert!(matches!(
             &events[2],
             PasteGateEvent::Send { text, target, .. }
-                if text == "danger\ncmd" && *target == Some(confirmed_for)
+                if text == "danger\ncmd" && *target == confirmed_for
         ));
     }
 
@@ -410,7 +406,7 @@ mod tests {
         let gate = cx.new(|_| PasteGate::new(true));
         let events = record_events(&gate, cx);
 
-        gate.update(cx, |gate, cx| gate.request("danger\ncmd", false, None, cx));
+        gate.update(cx, |gate, cx| gate.request("danger\ncmd", false, SessionId::new(), cx));
         gate.update(cx, |gate, _| gate.cancel());
 
         gate.read_with(cx, |gate, _| assert!(!gate.is_parked()));

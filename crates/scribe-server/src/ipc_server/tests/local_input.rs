@@ -327,22 +327,23 @@ async fn a_control_byte_the_terminal_passes_through_discards_nothing() {
 /// rebinds it is honoured, and the default byte is then ordinary input.
 #[tokio::test]
 async fn a_rebound_interrupt_character_is_the_one_that_discards() {
-    let mut fixture = transfer_fixture([None, None]).await;
-    let id = fixture.left_session;
-    set_terminal_modes(&fixture, |modes| {
-        modes.special_codes[rustix::termios::SpecialCodeIndex::VINTR] = 0x18;
-    });
-    let frames = [
-        key(id, b"started;"),
-        key(id, b"typed;"),
-        key(id, b"\x03"),
-        key(id, b"kept;"),
-        key(id, b"gone"),
-        key(id, b"\x18"),
-        key(id, b";after"),
-    ];
-    // Ctrl+C discarded nothing, and was itself typing that Ctrl+X discarded.
-    typed_behind_a_blocked_write(&mut fixture, &frames, b"started;\x18;after").await;
+    for byte in [0x18, b'!'] {
+        let mut fixture = transfer_fixture([None, None]).await;
+        let id = fixture.left_session;
+        set_terminal_modes(&fixture, |modes| {
+            modes.special_codes[rustix::termios::SpecialCodeIndex::VINTR] = byte;
+        });
+        let frames = [
+            key(id, b"started;"),
+            key(id, b"typed;"),
+            key(id, b"\x03"),
+            key(id, b"gone"),
+            key(id, &[byte]),
+            key(id, b";after"),
+        ];
+        let expected = [b"started;".as_slice(), &[byte], b";after"].concat();
+        typed_behind_a_blocked_write(&mut fixture, &frames, &expected).await;
+    }
 }
 
 /// Every interrupt pressed reaches the program: a second one discards the
@@ -377,6 +378,70 @@ async fn the_key_after_a_literal_next_is_not_an_interrupt() {
         key(id, b";after"),
     ];
     typed_behind_a_blocked_write(&mut fixture, &frames, b"started;typed;\x16\x03;after").await;
+}
+
+/// Alt+Ctrl+V is ESC followed by VLNEXT, not an indivisible key to the tty.
+/// A printable VLNEXT has the same effect, including across an empty write.
+#[tokio::test]
+async fn a_trailing_literal_next_quotes_across_key_frames() {
+    for (prefix, quote) in [(b"\x1b\x16".as_slice(), 0x16), (b"?", b'?'), (b"x???", b'?')] {
+        let mut fixture = transfer_fixture([None, None]).await;
+        let id = fixture.left_session;
+        set_terminal_modes(&fixture, |modes| {
+            modes.special_codes[rustix::termios::SpecialCodeIndex::VLNEXT] = quote;
+        });
+        let frames = [
+            key(id, b"started;"),
+            key(id, b"typed;"),
+            key(id, prefix),
+            key(id, b""),
+            key(id, b"\x03"),
+        ];
+        let expected = [b"started;typed;".as_slice(), prefix, b"\x03"].concat();
+        typed_behind_a_blocked_write(&mut fixture, &frames, &expected).await;
+    }
+}
+
+/// POSIX does not specify which special function wins a duplicate binding.
+/// Deliver the whole sequence for the line discipline to decide.
+#[tokio::test]
+async fn conflicting_interrupt_and_literal_next_bindings_do_not_discard_typing() {
+    use rustix::termios::SpecialCodeIndex;
+    let mut fixture = transfer_fixture([None, None]).await;
+    let id = fixture.left_session;
+    set_terminal_modes(&fixture, |modes| {
+        modes.special_codes[SpecialCodeIndex::VINTR] = b'!';
+        modes.special_codes[SpecialCodeIndex::VLNEXT] = b'!';
+    });
+    let frames = [key(id, b"started;"), key(id, b"typed;"), key(id, b"!")];
+    typed_behind_a_blocked_write(&mut fixture, &frames, b"started;typed;!").await;
+}
+
+/// The middle key uses a started quote on its first byte and quotes the
+/// following key with its last. A later interrupt must preserve all three.
+#[tokio::test]
+async fn a_key_can_consume_one_quote_and_supply_another() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let id = fixture.left_session;
+    let frames = [
+        key(id, b"\x16"),
+        key(id, b"x\x16"),
+        key(id, b"\x03"),
+        key(id, b"gone\x16\x16"),
+        key(id, b"\x03"),
+    ];
+    typed_behind_a_blocked_write(&mut fixture, &frames, b"\x16x\x16\x03\x03").await;
+}
+
+/// Bracketing is decided only once the paste starts. Its suffix must not
+/// trigger a speculative flush if the unbracketed bytes would leave a quote.
+#[tokio::test]
+async fn a_paste_that_may_end_in_literal_next_prevents_a_speculative_flush() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let id = fixture.left_session;
+    let frames =
+        [key(id, b"started;"), key(id, b"typed;"), paste(id, "paste\x16"), key(id, b"\x03")];
+    typed_behind_a_blocked_write(&mut fixture, &frames, b"started;typed;paste\x16\x03").await;
 }
 
 /// A focus change between the two keys writes nothing to a program that did
@@ -611,7 +676,7 @@ async fn a_queued_key_is_dropped_once_another_attach_displaced_its_connection() 
 /// sender, and a session the close has unmapped counts as owned by any window.
 #[tokio::test]
 async fn a_key_queued_for_a_window_being_closed_is_dropped_before_its_sessions_are_cancelled() {
-    let mut fixture = transfer_fixture([None, None]).await;
+    let fixture = transfer_fixture([None, None]).await;
     let id = fixture.left_session;
     let program = program_input(&fixture, id).await;
     let (barrier, writer) = {
@@ -625,26 +690,25 @@ async fn a_key_queued_for_a_window_being_closed_is_dropped_before_its_sessions_a
     send(&mut client, &key(id, b"late")).await;
     until("the key is waiting on the writer", || barrier.try_lock().is_err()).await;
 
-    // The close takes the sessions, ends this connection's attachment to
-    // them, and then waits for the workspace manager, which is being read.
-    let workspaces = Arc::clone(&fixture.server.workspace_manager);
-    let live_sessions = Arc::clone(&fixture.server.live_sessions);
-    let reading = workspaces.read().await;
-    send(&mut client, &ClientMessage::CloseWindow { window_id: fixture.source_window }).await;
-    until("the close has taken the sessions", || {
-        live_sessions.try_read().is_ok_and(|sessions| sessions.is_empty())
-    })
-    .await;
-    let_the_loop_run().await;
+    // Stop after the atomic close, before the envelope sweep and cancellation.
+    let context = ClientDispatchContext {
+        server: &fixture.server,
+        writer: &fixture.writer,
+        window_id: fixture.source_window,
+        is_remote: false,
+    };
+    let closed = take_for_close(&context, None).await.unwrap();
+    assert_eq!(closed.sessions.len(), 2);
+    assert!(fixture.server.live_sessions.read().await.is_empty());
 
     drop(busy_writer);
     until("the key's turn has come and gone", || barrier.try_lock().is_ok()).await;
     assert!(buffered(&program).is_empty(), "a key reached a session its window was closing");
 
-    drop(reading);
-    frame(&mut fixture, |frame| matches!(frame, ServerMessage::WindowClosed { .. }).then_some(()))
-        .await;
-    assert!(buffered(&program).is_empty(), "a key reached a session its window had closed");
+    for (_, session) in closed.sessions {
+        assert!(!session.handles.exit_gate.is_cancelled());
+        session.handles.exit_gate.cancel();
+    }
     drop(client);
     assert!(matches!(timeout(LIMIT, task).await.unwrap().unwrap(), LoopExit::Disconnected));
 }

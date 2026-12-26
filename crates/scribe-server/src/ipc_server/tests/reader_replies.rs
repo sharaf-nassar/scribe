@@ -322,11 +322,8 @@ async fn an_attach_that_resizes_nothing_does_not_change_the_cells_a_query_is_ans
 
     let cells_only = TerminalSize { cols: 0, rows: 0, cell_width: 11, cell_height: 23 };
     let authority = AttachAuthority::sole_controller(&fixture.writer);
-    let client = crate::attach_flow::AttachClientContext {
-        writer: &fixture.writer,
-        additive: false,
-        authority: &authority,
-    };
+    let client =
+        crate::attach_flow::AttachClientContext { writer: &fixture.writer, authority: &authority };
     let attached =
         crate::attach_flow::attach_sessions(&[id], &[cells_only], live_sessions, client).await;
     assert!(attached.contains(&id));
@@ -596,9 +593,12 @@ async fn a_handoff_carries_the_applied_cell_size_not_an_unapplied_report() {
     let applied = TerminalSize { cols: 100, rows: 30, cell_width: 9, cell_height: 18 };
     apply_session_resize(id, applied, live_sessions).await;
     let cells_only = TerminalSize { cols: 0, rows: 0, cell_width: 11, cell_height: 23 };
-    drop(
-        live_sessions.write().await.get_mut(&id).unwrap().prepare_attach_data(id, Some(cells_only)),
-    );
+    let authority = AttachAuthority::sole_controller(&fixture.writer);
+    let client =
+        crate::attach_flow::AttachClientContext { writer: &fixture.writer, authority: &authority };
+    let attached =
+        crate::attach_flow::attach_sessions(&[id], &[cells_only], live_sessions, client).await;
+    assert!(attached.contains(&id));
     {
         let sessions = live_sessions.read().await;
         let reported = (sessions[&id].meta.cell_width, sessions[&id].meta.cell_height);

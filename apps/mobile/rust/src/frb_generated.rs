@@ -1864,6 +1864,8 @@ impl SseDecode for crate::api::simple::FailureCode {
             14 => crate::api::simple::FailureCode::InvalidSize,
             15 => crate::api::simple::FailureCode::InputUncertain,
             16 => crate::api::simple::FailureCode::Image,
+            17 => crate::api::simple::FailureCode::AccessDenied,
+            18 => crate::api::simple::FailureCode::NotReady,
             _ => unreachable!("Invalid variant for FailureCode: {}", inner),
         };
     }
@@ -2949,6 +2951,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::simple::FailureCode {
             Self::InvalidSize => 14.into_dart(),
             Self::InputUncertain => 15.into_dart(),
             Self::Image => 16.into_dart(),
+            Self::AccessDenied => 17.into_dart(),
+            Self::NotReady => 18.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -3526,6 +3530,8 @@ impl SseEncode for crate::api::simple::FailureCode {
                 crate::api::simple::FailureCode::InvalidSize => 14,
                 crate::api::simple::FailureCode::InputUncertain => 15,
                 crate::api::simple::FailureCode::Image => 16,
+                crate::api::simple::FailureCode::AccessDenied => 17,
+                crate::api::simple::FailureCode::NotReady => 18,
                 _ => {
                     unimplemented!("");
                 }

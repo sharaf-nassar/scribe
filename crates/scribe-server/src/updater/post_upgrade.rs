@@ -109,6 +109,14 @@ pub fn reap_orphaned_stages(runtime_dir: &Path) {
 /// Must not start with `update-`: [`orphaned_stage_dirs`] claims that prefix.
 pub const UPGRADE_STATUS_FILE: &str = "upgrade-status";
 
+/// Count admitted sessions before activation: a shell exiting after restore
+/// is not a restoration failure.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreCounts {
+    pub restored: usize,
+    pub offered: usize,
+}
+
 /// How far an `--upgrade` server has got, as the Debian `postinst` reads it.
 ///
 /// The installer used to infer both facts from one `info!` line, so a log
@@ -126,6 +134,8 @@ pub enum UpgradePhase {
     Committed,
     /// Sessions are restored and the accept loop is about to start.
     Ready,
+    /// Serving the surviving sessions. Keep the ready prefix for older watchdogs.
+    Partial(RestoreCounts),
 }
 
 impl UpgradePhase {
@@ -135,7 +145,7 @@ impl UpgradePhase {
         match self {
             Self::Committing => "committing",
             Self::Committed => "committed",
-            Self::Ready => "ready",
+            Self::Ready | Self::Partial(_) => "ready",
         }
     }
 }
@@ -186,9 +196,14 @@ impl InstallerStatus {
 
     /// Publishes that the server which took over a handoff is about to serve.
     /// A no-op for a process that never acknowledged one.
-    pub fn serving(&self) {
-        if self.acknowledged.load(Ordering::Acquire) {
+    pub fn serving(&self, counts: RestoreCounts) {
+        if !self.acknowledged.load(Ordering::Acquire) {
+            return;
+        }
+        if counts.restored == counts.offered {
             self.publish(UpgradePhase::Ready);
+        } else {
+            self.publish(UpgradePhase::Partial(counts));
         }
     }
 
@@ -213,7 +228,8 @@ pub fn installer_status() -> &'static InstallerStatus {
     })
 }
 
-/// Replaces `<runtime_dir>/upgrade-status` with `<phase> <pid>\n`.
+/// Replaces `<runtime_dir>/upgrade-status` with `<phase> <pid>` and, for a
+/// partial restore only, ` partial <restored>/<offered>`.
 ///
 /// Written beside the target and renamed over it, so a reader polling the
 /// path sees the previous phase or this one and never a partial line.
@@ -224,8 +240,13 @@ pub fn write_upgrade_status(
 ) -> std::io::Result<()> {
     let path = runtime_dir.join(UPGRADE_STATUS_FILE);
     let temporary = runtime_dir.join(format!(".{UPGRADE_STATUS_FILE}.{pid}.tmp"));
-    let result = std::fs::write(&temporary, format!("{} {pid}\n", phase.word()))
-        .and_then(|()| std::fs::rename(&temporary, &path));
+    let line = match phase {
+        UpgradePhase::Partial(RestoreCounts { restored, offered }) => {
+            format!("ready {pid} partial {restored}/{offered}\n")
+        }
+        _ => format!("{} {pid}\n", phase.word()),
+    };
+    let result = std::fs::write(&temporary, line).and_then(|()| std::fs::rename(&temporary, &path));
     if result.is_err() {
         drop(std::fs::remove_file(&temporary));
     }
@@ -364,7 +385,7 @@ mod tests {
         let dir = RuntimeDir::new("order");
         let status = InstallerStatus::new(dir.0.clone(), 4242);
 
-        status.serving();
+        status.serving(RestoreCounts::default());
         assert!(
             !dir.0.join(UPGRADE_STATUS_FILE).exists(),
             "a server that acknowledged no handoff says nothing"
@@ -374,8 +395,19 @@ mod tests {
         assert_eq!(dir.status(), "committing 4242\n", "before the ACK: do not signal me");
         status.committed();
         assert_eq!(dir.status(), "committed 4242\n", "after the ACK: the old server may go");
-        status.serving();
+        status.serving(RestoreCounts::default());
         assert_eq!(dir.status(), "ready 4242\n");
+    }
+
+    // @lat: [[test#Test Harness#Post-upgrade announcement#The phases are published in the order the installer relies on]]
+    #[test]
+    fn a_partial_restore_keeps_the_ready_prefix_and_reports_survivors() {
+        let dir = RuntimeDir::new("partial");
+        let status = InstallerStatus::new(dir.0.clone(), 4242);
+        status.committing().unwrap();
+        status.committed();
+        status.serving(RestoreCounts { restored: 2, offered: 3 });
+        assert_eq!(dir.status(), "ready 4242 partial 2/3\n");
     }
 
     // @lat: [[test#Test Harness#Post-upgrade announcement#An ACK is never on the wire without its marker]]
@@ -397,7 +429,7 @@ mod tests {
             theirs.read_exact(&mut ack).unwrap();
             (ack, std::fs::read_to_string(status_path).unwrap_or_default())
         });
-        let successor =
+        let (successor, _takeover) =
             crate::handoff::acknowledge_handoff(ours.as_raw_fd(), &status, &path).unwrap();
         let (ack, seen_with_ack) = old_server.join().unwrap();
 
@@ -489,7 +521,7 @@ mod tests {
             "the old server never got an ACK, so nothing may retire it"
         );
 
-        status.serving();
+        status.serving(RestoreCounts::default());
         assert_eq!(dir.status(), "committing 4242\n", "and this process never claims to serve");
     }
 

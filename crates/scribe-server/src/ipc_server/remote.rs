@@ -6,6 +6,7 @@
 //! `serve_connection`, the same dispatch a local client is served by.
 
 use scribe_remote_core::bootstrap::{Hello as RemoteHello, PREAMBLE_LIMIT, Preamble};
+use scribe_remote_core::session::Refusal as ShutdownReason;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -75,6 +76,10 @@ pub(super) struct RemoteAudit {
     pub(super) device_id_short: String,
 }
 
+// Both profiles stop on sever; only the session profile reports why.
+pub(super) type SeverSender = tokio::sync::oneshot::Sender<ShutdownReason>;
+pub(super) type SeverReceiver = tokio::sync::oneshot::Receiver<ShutdownReason>;
+
 /// The identity of an accepted remote connection, carried into the shared
 /// dispatch so the accepted/disconnect audit lines can name the peer.
 /// `node_name` is the label the device advertises, shown to the user and never
@@ -88,7 +93,7 @@ pub(super) struct RemoteContext {
     /// paths `select!` on it so a disable drops this connection out of its loop
     /// and through the normal detach cleanup (owning sessions untouched) before
     /// the socket closes.
-    pub(super) sever: tokio::sync::oneshot::Receiver<()>,
+    pub(super) sever: SeverReceiver,
 }
 
 /// The display identity of an accepted remote connection, retained after the
@@ -131,7 +136,7 @@ impl Transport {
 struct SeverHandle {
     /// Fires this connection out of its message loop and through the normal
     /// detach cleanup (owning sessions untouched, FR-016/FR-010).
-    sever: tokio::sync::oneshot::Sender<()>,
+    sever: SeverSender,
     /// The pinned `device_id = SHA-256(SPKI)` this connection authenticated as.
     /// Drives the `device_id -> connection-id` index.
     device_id: DeviceId,
@@ -157,7 +162,7 @@ struct SeverRegistry {
 impl SeverRegistry {
     /// Register a connection's sever channel under `id`, indexed by the device
     /// it authenticated as.
-    fn insert(&mut self, id: u64, sever: tokio::sync::oneshot::Sender<()>, device_id: DeviceId) {
+    fn insert(&mut self, id: u64, sever: SeverSender, device_id: DeviceId) {
         self.by_device.entry(device_id).or_default().insert(id);
         self.by_conn.insert(id, SeverHandle { sever, device_id });
     }
@@ -178,7 +183,7 @@ impl SeverRegistry {
     }
 
     /// Take every connection's sever channel, clearing both maps.
-    fn drain_all(&mut self) -> Vec<tokio::sync::oneshot::Sender<()>> {
+    fn drain_all(&mut self) -> Vec<SeverSender> {
         self.by_device.clear();
         std::mem::take(&mut self.by_conn).into_values().map(|handle| handle.sever).collect()
     }
@@ -190,7 +195,7 @@ impl SeverRegistry {
     /// every other connection — and the owning sessions — are untouched (FR-010).
     /// Empty when the device owns no live connection (already gone, or it never
     /// held one).
-    fn drain_device(&mut self, device_id: &DeviceId) -> Vec<tokio::sync::oneshot::Sender<()>> {
+    fn drain_device(&mut self, device_id: &DeviceId) -> Vec<SeverSender> {
         let Some(ids) = self.by_device.remove(device_id) else {
             return Vec::new();
         };
@@ -532,7 +537,7 @@ impl RemoteControl {
     async fn register_connection(
         &self,
         transport: Transport,
-        sever: tokio::sync::oneshot::Sender<()>,
+        sever: SeverSender,
         device_id: DeviceId,
     ) -> Option<u64> {
         // Check the transport's `enabled` flag under the same lock its
@@ -576,7 +581,7 @@ impl RemoteControl {
         sup: RemoteSupervise<'_>,
     ) -> Reconcile {
         if !cfg.enabled {
-            self.disable(Transport::Tailnet, state).await;
+            self.disable(Transport::Tailnet, state, ShutdownReason::Disabled).await;
             return state.settled(Reconcile::Off);
         }
         // Enabled: enumerate this machine's tailnet bind addresses.
@@ -774,7 +779,12 @@ impl RemoteControl {
         reason: Option<LanDormantReason>,
     ) {
         let was_active = state.running.is_some();
-        self.disable(Transport::Lan, state).await;
+        // Approval outlives the network: only a disable tells the phone not to redial.
+        let shutdown = match reason {
+            Some(LanDormantReason::Disabled) => ShutdownReason::Disabled,
+            Some(LanDormantReason::NetworkUntrusted) | None => ShutdownReason::NotReady,
+        };
+        self.disable(Transport::Lan, state, shutdown).await;
         runtime.stop_advertising();
         // Clear the published peer view so a dormant/disabled LAN reports no peers.
         self.publish_lan_peers(None);
@@ -930,14 +940,16 @@ impl RemoteControl {
     ///    through the normal detach path — the owning sessions and every OTHER
     ///    device's connections untouched.
     ///
-    /// A malformed hex id, an unknown/already-revoked device, or a poisoned store
-    /// is a logged no-op for the pin removal; the sever still runs (idempotent, and
-    /// correct even in the rare approved-but-unpersisted race). Fire-and-forget on
-    /// the wire — no reply frame (the Settings UI re-queries the list afterward).
-    pub(super) async fn revoke_trusted_device(&self, device_id_hex: String) {
+    /// Return the decoded id and whether its pin was removed. Even if the
+    /// write fails, sever the connections and let readers invalidate grants.
+    /// Fire-and-forget on the wire (Settings re-queries the list afterward).
+    pub(super) async fn revoke_trusted_device(
+        &self,
+        device_id_hex: String,
+    ) -> Option<(DeviceId, bool)> {
         let Some(device_id) = decode_device_id_hex(&device_id_hex) else {
             warn!("ignoring RevokeTrustedDevice with a malformed device id");
-            return;
+            return None;
         };
 
         // Step 1: remove the pin (blocking fsync off the async runtime), capturing
@@ -961,9 +973,15 @@ impl RemoteControl {
 
         // Step 2: sever the device's live LAN connection(s) via the T009 device
         // index so a revoked device drops immediately (SC-006).
-        let severed = self.sever_device_connections(&device_id).await;
+        // A failed removal still ends access, but the pin may survive.
+        let reason = if revoked_label.is_some() {
+            ShutdownReason::AccessRevoked
+        } else {
+            ShutdownReason::Disabled
+        };
+        let severed = self.sever_device_connections(&device_id, reason).await;
 
-        if let Some(label) = revoked_label {
+        if let Some(label) = &revoked_label {
             info!(
                 target: REMOTE_AUDIT_TARGET,
                 "lan: revoked device={label} id={}",
@@ -973,6 +991,7 @@ impl RemoteControl {
         if severed > 0 {
             debug!(count = severed, "severed live LAN connections for a revoked device");
         }
+        Some((device_id, revoked_label.is_some()))
     }
 
     /// Bind one listener per address of `bind` on the transport `accept` is for,
@@ -1059,12 +1078,17 @@ impl RemoteControl {
     /// off. Owning-side sessions are never touched: each connection is severed
     /// through its normal detach path (FR-010). Only the named transport's
     /// listener + connections are affected; the other transport is untouched.
-    async fn disable(&self, transport: Transport, state: &mut RemoteListenerState) {
+    async fn disable(
+        &self,
+        transport: Transport,
+        state: &mut RemoteListenerState,
+        reason: ShutdownReason,
+    ) {
         // Stop accepting and close the listener sockets first (no new connections),
         // then sever the connections that are already established — only this
         // transport's, via its own sever registry.
         self.stop(transport, state).await;
-        let severed = self.sever_all_connections(transport).await;
+        let severed = self.sever_all_connections(transport, reason).await;
         // The tailnet transport audits the sever here; the LAN transport's
         // counterpart is the `lan: dormant …` line `deactivate_lan` emits.
         if severed > 0 && transport == Transport::Tailnet {
@@ -1084,7 +1108,11 @@ impl RemoteControl {
     /// wedged link cannot stall the others or this disable. Only the named
     /// transport's connections are touched. Returns how many connections were
     /// signaled (used to gate the bulk `severed` audit line).
-    pub(super) async fn sever_all_connections(&self, transport: Transport) -> usize {
+    pub(super) async fn sever_all_connections(
+        &self,
+        transport: Transport,
+        reason: ShutdownReason,
+    ) -> usize {
         // Drain the registry under the lock, then signal with the lock released so
         // nothing is held across the per-connection sends.
         let severs = {
@@ -1096,7 +1124,7 @@ impl RemoteControl {
             // The receiver lives in the connection's serve task until it tears
             // down, so this normally delivers; a receiver already gone (task ending
             // on its own) makes `send` return `Err` — a harmless no-op.
-            if sever.send(()).is_err() {
+            if sever.send(reason).is_err() {
                 debug!("remote sever target already gone");
             }
         }
@@ -1115,7 +1143,11 @@ impl RemoteControl {
     /// Each registry is drained under its lock and each sever is sent with the
     /// lock released, mirroring
     /// [`sever_all_connections`](Self::sever_all_connections).
-    pub(super) async fn sever_device_connections(&self, device_id: &DeviceId) -> usize {
+    pub(super) async fn sever_device_connections(
+        &self,
+        device_id: &DeviceId,
+        reason: ShutdownReason,
+    ) -> usize {
         let mut severs = Vec::new();
         for transport in [Transport::Tailnet, Transport::Lan] {
             let mut conns = self.transport_control(transport).connections.lock().await;
@@ -1125,7 +1157,7 @@ impl RemoteControl {
         for sever in severs {
             // Same harmless race as the bulk sever: a receiver whose serve task is
             // already tearing down makes `send` return `Err`.
-            if sever.send(()).is_err() {
+            if sever.send(reason).is_err() {
                 debug!("revoke sever target already gone");
             }
         }
@@ -1651,7 +1683,7 @@ pub(super) async fn handle_remote_client(
 async fn register_admitted(
     accept: &RemoteAccept,
     peer: &PeerIdentity,
-    sever: tokio::sync::oneshot::Sender<()>,
+    sever: SeverSender,
 ) -> Result<u64, LanRefusal> {
     let transport = accept.transport;
     let Some(conn_id) = accept.control.register_connection(transport, sever, peer.device_id).await

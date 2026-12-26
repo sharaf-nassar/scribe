@@ -219,6 +219,8 @@ The GPUI Workspaces page renders the current root list, a path input with Add an
 
 Accepted additions and removals use the existing `workspaces.add_root` and `workspaces.remove_root` apply paths, which deduplicate and persist the TOML list. Each mutation refreshes the rendered list and requests a live server config reload without restarting it.
 
+Repeated paths in a hand-edited file share one Remove button and keyboard target. Keyboard focus on this page follows its target, not its position, when the file is read again: a focused Remove is found by path ([[crates/scribe-client/src/settings/window.rs#workspace_focus_index_after_reload]]). If that root is gone, focus goes to the path input, never to another Remove. Removing a root from this page still moves focus to the next row's Remove. The rows' element ids are derived from the path too, because GPUI keeps pointer-given focus under them.
+
 One shared colour editor renders for each configured `workspaces.badge_colors` entry. It accepts RGB as `#rrggbb` or `rrggbb`, then persists the canonical lowercase `#rrggbb` form. Invalid input and config stay unchanged while an inline error leaves the text editable.
 
 Reset badge colors restores the eight default palette entries and releases any active colour editor safely before the controls rerender.

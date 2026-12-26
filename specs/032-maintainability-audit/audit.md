@@ -655,22 +655,26 @@ sources.
   (ED 3), and when a reconnect snapshot carries rows the client never parsed.
 - Past the alignment bound (4,096 bytes or 50 ms) a handoff can still split
   one escape sequence.
-- `additive` is captured when an attach is authorized, so after a flip from
-  single control to sharing a host's queued exclusive attach can clear a
-  guest's sink that joined in between.
 - The settings window cannot tell the server about a save when no terminal
   window is open: against an older server the only frame available would
   make the server close the settings window. It needs a small new request
   that an old server answers harmlessly.
-- An older build uses a different restore-index lock file, so while old and
-  new builds share a state directory two index writes can overlap; the lost
-  entry is re-added at the next flush.
+- The client now takes the old restore-index lock as well as the advisory
+  lock. Older builds can still expire a lease after 30 seconds. The new
+  client checks that it still holds the lease before replacing the index.
+
+The PR review also found two races across changes in ownership. A host
+attach now decides whether to replace other viewers when it installs the
+sink, after any replay waits. A close checks control and removes the
+sessions in the same transaction, so a takeover cannot lose its sessions
+to a close queued by the previous controller.
 
 **Unrelated to the audit, noticed on the way**
 
 - `scribe.fish` does not load on fish 3.3.1 (Ubuntu 22.04).
-- The server gives a phone the reason "access revoked" for every way it ends
-  a connection, including a disabled transport and a dormant LAN.
+- Older servers give a phone the reason "access revoked" for every shutdown.
+  New servers distinguish removal, disabled access and a dormant LAN. Only
+  the last of those three permits automatic redial.
 - A phone control operation that loses its link does not redial; the read
   loops do.
 

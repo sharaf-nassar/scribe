@@ -145,6 +145,7 @@ scribe_python() {
 scribe_python << 'PYEOF'
 import json
 import os
+import shlex
 import sys
 
 settings_path = os.path.expanduser("~/.claude/settings.json")
@@ -196,25 +197,42 @@ SCRIBE_HOOKS = [
         {"type": "command", "command": f"{adapter} session_end"},
     ]),
 ]
+SCRIBE_COMMANDS = {h["command"] for _, _, hooks in SCRIBE_HOOKS for h in hooks}
 
 
-def is_scribe_hook(entry):
-    """Return True if a hook entry was installed by Scribe (any version)."""
-    for h in entry.get("hooks", []):
-        cmd = h.get("command", "")
-        # Legacy markers (pre-AI-Hook-Channel installs):
-        if "ClaudeState=" in cmd or "detect-claude-question" in cmd:
-            return True
-        # Current marker: any path ending in ai-hook-claude.sh.
-        if "ai-hook-claude.sh" in cmd:
-            return True
-    return False
+def is_scribe_hook(hook):
+    if not isinstance(hook, dict) or not isinstance(hook.get("command", ""), str):
+        sys.exit(f"Left {settings_path} untouched: unsupported hook handler")
+    cmd = hook.get("command", "")
+    if hook.get("type", "command") != "command":
+        return False
+    # Claude's managed command historically used an unquoted bundle path.
+    if cmd in SCRIBE_COMMANDS:
+        return True
+    if "ClaudeState=" in cmd and "/dev/tty" in cmd:
+        return True
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        return False
+    scripts = ("ai-hook-claude.sh", "detect-claude-question.sh")
+    if not argv or os.path.basename(argv[0]) not in scripts:
+        return False
+    # Anything but one plain event name (`stop&&notify`) is the user's edit.
+    return len(argv) == 1 or len(argv) == 2 and argv[1].isidentifier()
 
 
 def merge_event_hooks(existing_entries, scribe_entries):
-    """Drop any Scribe-owned entries, prepend the new ones."""
-    kept = [e for e in existing_entries if not is_scribe_hook(e)]
-    return scribe_entries + kept
+    merged = list(scribe_entries)
+    if not isinstance(existing_entries, list):
+        sys.exit(f"Left {settings_path} untouched: expected a list of hook groups")
+    for entry in existing_entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+            sys.exit(f"Left {settings_path} untouched: expected a list of hook handlers")
+        kept = [hook for hook in entry["hooks"] if not is_scribe_hook(hook)]
+        if kept or not entry["hooks"]:
+            merged.append({**entry, "hooks": kept})
+    return merged
 
 
 original_settings_text = read_text(settings_path)

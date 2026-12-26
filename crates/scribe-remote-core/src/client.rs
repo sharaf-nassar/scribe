@@ -138,6 +138,7 @@ struct Announced {
 
 pub struct Observer {
     stream: Option<Link>,
+    shutdown: Option<Refusal>,
     next_request: u64,
     attachment: Option<String>,
     control: ControlStatus,
@@ -198,6 +199,9 @@ impl Observer {
         let reply = tokio::time::timeout(IO_TIMEOUT, framing::read(&mut stream, PREAMBLE_LIMIT))
             .await
             .map_err(|_| ClientError::Timeout)??;
+        if let Response::Shutdown { reason } = reply {
+            return Err(ClientError::Shutdown(reason));
+        }
         let Response::Welcome {
             version: SESSION_VERSION, control_available, layout, project, ..
         } = reply
@@ -206,6 +210,7 @@ impl Observer {
         };
         Ok(Self {
             stream: Some(stream),
+            shutdown: None,
             next_request: 1,
             attachment: None,
             control: ControlStatus::default(),
@@ -221,12 +226,19 @@ impl Observer {
         self.control = ControlStatus::default();
     }
 
+    // A queued request on this observer must not turn a revocation into a
+    // retryable closed socket, even if it fails a local precondition first.
+    fn check_shutdown(&self) -> Result<(), ClientError> {
+        self.shutdown.map_or(Ok(()), |reason| Err(ClientError::Shutdown(reason)))
+    }
+
     #[must_use]
     pub fn control(&self) -> &ControlStatus {
         &self.control
     }
 
     pub async fn claim(&mut self) -> Result<ControlStatus, ClientError> {
+        self.check_shutdown()?;
         if !self.control_available || !self.control.can_claim {
             return Err(ClientError::Refused(self.control.refusal.unwrap_or(Refusal::NotReady)));
         }
@@ -238,6 +250,7 @@ impl Observer {
 
     /// Release held control, or withdraw a pending request (epoch zero).
     pub async fn release(&mut self) -> Result<ControlStatus, ClientError> {
+        self.check_shutdown()?;
         let epoch = if self.control.pending() {
             0
         } else {
@@ -275,6 +288,7 @@ impl Observer {
     }
 
     pub async fn input(&mut self, action: InputAction) -> Result<InputOutcome, ClientError> {
+        self.check_shutdown()?;
         // A shared session grants no lease; its input names epoch zero.
         let epoch = if self.control.shared {
             0
@@ -425,6 +439,7 @@ impl Observer {
     }
 
     pub async fn frame(&mut self, history_offset: u32, images: bool) -> Result<Frame, ClientError> {
+        self.check_shutdown()?;
         let attachment_id = self.attachment.clone().ok_or(ClientError::Closed)?;
         let response = self
             .exchange(Request::Read {
@@ -451,6 +466,7 @@ impl Observer {
 
     /// Resize only the controlled session; the desktop size returns on release.
     pub async fn resize(&mut self, columns: u16, rows: u16) -> Result<(), ClientError> {
+        self.check_shutdown()?;
         crate::frame::validate_size(columns, rows).map_err(|_| ClientError::Protocol)?;
         let epoch = self
             .control
@@ -479,6 +495,7 @@ impl Observer {
 
     /// Pull one validated slice of canonical pixels for a frame's definition.
     pub async fn pixels(&mut self, pull: PixelRequest) -> Result<PixelChunk, ClientError> {
+        self.check_shutdown()?;
         if pull.length == 0 || pull.length > crate::frame::MAX_PIXEL_CHUNK_BYTES {
             return Err(ClientError::Protocol);
         }
@@ -510,6 +527,7 @@ impl Observer {
     }
 
     pub async fn detach(&mut self) -> Result<(), ClientError> {
+        self.check_shutdown()?;
         let Some(attachment_id) = self.attachment.clone() else { return Ok(()) };
         let response =
             self.exchange(Request::Detach { request_id: self.next_request, attachment_id }).await?;
@@ -529,16 +547,14 @@ impl Observer {
     }
 
     async fn exchange(&mut self, request: Request) -> Result<Response, ClientError> {
+        self.check_shutdown()?;
         let id = self.next_request;
         self.next_request = id.checked_add(1).ok_or(ClientError::Protocol)?;
         // Own the stream inside this future. Cancellation drops it instead of
         // leaving a partially sent request or response available for reuse.
         let mut stream = self.stream.take().ok_or(ClientError::Closed)?;
         let control = std::mem::take(&mut self.control);
-        let operation = async {
-            framing::write(&mut stream, &request, REQUEST_LIMIT).await?;
-            framing::read::<Response, _>(&mut stream, RESPONSE_LIMIT).await
-        };
+        let operation = round_trip(&mut stream, &request);
         let response = match tokio::time::timeout(IO_TIMEOUT, operation).await {
             Ok(Ok(response)) => response,
             result => {
@@ -550,6 +566,7 @@ impl Observer {
             }
         };
         if let Response::Shutdown { reason } = response {
+            self.shutdown = Some(reason);
             self.disconnect();
             return Err(ClientError::Shutdown(reason));
         }
@@ -574,6 +591,19 @@ impl Observer {
             other => Ok(other),
         }
     }
+}
+
+async fn round_trip(stream: &mut Link, request: &Request) -> Result<Response, WireError> {
+    let sent = framing::write(stream, request, REQUEST_LIMIT).await;
+    let Err(error) = sent else { return framing::read(stream, RESPONSE_LIMIT).await };
+    // A computer that ended the link between requests closed it right after
+    // saying why: the reason still waits to be read.
+    if matches!(error, WireError::Io(_))
+        && let Ok(ended @ Response::Shutdown { .. }) = framing::read(stream, RESPONSE_LIMIT).await
+    {
+        return Ok(ended);
+    }
+    Err(error)
 }
 
 async fn connect(address: SocketAddr) -> Result<TcpStream, ClientError> {

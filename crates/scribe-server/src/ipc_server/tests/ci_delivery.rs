@@ -52,14 +52,7 @@ async fn ci_replay_between_welcome_and_session_list_restores_the_exact_stack() {
             Some(window)
         );
         ci_replay::refresh_window(&server, window).await;
-        handle_list_sessions(
-            &server.live_sessions,
-            &server.workspace_manager,
-            &writer,
-            window,
-            false,
-        )
-        .await;
+        handle_list_sessions(&server, &writer, window, false).await;
         assert!(matches!(next_frame(&mut client, "welcome").await, ServerMessage::Welcome { .. }));
         let mut displayed = Vec::new();
         for expected in heads.iter().rev() {

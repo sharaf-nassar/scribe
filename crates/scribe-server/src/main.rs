@@ -11,6 +11,7 @@ use scribe_common::error::ScribeError;
 use scribe_common::macos_launchd::{self, LaunchdSlot};
 use scribe_common::socket::server_socket_path;
 
+use scribe_server::updater::post_upgrade::RestoreCounts;
 use scribe_server::{
     agent_api, beads_board, config, env_store, fd_budget, git_ref_watcher, github_ci, handoff,
     ipc_server, releases, session_manager, state_dump, terminal_image_sharing, updater,
@@ -244,6 +245,7 @@ async fn run_normal_server(launchd_slot: Option<LaunchdSlot>) -> Result<(), Scri
             config,
             launchd_slot,
             restored_ci_windows: Vec::new(),
+            restore_counts: RestoreCounts::default(),
             recovered_sessions,
             restored_transfer_ledger: Vec::new(),
         },
@@ -364,12 +366,14 @@ async fn run_upgrade_receiver(
 
     // Record completion only after restoration succeeds. A receiver that ACKed
     // but could not rebuild the handed-off state must not announce success.
+    // A partial restore still completed the update: staying silent would leave
+    // clients on the predecessor's progress label. Readiness reports the counts.
     updater::post_upgrade::record_upgrade(env!("CARGO_PKG_VERSION"));
+    let restore_counts =
+        RestoreCounts { restored: live_sessions.len(), offered: state.sessions.len() };
     if let Some(runtime_dir) = server_socket_path().parent() {
         updater::post_upgrade::reap_orphaned_stages(runtime_dir);
     }
-
-    info!("session restoration complete — accepting connections");
 
     Box::pin(run_server_loop(
         session_manager,
@@ -379,6 +383,7 @@ async fn run_upgrade_receiver(
             config,
             launchd_slot,
             restored_ci_windows,
+            restore_counts,
             // The handed-off sessions are alive — there is nothing to recover,
             // and a client reattaching to a surviving server replays nothing
             // that could consume an entry anyway.
@@ -403,6 +408,7 @@ struct ServerLoopConfig {
     config: Arc<config::CurrentConfig>,
     launchd_slot: Option<LaunchdSlot>,
     restored_ci_windows: Vec<github_ci::HandoffCiWindow>,
+    restore_counts: RestoreCounts,
     /// Per-launch session content recovered from the previous process's state
     /// dump; consumed by cold-restart `CreateSession` replays.
     recovered_sessions:
@@ -433,6 +439,7 @@ async fn run_server_loop(
         config,
         launchd_slot,
         restored_ci_windows,
+        restore_counts,
         recovered_sessions,
         restored_transfer_ledger,
     } = config;
@@ -584,8 +591,13 @@ async fn run_server_loop(
     {
         warn!(%error, slot = slot.name(), "failed to start inactive launchd cleanup");
     }
-    updater::post_upgrade::installer_status().serving();
-    info!("IPC server listening");
+    updater::post_upgrade::installer_status().serving(restore_counts);
+    let RestoreCounts { restored, offered } = restore_counts;
+    if restored == offered {
+        info!("IPC server listening");
+    } else {
+        warn!("IPC server listening; partial restore {restored}/{offered}");
+    }
 
     // Every arm but the handoff one means "shut down": checkpoint, stop the
     // readers, hang the children up. The handoff arm resolves only for a

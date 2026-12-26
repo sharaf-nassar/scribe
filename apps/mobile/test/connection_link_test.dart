@@ -22,6 +22,18 @@ const _ended = Failure(
   message: 'That session has ended.',
 );
 
+/// What the app makes of a computer that removed this device.
+const _denied = Failure(
+  code: FailureCode.accessDenied,
+  message: 'This device\'s access to that computer was removed.',
+);
+
+/// What the computer answers when it could not capture the screen in time.
+const _notReady = Failure(
+  code: FailureCode.notReady,
+  message: 'That session is not ready yet. Try again in a moment.',
+);
+
 const _tick = Duration(milliseconds: 50);
 
 DisplayFrame _screen(
@@ -310,13 +322,10 @@ void main() {
     final remote = FakeRemote(rows: sampleSessions, screen: _screen('ready'));
     final host = FakeHost()..answers.add(remote);
     final link = await _opened(host);
-    remote.failing['frame'] = const Failure(
-      code: FailureCode.refused,
-      message: 'This device may no longer connect to that computer.',
-    );
+    remote.failing['frame'] = _denied;
     await tester.pump(_tick);
     expect(link.online, isFalse);
-    expect(link.error, 'This device may no longer connect to that computer.');
+    expect(link.error, _denied.message);
     expect(link.retrying, isFalse);
     await tester.pump(const Duration(minutes: 1));
     expect(host.dials, 1);
@@ -703,6 +712,220 @@ void main() {
     expect(second.sent, isEmpty);
     link.acknowledgeDelivery();
     expect(link.deliveryWarning, isNull);
+    link.dispose();
+  });
+
+  testWidgets('access the computer ended is dialled again only by the user, '
+      'wherever the app learns of it', (tester) async {
+    for (final request in ['frame', 'sessions', 'project', 'sendText']) {
+      final remote = FakeRemote(
+        rows: sampleSessions,
+        screen: _screen('ready', control: controllingState),
+      )..describesProjects = true;
+      final back = FakeRemote(rows: sampleSessions, screen: _screen('back'));
+      final host = FakeHost()..answers.addAll([remote, back]);
+      final link = await _opened(host);
+      await tester.pump(const Duration(milliseconds: 1));
+
+      remote.failing[request] = _denied;
+      if (request == 'sendText') {
+        expect(await link.sendText('make deploy', submit: true), isFalse);
+        expect(link.deliveryWarning, contains(sampleSessions.first.title));
+      }
+      await tester.pump(const Duration(seconds: 5));
+      expect(link.online, isFalse, reason: request);
+      expect(link.error, _denied.message, reason: request);
+      expect(link.retrying, isFalse, reason: request);
+
+      // Neither coming back to the app nor leaving the session may ask the
+      // computer to approve this device again.
+      link
+        ..didChangeAppLifecycleState(AppLifecycleState.paused)
+        ..didChangeAppLifecycleState(AppLifecycleState.resumed);
+      await link.backToSessions();
+      await tester.pump(const Duration(minutes: 1));
+      expect(host.dials, 1, reason: request);
+      expect(link.error, _denied.message, reason: request);
+
+      await link.reconnect();
+      expect(host.dials, 2, reason: request);
+      expect(link.online, isTrue, reason: request);
+      link.dispose();
+    }
+  });
+
+  testWidgets('a redial the computer denies is the last one made for the user, '
+      'and one it is only too busy for is not', (tester) async {
+    for (final (code, dials) in [
+      (FailureCode.accessDenied, 2),
+      (FailureCode.authentication, 3),
+    ]) {
+      final first = FakeRemote(rows: sampleSessions, screen: _screen('ready'));
+      final host = FakeHost()
+        ..answers.addAll([
+          first,
+          Failure(code: code, message: 'Not now.'),
+          FakeRemote(rows: sampleSessions, screen: _screen('back')),
+        ]);
+      final link = await _opened(host);
+      first.failing['frame'] = _lost;
+      await tester.pump(_tick);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(link.error, 'Not now.');
+      await tester.pump(const Duration(minutes: 1));
+      expect(host.dials, 2);
+
+      link
+        ..didChangeAppLifecycleState(AppLifecycleState.paused)
+        ..didChangeAppLifecycleState(AppLifecycleState.resumed);
+      await tester.pump(_tick);
+      expect(host.dials, dials, reason: '$code');
+      expect(link.online, code == FailureCode.authentication);
+      link.dispose();
+    }
+  });
+
+  testWidgets('a screen that was not ready keeps the link and turns typing '
+      'off until the next read', (tester) async {
+    final remote = FakeRemote(
+      rows: sampleSessions,
+      screen: _screen('before', control: controllingState),
+    );
+    final host = FakeHost()..answers.add(remote);
+    final link = await _opened(host);
+
+    remote.failing['frame'] = _notReady;
+    await tester.pump(_tick);
+    expect(link.online, isTrue);
+    expect(link.waitingForFrame, isTrue);
+    expect(link.canType, isFalse);
+    expect(transcriptOf(link.frame!), contains('before'));
+    link.type('lost');
+    expect(await link.sendText('lost', submit: true), isFalse);
+    await link.toggleControl();
+    expect(remote.asked, isNot(contains('takeControl')));
+
+    remote
+      ..failing.clear()
+      ..screen = _screen('after');
+    await tester.pump(const Duration(milliseconds: 499));
+    expect(link.waitingForFrame, isTrue);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(link.waitingForFrame, isFalse);
+    expect(transcriptOf(link.frame!), contains('after'));
+    expect(link.status, 'Viewing');
+    await link.toggleControl();
+    expect(link.controlling, isTrue);
+    expect(remote.sent, isEmpty);
+    expect(remote.asked, isNot(contains('close')));
+    expect(host.dials, 1);
+    link.dispose();
+  });
+
+  testWidgets('a screen that never becomes ready is given up for the list on '
+      'the same link', (tester) async {
+    final remote = FakeRemote(rows: sampleSessions, screen: _screen('ready'));
+    final host = FakeHost()..answers.add(remote);
+    final link = await _opened(host);
+
+    int reads() => remote.asked.where((request) => request == 'frame').length;
+    remote.failing['frame'] = _notReady;
+    await tester.pump(_tick);
+    final before = reads();
+    for (final (attempt, wait) in const [500, 1000, 2000, 4000, 8000].indexed) {
+      expect(link.selected, isNotNull);
+      await tester.pump(Duration(milliseconds: wait - 1));
+      expect(reads(), before + attempt, reason: 'read before ${wait}ms');
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(reads(), before + attempt + 1, reason: 'not read at ${wait}ms');
+    }
+    expect(link.selected, isNull);
+    expect(link.waitingForFrame, isFalse);
+    expect(link.online, isTrue);
+    expect(link.busy, isFalse);
+    expect(link.error, _notReady.message);
+    expect(remote.asked, contains('detach'));
+    await tester.pump(const Duration(minutes: 1));
+    expect(reads(), before + 5);
+    expect(host.dials, 1);
+
+    remote.failing.clear();
+    await link.open(link.sessions.first);
+    expect(link.error, isNull);
+    expect(transcriptOf(link.frame!), contains('ready'));
+    link.dispose();
+  });
+
+  testWidgets('a screen the computer refuses to send returns to the list on '
+      'the same link with the reason, and is not asked for again', (
+    tester,
+  ) async {
+    final remote = FakeRemote(
+      rows: sampleSessions,
+      screen: _screen('ready', control: controllingState),
+    );
+    final host = FakeHost()..answers.add(remote);
+    final link = await _opened(host);
+
+    // One stroke is crossing the link and one waits behind it.
+    final crossing = remote.held = Completer<void>();
+    link.type('a');
+    link.type('b');
+    const refused = Failure(
+      code: FailureCode.refused,
+      message:
+          'That computer refused, for a reason this version of the app has no '
+          'words for.',
+    );
+    remote.failing['frame'] = refused;
+    int reads() => remote.asked.where((request) => request == 'frame').length;
+    final before = reads();
+    await tester.pump(_tick);
+    expect(link.online, isTrue);
+    expect(link.busy, isFalse);
+    expect(link.status, 'Connected');
+    expect(link.selected, isNull);
+    expect(link.canType, isFalse);
+    expect(link.error, refused.message);
+    expect(remote.asked, contains('detach'));
+
+    crossing.complete();
+    await tester.pump(const Duration(minutes: 1));
+    expect(remote.sent, ['a']);
+    expect(reads(), before + 1);
+    expect(remote.asked, isNot(contains('close')));
+    expect(link.retrying, isFalse);
+    expect(host.dials, 1);
+    expect(link.error, refused.message);
+
+    remote.failing.clear();
+    await link.open(link.sessions.first);
+    expect(link.error, isNull);
+    expect(transcriptOf(link.frame!), contains('ready'));
+    link.dispose();
+  });
+
+  testWidgets('the notice of a session lost with its link is not put on a '
+      'newer link the user made meanwhile', (tester) async {
+    final first = FakeRemote(rows: sampleSessions, screen: _screen('ready'));
+    final fallback = FakeRemote(rows: sampleSessions)
+      ..unanswered['sessions'] = Completer<void>();
+    final newer = FakeRemote(rows: sampleSessions);
+    final host = FakeHost()..answers.addAll([first, fallback, newer]);
+    final link = await _opened(host);
+
+    first.failing['frame'] = _ended;
+    first.failing['detach'] = _lost;
+    await tester.pump(_tick);
+    expect(fallback.asked, contains('sessions'));
+    await link.connect(demoHost);
+    expect(host.dials, 3);
+    expect(link.online, isTrue);
+
+    fallback.unanswered.remove('sessions')!.complete();
+    await tester.pump();
+    expect(link.online, isTrue);
+    expect(link.error, isNull);
     link.dispose();
   });
 

@@ -440,7 +440,9 @@ Settings relaunches also wait for the old singleton to release its lock and sock
 
 Before dpkg unpacks the replacement, `preinst` clears the previous backup and
 copies the current client to a temporary file in the root-owned stash. Only a
-successful copy and permission change publish the backup by rename.
+successful copy and permission change publish the backup by rename. On purge,
+`postrm` removes that flavor's backup and temporary copies and removes the empty
+stash directory, skipping symlinks and directories not owned by the installer.
 `postinst` runs `scribe-client --vulkan-probe`; failure restores a complete
 backup by the same copy-and-rename sequence if available, warns the user,
 and skips relaunch without disturbing

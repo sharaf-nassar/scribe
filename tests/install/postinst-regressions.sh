@@ -513,6 +513,27 @@ else
 fi
 rm -rf "$probe_fixture"
 
+# Purge only the package's own backup and temporary copy, never a symlink target.
+eval "$(awk '/^purge_client_stash\(\)/,/^}/' "$repo_root/dist/debian/postrm")"
+stash_fixture=$(mktemp -d)
+mkdir "$stash_fixture/real"
+touch "$stash_fixture/real/client-binary" "$stash_fixture/real/client-binary.abc123"
+ln -s real "$stash_fixture/link"
+purge_client_stash "$stash_fixture/link"
+if [ ! -f "$stash_fixture/real/client-binary" ]; then
+    echo "FAIL: purge followed a symlink to a client stash"
+    failures=$((failures + 1))
+else
+    purge_client_stash "$stash_fixture/real"
+    if [ -e "$stash_fixture/real" ]; then
+        echo "FAIL: purge left the client backup or temporary copy behind"
+        failures=$((failures + 1))
+    else
+        echo "PASS: purge removes the client stash without following symlinks"
+    fi
+fi
+rm -rf "$stash_fixture"
+
 # ── Upgrade log survives the readiness check and post-upgrade cleanup ────
 upgrade_fixture=$(mktemp -d)
 PRIVILEGED_USER_UID=""
@@ -935,6 +956,12 @@ fi
 # One PASS/FAIL line per directory under tests/install/fixtures/codex; the
 # driver's docstring describes the fixture layout.
 if command -v python3 >/dev/null 2>&1; then
+    if python3 "$repo_root/tests/install/mixed-hook-groups.py"; then
+        echo "PASS: mixed hook groups preserve user handlers and Codex trust on repeat installs"
+    else
+        echo "FAIL: mixed hook group repair"
+        failures=$((failures + 1))
+    fi
     codex_fixture_log=$(mktemp)
     python3 "$repo_root/tests/install/codex-config-fixtures.py" "$repo_root" \
         >"$codex_fixture_log" 2>&1
@@ -1247,8 +1274,13 @@ run_user_systemctl() { echo "systemctl $*" >> "$upgrade_calls"; }
 # Kept under another name for the cases that need a predecessor really retired.
 eval "real_$(declare -f wait_for_server_process_records_exit)"
 retire_for_real=""
+successor_dies_on_retire=""
 wait_for_server_process_records_exit() {
     echo "retire $*" >> "$upgrade_calls"
+    if [ -n "$successor_dies_on_retire" ]; then
+        kill -KILL "$UPGRADE_PID"
+        wait "$UPGRADE_PID" 2>/dev/null || true
+    fi
     [ -z "$retire_for_real" ] || real_wait_for_server_process_records_exit "$@"
 }
 cold_restart_server() {
@@ -1513,6 +1545,87 @@ else
 fi
 upgrade_case_end
 
+# A ready report is evidence about a specific process at a past instant.
+for report in 'printf "ready %s\n" "$$" > "$STATUS"' 'echo "IPC server listening"'; do
+    upgrade_case_begin "$report; exit 0"
+    upgrade_case_stop_old_server
+    upgrade_case_run
+    if [ "$SERVER_COLD_RESTARTED" != "1" ] || upgrade_case_said "hot-reloaded successfully" || \
+       upgrade_case_called "systemctl stop"; then
+        upgrade_case_fail "a dead successor was accepted on $report"
+    else
+        echo "PASS: dead successor rejected on $report"
+    fi
+    upgrade_case_end
+done
+
+upgrade_case_begin 'exit 0'
+UPGRADE_PID="$old_server_pid"
+UPGRADE_START_TIME="wrong-birth"
+UPGRADE_LOG="$STATE_DIR/upgrade.log"
+echo 'IPC server listening' > "$UPGRADE_LOG"
+if wait_for_upgrade_ready 0 || upgrade_handoff_committed; then
+    upgrade_case_fail "a reused PID was accepted as the successor"
+else
+    echo "PASS: successor PID reuse invalidates the ready report"
+fi
+if command -v python3 >/dev/null 2>&1; then
+    spawn_zombie > "$upgrade_case_dir/zombie" || exit 1
+    read -r UPGRADE_PID < "$upgrade_case_dir/zombie"
+    UPGRADE_START_TIME="$(awk '{print $22}' "/proc/$UPGRADE_PID/stat")"
+    printf 'ready %s\n' "$UPGRADE_PID" > "$STATE_DIR/upgrade-status"
+    if wait_for_upgrade_ready 0 || upgrade_handoff_committed; then
+        upgrade_case_fail "a zombie successor was accepted as ready"
+    else
+        echo "PASS: zombie successor rejected despite its ready marker and log"
+    fi
+fi
+UPGRADE_PID=""
+upgrade_case_end
+
+upgrade_case_begin 'printf "ready %s\n" "$$" > "$STATUS"; exec sleep 60'
+upgrade_case_stop_old_server
+successor_dies_on_retire=1
+upgrade_case_run
+successor_dies_on_retire=""
+if [ "$SERVER_COLD_RESTARTED" != "1" ] || upgrade_case_said "hot-reloaded successfully"; then
+    upgrade_case_fail "a successor that died during predecessor retirement was reported as ready"
+else
+    echo "PASS: successor that dies during predecessor retirement is replaced by a cold restart"
+fi
+upgrade_case_end
+
+# With no PID there is no successor to leave running: bring a server back.
+upgrade_case_begin 'exit 0'
+upgrade_case_stop_old_server
+eval "real_$(declare -f run_user_command)"
+run_user_command() { return 1; }
+PRIVILEGED_USER_UID=fixture
+upgrade_case_run
+eval "$(declare -f real_run_user_command | sed '1s/^real_//')"
+PRIVILEGED_USER_UID=""
+if [ "$SERVER_COLD_RESTARTED" != "1" ] || [ "$SERVER_STILL_RESTORING" != "0" ]; then
+    upgrade_case_fail "a successor that could not be launched was reported as still restoring"
+else
+    echo "PASS: failed successor launch falls back to a cold restart"
+fi
+upgrade_case_end
+
+for report in 'printf "ready %s partial 2/3\n" "$$" > "$STATUS"' \
+              'echo "IPC server listening; partial restore 2/3"'; do
+    upgrade_case_begin "$report; exec sleep 60"
+    upgrade_case_run
+    if [ "$SERVER_READY" != "1" ] || ! upgrade_case_said "restored only 2/3" || \
+       upgrade_case_said "hot-reloaded successfully" || upgrade_case_said "All terminal sessions" || \
+       ! kill -0 "$UPGRADE_PID" 2>/dev/null || upgrade_case_called "cold_restart_server" || \
+       ! upgrade_case_called "retire" || ! upgrade_case_called "launch_user_binary"; then
+        upgrade_case_fail "a partial restore did not report and serve the survivors on $report"
+    else
+        echo "PASS: partial restore reports counts and serves surviving sessions on $report"
+    fi
+    upgrade_case_end
+done
+
 # A successor that took over and then died has lost the sessions already, and
 # the old server exited on its ACK: there is nothing left to protect, so the
 # cold restart that brings a server back runs without a prompt.
@@ -1534,6 +1647,8 @@ upgrade_case_begin 'exit 0'
 UPGRADE_LOG="$STATE_DIR/upgrade.log"
 : > "$UPGRADE_LOG"
 UPGRADE_PID="$(sh -c 'sleep 60 >/dev/null 2>&1 & echo $!')"
+read_upgrade_birth || exit 1
+UPGRADE_START_TIME="$UPGRADE_BIRTH"
 printf 'committed %s\n' "$UPGRADE_PID" > "$STATE_DIR/upgrade-status"
 if stop_uncommitted_upgrade_server; then
     upgrade_case_fail "a successor that committed at the last moment was stopped"
@@ -1677,6 +1792,8 @@ upgrade_stop_begin() {
     : > "$UPGRADE_LOG"
     # Not a job of this shell, so its SIGKILL is not announced on stderr.
     UPGRADE_PID="$(sh -c 'sleep 60 >/dev/null 2>&1 & echo $!')"
+    read_upgrade_birth || exit 1
+    UPGRADE_START_TIME="$UPGRADE_BIRTH"
     wait_for_exec "$UPGRADE_PID"
 }
 

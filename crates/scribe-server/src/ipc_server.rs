@@ -552,10 +552,6 @@ pub struct WindowShare {
     /// owning machine started or was left alone in, and once it quits Scribe,
     /// which ends every share. A takeover never makes it true. See [`WindowShare::outlives_owner`].
     started_by_remote: bool,
-    /// Sessions of the window whose close has begun. They stay filed under it
-    /// until they are torn down, and must not be counted as open meanwhile.
-    /// Pruned by [`put_remotes_out`], its one user.
-    closing: HashSet<SessionId>,
 }
 
 impl WindowShare {
@@ -586,7 +582,6 @@ impl WindowShare {
             control_acquisition,
             participant_limit,
             started_by_remote,
-            closing: HashSet::new(),
         }
     }
 
@@ -1036,12 +1031,9 @@ struct PtyReaderState {
     /// cached decision is one user's, and is reused only for a request that
     /// would go to that same connection ([`reusable_clipboard_decision`]).
     clipboard_decided_by: std::sync::Weak<ClientSink>,
-    /// Pending OSC 52 read requests awaiting the client's
-    /// `ClipboardBridgeReadReply`, keyed by the `PromptId` echoed in the
-    /// bridge request. Each entry holds the formatter alacritty handed us
-    /// so we can rebuild the OSC 52 reply once the host clipboard text
-    /// arrives.
-    pending_clipboard_reads: HashMap<scribe_common::protocol::PromptId, PendingClipboardRead>,
+    /// Bridge reads in program order, all for the same connection. OSC 52
+    /// carries no request id back to the program.
+    pending_clipboard_reads: VecDeque<PendingClipboardRead>,
     /// Most-recently emitted prompt that has yet to be acknowledged.
     /// Stores both the deferred op so the response handler can replay the
     /// PTY-side reply (writes: forward bridge; reads: forward bridge or
@@ -1349,20 +1341,16 @@ impl LiveSession {
         }
     }
 
+    pub(crate) fn record_attach_cells(&mut self, size: TerminalSize) {
+        self.meta.cell_width = size.cell_width;
+        self.meta.cell_height = size.cell_height;
+    }
+
     pub fn prepare_attach_data(
-        &mut self,
+        &self,
         session_id: SessionId,
         target_dims: Option<TerminalSize>,
     ) -> AttachSessionData {
-        // Recorded as the latest report only. The grid observer's cell size,
-        // which the reader answers a text-area size query from, is set by
-        // `resize_term` in the step that also sets the PTY's winsize, and an
-        // attach whose size has no grid applies neither.
-        if let Some(size) = target_dims.filter(|size| size.has_pixels()) {
-            self.meta.cell_width = size.cell_width;
-            self.meta.cell_height = size.cell_height;
-        }
-
         AttachSessionData {
             session_id,
             input_authority: Arc::clone(&self.handles.input_authority),
@@ -1434,10 +1422,9 @@ pub enum ClipboardCommand {
     /// to it is resolved as denied, since nobody else is allowed to answer it
     /// and nothing would otherwise end it before the session does.
     AddresseeGone { writer: std::sync::Weak<ClientSink> },
-    /// `device` is no longer trusted. The "always" answers it gave as a
-    /// remote controller are forgotten, so that a device approved again
-    /// later is asked again.
-    DeviceRevoked { device: crate::lan::trust::DeviceId },
+    /// Drop grants even if removing the trust pin failed, but in that case
+    /// the same device can reconnect without approval and keeps its denials.
+    DeviceRevoked { device: crate::lan::trust::DeviceId, pin_removed: bool },
 }
 
 /// State captured when the server emits a `ClipboardPromptRequest` and is
@@ -1453,7 +1440,8 @@ struct PendingClipboardPrompt {
     /// ready to forward to the bridge on Allow.
     write_payload: Option<String>,
     /// `Some` for `op == Read`: the alacritty formatter parked for the
-    /// deferred OSC 52 reply (empty on Deny, host clipboard on Allow).
+    /// deferred OSC 52 reply (empty on Deny, host clipboard on Allow). Taken
+    /// early when a later read had to be answered at once.
     read_formatter: Option<ClipboardReplyFormatter>,
     /// The connection the prompt was sent to, and the only one whose answer
     /// is taken. Weak: a parked prompt must not keep a connection that has
@@ -1462,10 +1450,11 @@ struct PendingClipboardPrompt {
     addressee: std::sync::Weak<ClientSink>,
 }
 
-/// An OSC 52 read forwarded to a client's clipboard bridge and waiting for
-/// its `ClipboardBridgeReadReply`.
+/// Fit a whole prompt burst, including the read that raised the prompt.
+const MAX_BRIDGE_READS: usize = crate::clipboard_state::MAX_PENDING_FOR_PROMPT + 1;
+
 struct PendingClipboardRead {
-    /// Builds the OSC 52 reply once the host clipboard text arrives.
+    request_id: scribe_common::protocol::PromptId,
     formatter: ClipboardReplyFormatter,
     /// The connection the request was sent to, and the only one whose reply
     /// is taken: the text it carries is written to the program as the host's
@@ -1574,6 +1563,8 @@ fn window_may_attach(owner: Option<WindowId>, window_id: WindowId, is_remote: bo
 /// What installing an attaching connection's sink did to a phone's control
 /// of the session.
 pub struct SinkAttach {
+    /// The sharing mode when the sink went in determines who can resize.
+    pub shared: bool,
     /// A phone's lease or petition ended here, so the program's focus state
     /// may have to follow the desktop again.
     pub claim_ended: bool,
@@ -1669,13 +1660,15 @@ impl AttachAuthority {
         &self,
         entry: &AttachSessionData,
         writer: &SharedWriter,
-        additive: bool,
     ) -> Option<SinkAttach> {
         let shares = self.window_shares.read().await;
         let workspaces = self.workspace_manager.read().await;
         if !self.permits(&shares, &workspaces, entry.session_id, writer) {
             return None;
         }
+        // Sharing may have changed during the replay waits. A guest that joined
+        // meanwhile keeps its sink and contributes to the shared grid.
+        let additive = shares.get(&self.window_id)?.mode == scribe_config::SharingMode::FreeForAll;
         let displaced = {
             // Exit claims the gate under this same lock. Either this sink buffers
             // SessionExited or the attach stops before replacing any sink.
@@ -1686,7 +1679,7 @@ impl AttachAuthority {
             sinks.begin_attach(writer, additive)
         };
         if additive {
-            return Some(SinkAttach { claim_ended: false, restore: None });
+            return Some(SinkAttach { shared: true, claim_ended: false, restore: None });
         }
         let adopting = workspaces.window_for_session(entry.session_id).is_none();
         let mut input =
@@ -1696,7 +1689,7 @@ impl AttachAuthority {
             input.revoke();
         }
         let restore = input.take_geometry_restore(std::time::Instant::now());
-        Some(SinkAttach { claim_ended, restore })
+        Some(SinkAttach { shared: false, claim_ended, restore })
     }
 
     /// Finish an attach of sessions no window owned: make each a session of
@@ -1748,7 +1741,7 @@ impl AttachAuthority {
 }
 
 /// Mark `writer`'s connection attached to each of `session_ids`, the last step
-/// of a completed attach or create ([`AttachedSinks::admit`]), if it still may
+/// of a completed attach ([`AttachedSinks::admit`]), if it still may
 /// be ([`AttachAuthority::permits`]). Where it may not, its sink is removed
 /// instead: it was installed while the connection still had the window, and
 /// nothing else is left to take it out.
@@ -1991,32 +1984,20 @@ fn send_remote_disconnect(writer: &SharedWriter, reason: LanRefusal) {
 /// and exits, closing the former gap where successors ran permanently unlocked.
 pub type ServerLock = Option<nix::fcntl::Flock<std::fs::File>>;
 
-fn acquire_server_lock_with(
-    argument: nix::fcntl::FlockArg,
-) -> Result<nix::fcntl::Flock<std::fs::File>, ScribeError> {
-    let lock_path = scribe_common::socket::server_lock_path();
-    let lock_file = std::fs::OpenOptions::new()
+pub(crate) fn open_server_lock() -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(&lock_path)
-        .map_err(|e| ScribeError::Io { source: e })?;
-
-    let lock_file =
-        nix::fcntl::Flock::lock(lock_file, argument).map_err(|(_, _)| ScribeError::IpcError {
-            reason: "another scribe-server is already running (lock held)".into(),
-        })?;
-    Ok(lock_file)
-}
-
-/// Acquire the process-wide server lock after an acknowledged handoff.
-pub fn acquire_server_lock() -> Result<nix::fcntl::Flock<std::fs::File>, ScribeError> {
-    acquire_server_lock_with(nix::fcntl::FlockArg::LockExclusive)
+        .open(scribe_common::socket::server_lock_path())
 }
 
 /// Try to acquire the process-wide server lock without blocking.
 pub fn try_acquire_server_lock() -> Result<nix::fcntl::Flock<std::fs::File>, ScribeError> {
-    acquire_server_lock_with(nix::fcntl::FlockArg::LockExclusiveNonblock)
+    nix::fcntl::Flock::lock(open_server_lock()?, nix::fcntl::FlockArg::LockExclusiveNonblock)
+        .map_err(|(_, _)| ScribeError::IpcError {
+            reason: "another scribe-server is already running (lock held)".into(),
+        })
 }
 
 /// Acquire the server socket with singleton enforcement on a cold start.
@@ -2074,6 +2055,7 @@ pub fn acquire_server_socket(
 /// when the receiver is stopped; the receiver also works with an older
 /// sender that has no rollback code. A late peer must never consume another
 /// attempt's staging socket or rollback link.
+#[derive(Debug)]
 pub(crate) struct SocketTakeover<'a> {
     live: &'a Path,
     staging: PathBuf,
@@ -2124,12 +2106,14 @@ impl<'a> SocketTakeover<'a> {
         Ok(())
     }
 
+    pub(crate) fn still_published(&self) -> std::io::Result<bool> {
+        Ok(self.published == Some(socket_identity(self.live)?))
+    }
+
     pub(crate) fn rollback(mut self) {
         // A legacy peer may publish without taking the receiver lock. Never
         // undo a replacement that has already superseded our listener.
-        if let Some(published) = self.published
-            && socket_identity(self.live).is_ok_and(|live| live != published)
-        {
+        if self.published.is_some() && matches!(self.still_published(), Ok(false)) {
             return;
         }
         // Cancel a rename racing the timeout first. Either its source is
@@ -2422,7 +2406,7 @@ async fn establish_client_window<R>(
     reader: &mut R,
     conn: ConnState<'_>,
     controller: &ControllerIdentity,
-    mut sever_rx: Option<&mut tokio::sync::oneshot::Receiver<()>>,
+    mut sever_rx: Option<&mut remote::SeverReceiver>,
     mut local: Option<&mut LocalSlot>,
 ) -> Option<WindowId>
 where
@@ -2941,14 +2925,13 @@ async fn handle_transient_list_trusted_devices(server: &IpcServerState, writer: 
 /// construction.
 async fn handle_transient_revoke_trusted_device(server: &IpcServerState, device_id: String) {
     info!("transient client requested to revoke a trusted device");
-    let revoked = crate::lan::trust::decode_device_id_hex(&device_id);
-    server.remote_control.revoke_trusted_device(device_id).await;
-    // What it answered "always" to goes with its trust. Its connections are
-    // severed and it cannot control anything until it is approved again;
-    // approved again, it is asked again.
-    let Some(device) = revoked else { return };
+    let Some((device, pin_removed)) = server.remote_control.revoke_trusted_device(device_id).await
+    else {
+        return;
+    };
     for session in server.live_sessions.read().await.values() {
-        drop(session.clipboard_command_tx.send(ClipboardCommand::DeviceRevoked { device }));
+        let cmd = ClipboardCommand::DeviceRevoked { device, pin_removed };
+        drop(session.clipboard_command_tx.send(cmd));
     }
 }
 
@@ -3818,7 +3801,7 @@ fn share_connection_may_manage(share: &WindowShare, writer: &SharedWriter) -> bo
 
 /// Await a connection's sever signal, or never resolve when there is none (local
 /// connections). Lets the shared read paths `select!` on severing uniformly.
-async fn await_sever(sever_rx: Option<&mut tokio::sync::oneshot::Receiver<()>>) {
+async fn await_sever(sever_rx: Option<&mut remote::SeverReceiver>) {
     match sever_rx {
         Some(rx) => drop(rx.await),
         None => std::future::pending::<()>().await,
@@ -3840,7 +3823,7 @@ async fn run_client_message_loop<R>(
     reader: &mut R,
     window_id: WindowId,
     conn: ConnState<'_>,
-    mut sever_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    mut sever_rx: Option<remote::SeverReceiver>,
 ) -> LoopExit
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -3867,7 +3850,7 @@ async fn serve_client_frames<'a, R>(
     reader: &mut R,
     window_id: WindowId,
     conn: ConnState<'a>,
-    sever_rx: &mut Option<tokio::sync::oneshot::Receiver<()>>,
+    sever_rx: &mut Option<remote::SeverReceiver>,
     inputs: &mut input_lanes::Pending<'a>,
 ) -> LoopExit
 where
@@ -4562,8 +4545,8 @@ fn reclone_clipboard_command(cmd: &ClipboardCommand) -> ClipboardCommand {
         ClipboardCommand::AddresseeGone { writer } => {
             ClipboardCommand::AddresseeGone { writer: std::sync::Weak::clone(writer) }
         }
-        ClipboardCommand::DeviceRevoked { device } => {
-            ClipboardCommand::DeviceRevoked { device: *device }
+        ClipboardCommand::DeviceRevoked { device, pin_removed } => {
+            ClipboardCommand::DeviceRevoked { device: *device, pin_removed: *pin_removed }
         }
     }
 }
@@ -4673,7 +4656,7 @@ async fn dispatch_session_message(msg: ClientMessage, context: &mut ClientDispat
             // Nothing more here. An accepted close unmaps the session itself,
             // with everything else it tears down; a refused one must leave
             // the session where it is, in its window.
-            handle_close_session(session_id, context.server, context.writer).await;
+            handle_close_session(session_id, context).await;
         }
         ClientMessage::Resize { session_id, size } => {
             handle_resize_message(session_id, size, context).await;
@@ -4718,8 +4701,7 @@ async fn dispatch_workspace_message(msg: ClientMessage, context: &mut ClientDisp
         }
         ClientMessage::ListSessions => {
             handle_list_sessions(
-                &context.server.live_sessions,
-                &context.server.workspace_manager,
+                context.server,
                 context.writer,
                 context.window_id,
                 context.is_remote,
@@ -5261,9 +5243,9 @@ pub async fn set_focused_issue(
         session.env_window_id
     };
 
-    let recipient = focused_issue_recipient(window_id, window_shares).await;
-    if let Some(writer) = recipient {
-        send_message(&writer, &ServerMessage::IssueFocused { session_id, issue_id }).await;
+    let shares = window_shares.read().await;
+    if let Some(writer) = shares.get(&window_id).and_then(focused_issue_recipient) {
+        writer.send(&ServerMessage::IssueFocused { session_id, issue_id });
     }
 }
 
@@ -5272,15 +5254,9 @@ pub async fn set_focused_issue(
 /// Deliberately selects the registered local owner rather than a session sink:
 /// a session can temporarily have multiple sinks during sharing, but Flow's
 /// liveness contract is local-only and unshared.
-async fn focused_issue_recipient(
-    window_id: WindowId,
-    window_shares: &WindowShares,
-) -> Option<SharedWriter> {
-    let shares = window_shares.read().await;
-    let share = shares.get(&window_id)?;
+fn focused_issue_recipient(share: &WindowShare) -> Option<&SharedWriter> {
     let local = share.local_participant()?;
-    beads_detail_connection_available(Some(share), &local.writer, false)
-        .then(|| Arc::clone(&local.writer))
+    beads_detail_connection_available(Some(share), &local.writer, false).then_some(&local.writer)
 }
 
 struct BeadsDetailRequest<'a> {
@@ -5720,14 +5696,7 @@ async fn finalize_workspace_transfer(
     // mixed-version viewers degrade gracefully: the moved sessions leave
     // their session list and the collapsed source tree replaces the old one.
     for (writer, is_remote) in &viewers {
-        handle_list_sessions(
-            &server.live_sessions,
-            &server.workspace_manager,
-            writer,
-            source_window,
-            *is_remote,
-        )
-        .await;
+        handle_list_sessions(server, writer, source_window, *is_remote).await;
     }
 
     // Re-announce in-flight agent activity leases; the forwarder resolves
@@ -6427,27 +6396,13 @@ async fn finalize_workspace_move(
     } else {
         ci_replay::refresh_window(server, source_window).await;
         for (writer, is_remote) in &source_viewers {
-            handle_list_sessions(
-                &server.live_sessions,
-                &server.workspace_manager,
-                writer,
-                source_window,
-                *is_remote,
-            )
-            .await;
+            handle_list_sessions(server, writer, source_window, *is_remote).await;
         }
     }
     if !same_window {
         ci_replay::refresh_window(server, target_window_id).await;
         for (writer, is_remote) in &target_viewers {
-            handle_list_sessions(
-                &server.live_sessions,
-                &server.workspace_manager,
-                writer,
-                target_window_id,
-                *is_remote,
-            )
-            .await;
+            handle_list_sessions(server, writer, target_window_id, *is_remote).await;
         }
     }
 
@@ -6546,12 +6501,22 @@ async fn handle_list_releases_msg(context: &mut ClientDispatchContext<'_>) {
     send_message(context.writer, &ServerMessage::ReleaseList { state }).await;
 }
 
-async fn announce_created_session(
-    context: &ClientDispatchContext<'_>,
+struct Creator<'a> {
+    writer: &'a SharedWriter,
+    split_direction: Option<scribe_common::protocol::LayoutDirection>,
+    resume_requested: bool,
+    seeded: bool,
+}
+
+/// Called under the registry locks before either the reader or the exit watcher starts.
+fn announce_created_session(
+    creator: &Creator<'_>,
     session_id: SessionId,
-    workspace_id: WorkspaceId,
-    session: &crate::session_manager::ManagedSession,
+    session: &LiveSession,
+    wm: &mut WorkspaceManager,
 ) {
+    let writer = creator.writer;
+    let workspace_id = session.workspace_id;
     let created = ServerMessage::SessionCreated {
         session_id,
         workspace_id,
@@ -6561,15 +6526,13 @@ async fn announce_created_session(
         // request's echo: only this genuine create answer carries one.
         create_launch_id: session.env_envelope_id.clone(),
     };
-    send_message(context.writer, &created).await;
-    let info = {
-        let mut wm = context.server.workspace_manager.write().await;
-        if let Some(cwd) = &session.meta.cwd {
-            wm.on_cwd_changed(session_id, cwd);
-        }
+    writer.send(&created);
+    if let Some(cwd) = &session.meta.cwd {
+        wm.on_cwd_changed(session_id, cwd);
+    }
+    if let Some((name, accent_color, split_direction, project_root)) =
         wm.workspace_info(workspace_id)
-    };
-    if let Some((name, accent_color, split_direction, project_root)) = info {
+    {
         let message = ServerMessage::WorkspaceInfo {
             workspace_id,
             name,
@@ -6577,29 +6540,17 @@ async fn announce_created_session(
             split_direction,
             project_root,
         };
-        send_message(context.writer, &message).await;
+        writer.send(&message);
     }
     if let Some(cwd) = &session.meta.cwd {
-        send_message(context.writer, &ServerMessage::CwdChanged { session_id, cwd: cwd.clone() })
-            .await;
-        ci_replay::refresh_window(context.server, context.window_id).await;
+        writer.send(&ServerMessage::CwdChanged { session_id, cwd: cwd.clone() });
     }
-}
-
-/// Tell the creator when the resume command it replayed (`requested`) was
-/// not run.
-///
-/// The pane is then a plain shell. Without this the client would keep the
-/// record and ask again on every restart.
-fn report_resume_not_run(
-    writer: &SharedWriter,
-    requested: bool,
-    session_id: SessionId,
-    session: &ManagedSession,
-) {
-    if requested && session.program_resume.current().is_none() {
-        let refused = ServerMessage::ResumeProgramChanged { session_id, program: None };
-        try_send_message(writer, &refused);
+    // Stop the client replaying a refused command on every restart.
+    if creator.resume_requested && session.program_resume.current().is_none() {
+        writer.send(&ServerMessage::ResumeProgramChanged { session_id, program: None });
+    }
+    if creator.seeded {
+        writer.mark_session_replay_dirty(session_id);
     }
 }
 
@@ -6611,12 +6562,16 @@ async fn handle_create_session(
     let resume_requested = request.resume_program.is_some();
     retry_config_on_fallback(context.server, context.is_remote).await;
     let request = request.without_remote_resume(context.is_remote);
-    let valid_target = |wm: &WorkspaceManager| {
-        !context.is_remote || wm.accepts_remote_session(context.window_id, request.workspace_id)
-    };
     // Every refusal below names the request it refuses.
     let create_launch_id = request.env_envelope_id.clone();
-    if context.is_remote && !valid_target(&*context.server.workspace_manager.read().await) {
+    if context.is_remote
+        && !context
+            .server
+            .workspace_manager
+            .read()
+            .await
+            .accepts_remote_session(context.window_id, request.workspace_id)
+    {
         let reason = "cannot create a session in another window";
         refuse_create(context.writer, create_launch_id, reason).await;
         return;
@@ -6642,22 +6597,6 @@ async fn handle_create_session(
         }
     };
 
-    // Register session with workspace manager.  When `split_direction` is
-    // `Some` the workspace is auto-created (client just split the window).
-    {
-        let mut wm = context.server.workspace_manager.write().await;
-        // A workspace transfer may have committed while the PTY was starting.
-        if !valid_target(&wm) {
-            drop(wm);
-            drop(context.server.session_manager.take_session(session_id).await);
-            let reason = "workspace moved during session creation";
-            refuse_create(context.writer, create_launch_id, reason).await;
-            return;
-        }
-        wm.add_session(request.workspace_id, session_id, request.split_direction);
-        wm.assign_session_to_window(context.window_id, session_id);
-    }
-
     let Some(mut session) = context.server.session_manager.take_session(session_id).await else {
         refuse_create(context.writer, create_launch_id, "session vanished after creation").await;
         return;
@@ -6666,21 +6605,25 @@ async fn handle_create_session(
     let seeded_recovery = seed_recovered_scrollback(&mut session, context).await;
     let seeded_notice = seed_config_fallback_notice(&mut session, &context.server.config).await;
 
-    announce_created_session(context, session_id, request.workspace_id, &session).await;
-    report_resume_not_run(context.writer, resume_requested, session_id, &session);
+    let creator = Creator {
+        writer: context.writer,
+        split_direction: request.split_direction,
+        resume_requested,
+        seeded: seeded_recovery.is_some() || seeded_notice,
+    };
 
     // Heap-allocated rather than inlined: `start_session` assembles the whole
     // `LiveSession` on its frame, and this call sits inside the long
     // `serve_connection` future, which has to stay under the workspace's
     // future-size budget.
-    Box::pin(start_session(
+    let started = Box::pin(start_session(
         StartSessionIds {
             session: session_id,
             workspace: request.workspace_id,
             window: context.window_id,
         },
         session,
-        Some(context.writer),
+        Some(creator),
         SessionRuntimeContext {
             workspace_manager: &context.server.workspace_manager,
             live_sessions: &context.server.live_sessions,
@@ -6690,30 +6633,50 @@ async fn handle_create_session(
         },
     ))
     .await;
-    // A created session is attached by its initial sink, never by
-    // `AttachSessions`, so this is the only place its creator can claim the
-    // image capability. Without it a client's own bootstrapped shell stays
-    // text-only forever and no application running in it is ever answered.
-    let _ = admit_image_capable_sessions(vec![session_id], Vec::new(), context).await;
-    admit_created_session(context, session_id).await;
-    if seeded_recovery || seeded_notice {
-        // A fresh session streams from byte zero, so the seeded content needs
-        // one full replay to reach the client; the drain task sends it after
-        // the queued `SessionCreated`, and live output follows it in order.
-        context.writer.mark_session_replay_dirty(session_id);
-        info!(%session_id, seeded_recovery, seeded_notice, "seeded a new session's terminal");
+    // A takeover can refuse the spawn after it claimed the only copy of the history.
+    if !started && let Some((launch_id, replay)) = seeded_recovery {
+        server
+            .recovered_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(launch_id)
+            .or_insert(replay);
     }
 }
 
-/// Mark the creating connection attached to the session it just started, if
-/// it still has the window ([`admit_attached_sessions`]). Starting a PTY takes
-/// long enough for the creator to be displaced or removed from its share in
-/// the meantime; its initial sink is then removed rather than admitted, and
-/// the session stays with the window for whoever holds it now.
-async fn admit_created_session(context: &ClientDispatchContext<'_>, session_id: SessionId) {
-    let authority = AttachAuthority::of(context);
-    let live_sessions = &context.server.live_sessions;
-    admit_attached_sessions(&authority, live_sessions, [session_id], context.writer).await;
+/// A create has no attach replay. Verify ownership before sending any metadata
+/// or installing a live sink.
+fn admit_created_session(
+    creator: &Creator<'_>,
+    ids: StartSessionIds,
+    session: &LiveSession,
+    shares: &HashMap<WindowId, WindowShare>,
+    wm: &mut WorkspaceManager,
+) -> bool {
+    let writer = creator.writer;
+    let Some(share) = shares.get(&ids.window) else { return false };
+    let Some(participant) = share.participant_for_writer(writer) else { return false };
+    if !share_connection_is_attached(share, writer) {
+        return false;
+    }
+    if participant.transport == ParticipantTransport::Remote
+        && !wm.accepts_remote_session(ids.window, ids.workspace)
+    {
+        writer.send(&ServerMessage::Error {
+            message: "workspace moved during session creation".into(),
+            create_launch_id: session.env_envelope_id.clone(),
+        });
+        return false;
+    }
+    wm.add_session(ids.workspace, ids.session, creator.split_direction);
+    wm.assign_session_to_window(ids.window, ids.session);
+    lock_image_sharing(&session.handles.image_sharing).latch(writer.queue().image_capabilities());
+    let mut sinks = lock_sinks(&session.handles.client_writer);
+    sinks.set_sole(Arc::clone(writer));
+    sinks.admit(writer);
+    drop(sinks);
+    announce_created_session(creator, ids.session, session, wm);
+    true
 }
 
 /// While the server is on the config fallback, look at the file again before
@@ -6804,17 +6767,12 @@ async fn seed_config_fallback_notice(
 async fn seed_recovered_scrollback(
     session: &mut crate::session_manager::ManagedSession,
     context: &ClientDispatchContext<'_>,
-) -> bool {
-    let recovered = session
-        .env_envelope_id
-        .as_deref()
-        .and_then(|launch_id| context.server.recovered_sessions.lock().ok()?.remove(launch_id));
-    match recovered {
-        Some(replay) => {
-            inject_recovered_replay(&session.term, &mut session.ansi_processor, &replay).await
-        }
-        None => false,
-    }
+) -> Option<(String, scribe_common::screen_replay::SessionReplay)> {
+    let launch_id = session.env_envelope_id.as_deref()?;
+    let recovered = context.server.recovered_sessions.lock().ok()?.remove_entry(launch_id)?;
+    inject_recovered_replay(&session.term, &mut session.ansi_processor, &recovered.1)
+        .await
+        .then_some(recovered)
 }
 
 /// Everything appended after recovered scrollback so the dead session's
@@ -6868,40 +6826,13 @@ pub async fn inject_recovered_replay(
     true
 }
 
-/// Split a `ManagedSession`, register in the live registry, and start
-/// the PTY reader task. When `writer` is `None` the session starts in
-/// detached mode (PTY reader runs but output is silently discarded until
-/// a client attaches).
-///
-/// The registry insert is performed synchronously (before the PTY reader
-/// task is spawned) to eliminate the race where `CloseSession` could arrive
-/// before the session is visible in the registry.
-/// Build a session's initial attached-sink set from the optional attaching client
-/// (feature 015 T007). One sink is byte-identical to the pre-015 `Some(writer)`
-/// slot; empty means the session starts detached.
-///
-/// The initial sink starts `Live`: a freshly created session has no history to
-/// replay, so there is no snapshot for its output to race.
-fn initial_client_writer(writer: Option<&SharedWriter>) -> ClientWriter {
-    let mut sinks = AttachedSinks::default();
-    if let Some(writer) = writer {
-        sinks.set_sole(Arc::clone(writer));
-    }
-    Arc::new(std::sync::Mutex::new(sinks))
-}
-
-/// A fresh session's image capability: `text-only-unlatched` under the current
-/// master switch, until the first capable viewer latches it.
-fn new_session_image_sharing() -> SharedImageSharing {
-    Arc::new(std::sync::Mutex::new(SessionImageSharing::new(images_master_enabled())))
-}
-
+/// Register before starting the reader. Restored sessions start detached.
 async fn start_session(
     ids: StartSessionIds,
     session: ManagedSession,
-    initial_writer: Option<&SharedWriter>,
+    creator: Option<Creator<'_>>,
     runtime: SessionRuntimeContext<'_>,
-) {
+) -> bool {
     let StartSessionIds { session: session_id, workspace: workspace_id, window: window_id } = ids;
     crate::state_dump::mark_dirty();
     // Exhaustive on purpose: a field added to `ManagedSession` must be placed
@@ -6918,9 +6849,10 @@ async fn start_session(
         meta.cell_width,
         meta.cell_height,
         image_state.as_deref(),
+        images_master_enabled(),
     );
-    let handles = SessionHandles::new(pty_write, resize_fd, term, image_seam, initial_writer)
-        .seeded_from(&defaults);
+    let handles =
+        SessionHandles::new(pty_write, resize_fd, term, image_seam).seeded_from(&defaults);
     let (clipboard_command_tx, clipboard_command_rx) = new_clipboard_command_channel();
     let live = LiveSession {
         handles: handles.clone(),
@@ -6939,7 +6871,10 @@ async fn start_session(
         program_resume,
         _slot: slot,
     };
-    let ai_provider = register_session(&runtime, session_id, child_pidfd, child_pid, live).await;
+    let ai_provider = live.meta.effective_ai_provider();
+    if !register_session(&runtime, ids, child_pidfd, live, creator).await {
+        return false;
+    }
     let defaults =
         converge_on_current_defaults(runtime.session_manager, &handles, (defaults_epoch, defaults))
             .await;
@@ -6958,29 +6893,40 @@ async fn start_session(
         },
         runtime,
     );
+    true
 }
 
 /// Insert the registry entry and arm the child-exit watcher.
 ///
-/// Returns the effective AI provider for the reader. The exit handles are
-/// cloned before the insert because the watcher
-/// outlives the registry entry and has to finalize the session after it is
-/// gone.
+/// An accepted create files its workspace, admits the creator and becomes
+/// visible in the same transaction. An abandoned spawn drops its PTY guard.
 async fn register_session(
     runtime: &SessionRuntimeContext<'_>,
-    session_id: SessionId,
+    ids: StartSessionIds,
     child_pidfd: Option<OwnedFd>,
-    child_pid: u32,
     live: LiveSession,
-) -> Option<AiProvider> {
-    let ai_provider = live.meta.effective_ai_provider();
+    creator: Option<Creator<'_>>,
+) -> bool {
+    let child_pid = live.child_pid;
     let exit_handles = live.exit_handles();
-    if let Some(cwd) = live.meta.cwd.as_deref() {
-        observe_git_repository(runtime.git_ref_watcher, cwd);
+    {
+        let mut sessions = runtime.live_sessions.write().await;
+        // Keep the admission guards through insertion. No await after publication.
+        let (shares, mut wm);
+        if let Some(creator) = creator {
+            shares = runtime.window_shares.read().await;
+            wm = runtime.workspace_manager.write().await;
+            if !admit_created_session(&creator, ids, &live, &shares, &mut wm) {
+                return false;
+            }
+        }
+        let entry = sessions.entry(ids.session).insert_entry(live);
+        if let Some(cwd) = entry.get().meta.cwd.as_deref() {
+            observe_git_repository(runtime.git_ref_watcher, cwd);
+        }
     }
-    runtime.live_sessions.write().await.insert(session_id, live);
-    spawn_child_exit_watcher(child_pidfd, child_pid, session_id, exit_handles, runtime);
-    ai_provider
+    spawn_child_exit_watcher(child_pidfd, child_pid, ids.session, exit_handles, runtime);
+    true
 }
 
 /// Bring a session that has just entered the registry onto the config in
@@ -7043,12 +6989,14 @@ fn new_session_image_seam(
     cell_width: u16,
     cell_height: u16,
     image_state: Option<&crate::terminal_image_handoff::SessionImageHandoff>,
-) -> (SessionImageState, TerminalGridObserverHandle) {
+    master_enabled: bool,
+) -> (SessionImageState, TerminalGridObserverHandle, SharedImageSharing) {
     let mut terminal_images = PtyTerminalImageState::new(TerminalImageProcessPolicy::v1());
     let observer = terminal_images.grid_observer();
     observer.set_cell_size(cell_width, cell_height);
-    stage_restored_image_state(session_id, &mut terminal_images, image_state);
-    (Arc::new(Mutex::new(terminal_images)), observer)
+    let sharing =
+        stage_restored_image_state(session_id, &mut terminal_images, image_state, master_enabled);
+    (Arc::new(Mutex::new(terminal_images)), observer, Arc::new(std::sync::Mutex::new(sharing)))
 }
 
 /// Install a predecessor's committed image state before this session's reader
@@ -7062,13 +7010,21 @@ fn stage_restored_image_state(
     session_id: SessionId,
     terminal_images: &mut PtyTerminalImageState,
     image_state: Option<&crate::terminal_image_handoff::SessionImageHandoff>,
-) {
-    let Some(state) = image_state else { return };
-    // The successor retains no canonical pixels of its own yet, so the
-    // reassembled bytes are dropped here exactly as the live publication path
-    // drops them; the definitions and placements they back are what the
-    // restore installs.
-    match terminal_images.restore_handoff(state, &mut |_, _| {}) {
+    master_enabled: bool,
+) -> SessionImageSharing {
+    let mut sharing = SessionImageSharing::new(master_enabled);
+    let Some(state) = image_state else { return sharing };
+    // The application negotiated this, so it survives a scene refused below.
+    if let Some(latched) = state.latched {
+        sharing.latch(latched);
+    }
+    let result = if master_enabled {
+        terminal_images.restore_handoff(state, &mut |_, _| {})
+    } else {
+        // Consume a split APC/DCS as one string without restoring image resources.
+        terminal_images.restore_framing_only(state)
+    };
+    match result {
         Ok(()) => {
             let restored = terminal_images.state();
             info!(
@@ -7086,6 +7042,7 @@ fn stage_restored_image_state(
             "handoff image state refused; the session starts with no images"
         ),
     }
+    sharing
 }
 
 /// Assemble the reader task's state and start it, retaining its `JoinHandle`
@@ -7118,7 +7075,7 @@ fn spawn_pty_reader(inputs: PtyReaderInputs, runtime: SessionRuntimeContext<'_>)
         window_shares: Arc::clone(runtime.window_shares),
         clipboard_burst: ClipboardBurstState::new(inputs.clipboard_policy),
         clipboard_decided_by: std::sync::Weak::new(),
-        pending_clipboard_reads: HashMap::new(),
+        pending_clipboard_reads: VecDeque::new(),
         pending_clipboard_prompt: None,
         clipboard_command_rx: inputs.clipboard_command_rx,
         osc_events: Vec::new(),
@@ -7586,82 +7543,29 @@ fn signal_if_handoff_session(session_id: SessionId, session: &LiveSession) {
 /// user typed `exit` (or because the shell crashed) is still eligible for
 /// cold-restart restore, so the envelope must remain on disk until the user
 /// explicitly issues a `CloseSession`.
-async fn handle_close_session(
-    session_id: SessionId,
-    server: &IpcServerState,
-    writer: &SharedWriter,
-) {
+async fn handle_close_session(session_id: SessionId, context: &ClientDispatchContext<'_>) {
+    let Some(mut closed) = take_for_close(context, Some(session_id)).await else { return };
+    let Some((_, mut session)) = closed.sessions.pop() else { return };
+    let server = context.server;
     let IpcServerState { workspace_manager, live_sessions, window_shares, .. } = server;
-    if !session_attached(live_sessions, session_id, writer).await {
-        tracing::warn!(%session_id, "client sent CloseSession for unattached session");
-        return;
-    }
-
-    // Closing a window's last session closes the window: its client asks for
-    // that as soon as the exit reaches it, too late to tell anyone else.
-    let from = workspace_manager.read().await.window_for_session(session_id);
-    if let Some(from) = from {
-        put_remotes_out(server, from, writer, Some(session_id)).await;
-    }
-
-    // Clear the ephemeral agent binding while the session remains in the
-    // registry, so its local owner receives the clear before SessionExited.
-    set_focused_issue(session_id, None, live_sessions, window_shares).await;
-
-    // Step 1 — take: the registry write guard covers the removal and nothing
-    // else, and holds across no `.await`.
-    let mut removed = live_sessions.write().await.remove(&session_id);
-    // Step 2 — released. Nothing below reacquires it, and the workspace guard
-    // is only taken once this one is gone.
-    //
-    // Forget the env-store state now that hook ingress can no longer find the
-    // session. Dropping the persist scheduler here, well ahead of the envelope
-    // delete below, is what keeps an armed debounce from writing the envelope
-    // back after that delete.
     server.env_store.forget_session(session_id).await;
-    // Capture envelope coordinates before the session value is dropped so
-    // we can fire the delete after SIGHUP cleanup. Cloned (rather than
-    // moved) to keep the existing `drop(removed)` ordering.
-    let envelope_coords = removed
-        .as_ref()
-        .and_then(|s| s.env_envelope_id.as_ref().map(|id| (s.env_window_id, id.clone())));
-    // Cloned for the same reason: the funnel runs after the session value is
-    // gone, and it is the only place allowed to emit `SessionExited`.
-    let exit_handles = removed.as_ref().map(LiveSession::exit_handles);
-    if let Some(session) = &removed {
-        signal_if_handoff_session(session_id, session);
-    }
-    let pty = removed.as_mut().and_then(LiveSession::take_pty);
-    drop(removed);
+    let envelope_coords = session.env_envelope_id.take().map(|id| (session.env_window_id, id));
+    let handles = session.exit_handles();
+    signal_if_handoff_session(session_id, &session);
+    let pty = session.take_pty();
+    drop(session);
 
-    // Step 3 — cancel, tear down, join. Cancellation is what actually stops a
-    // reader whose child ignored SIGHUP; the SIGHUP + `waitpid` behind
-    // `teardown` go to the blocking pool so the worker running this close is
-    // never parked behind the child.
-    if let Some(handles) = &exit_handles {
-        handles.exit_gate.cancel();
-    }
+    // Cancellation stops even a reader whose child ignores SIGHUP.
+    handles.exit_gate.cancel();
     if let Some(pty) = pty {
         pty.teardown();
     }
-    let (window, renamed) = {
-        // Second guard of the documented pair, taken only after the first is
-        // gone and released before the join below.
-        let mut wm = workspace_manager.write().await;
-        let window = wm.window_for_session(session_id);
-        let renamed = wm.remove_session(session_id);
-        wm.remove_session_from_window(session_id);
-        (window, renamed)
-    };
-    if let Some(window) = window {
-        if let Some(message) = renamed {
-            publish_workspace_names(window_shares, workspace_manager, window, vec![message]).await;
-        }
-        ci_replay::refresh(workspace_manager, window_shares, window).await;
+    if let Some(message) = closed.renamed {
+        publish_workspace_names(window_shares, workspace_manager, context.window_id, vec![message])
+            .await;
     }
-    if let Some(handles) = &exit_handles {
-        join_reader_bounded(session_id, &handles.exit_gate, join_deadline()).await;
-    }
+    ci_replay::refresh_window(server, context.window_id).await;
+    join_reader_bounded(session_id, &handles.exit_gate, join_deadline()).await;
 
     // Best-effort envelope + DEK delete. `delete_envelope` is idempotent
     // and swallows `NotFound`, so it's safe to call when the feature was
@@ -7689,65 +7593,104 @@ async fn handle_close_session(
     // cannot get there. It is deliberately after every teardown step, because
     // `SessionExited` goes out on the session's sinks and can park behind a
     // stalled participant — the close itself must not wait on that.
-    if let Some(handles) = exit_handles {
-        finalize_session_exit(
-            &handles.exit_gate,
-            SessionExitContext {
-                session_id,
-                client_writer: &handles.client_writer,
-                live_sessions,
-                window_shares,
-                workspace_manager,
-            },
-            ChildExit::UNKNOWN,
-        )
-        .await;
-    }
+    finalize_session_exit(
+        &handles.exit_gate,
+        SessionExitContext {
+            session_id,
+            client_writer: &handles.client_writer,
+            live_sessions,
+            window_shares,
+            workspace_manager,
+        },
+        ChildExit::UNKNOWN,
+    )
+    .await;
 }
 
-/// Put every remote desktop but `closer` out of `window_id`, which `closer` is
-/// closing, and tell each that it was closed.
-///
-/// Before the window's sessions end, not after. A remote used to be sent one
-/// `SessionExited` per session and nothing else, and a remote window closes
-/// itself when its last session exits, so it vanished without a word. It is
-/// also only while they are registered that the sessions' sinks are taken out.
-///
-/// With `last`, `closer` is closing that session, which closes the window only
-/// if it is the last one. That is asked under the share lock the remotes are
-/// taken out under, so a session filed while this waited keeps them in, and two
-/// connections closing the last two at once cannot each see the other's as
-/// open. Not seen: a session still being created, which is filed only once it
-/// runs, and one whose shell is exiting by itself at that moment.
-async fn put_remotes_out(
-    server: &IpcServerState,
-    window_id: WindowId,
-    closer: &SharedWriter,
-    last: Option<SessionId>,
-) {
-    let out: Vec<_> = {
-        let mut shares = server.window_shares.write().await;
-        let Some(share) = shares.get_mut(&window_id) else { return };
-        if let Some(last) = last {
-            let filed = server.workspace_manager.read().await.sessions_for_window(window_id);
-            share.closing.insert(last);
-            share.closing.retain(|closing| filed.contains(closing));
-            if !filed.iter().all(|session| share.closing.contains(session)) {
-                return;
+struct ClosedSessions {
+    sessions: Vec<(SessionId, LiveSession)>,
+    renamed: Option<ServerMessage>,
+}
+
+/// A takeover or transfer can win while dispatch is waiting. Authorize and
+/// remove under the same guards, in the order used by workspace moves.
+async fn take_for_close(
+    context: &ClientDispatchContext<'_>,
+    one: Option<SessionId>,
+) -> Option<ClosedSessions> {
+    let (server, window, writer) = (context.server, context.window_id, context.writer);
+    let mut sessions = server.live_sessions.write().await;
+    let mut shares = server.window_shares.write().await;
+    let share = shares.get_mut(&window)?;
+    let mut wm = server.workspace_manager.write().await;
+    let ids = if let Some(session_id) = one {
+        if !share_connection_may_type(share, writer, &ClientMessage::CloseSession { session_id })
+            || wm.window_for_session(session_id) != Some(window)
+            || !sessions.get(&session_id)?.is_attached(writer)
+        {
+            return None;
+        }
+        vec![session_id]
+    } else {
+        if !share_connection_may_manage(share, writer) {
+            return None;
+        }
+        wm.sessions_for_window(window)
+    };
+    let mut closed = ClosedSessions { sessions: Vec::with_capacity(ids.len()), renamed: None };
+    for id in ids {
+        closed.renamed = wm.remove_session(id);
+        if one.is_some() {
+            wm.remove_session_from_window(id);
+        }
+        if let Some(session) = sessions.remove(&id) {
+            if session.focused_issue.is_some()
+                && let Some(owner) = focused_issue_recipient(share)
+            {
+                owner.send(&ServerMessage::IssueFocused { session_id: id, issue_id: None });
+            }
+            // End queued input now, but keep the sinks owed an exit notification.
+            lock_sinks(&session.handles.client_writer).revoke_all();
+            closed.sessions.push((id, session));
+        }
+    }
+    if one.is_none() {
+        wm.remove_window(window);
+    } else if !wm.sessions_for_window(window).is_empty() {
+        return Some(closed);
+    }
+    // The last close tells guests why they lost the window instead of sending
+    // an exit for each tab. They must be detached before the readers stop.
+    let out: Vec<_> = share
+        .participants
+        .extract_if(|_, p| {
+            p.transport == ParticipantTransport::Remote && !Arc::ptr_eq(&p.writer, writer)
+        })
+        .map(|(_, p)| p.writer)
+        .collect();
+    if one.is_none() {
+        // Retire the other local views too. Their creates may still be waiting
+        // to register, and must not recreate a window we are about to sweep.
+        for participant in share.participants.values() {
+            if !Arc::ptr_eq(&participant.writer, writer) {
+                participant.writer.send(&ServerMessage::WindowClosed { window_id: window });
             }
         }
-        let out = share
-            .participants
-            .extract_if(|_, p| {
-                p.transport == ParticipantTransport::Remote && !Arc::ptr_eq(&p.writer, closer)
-            })
-            .map(|(_, participant)| participant.writer)
-            .collect();
+        shares.remove(&window);
+    } else {
         share.settle_starter();
-        out
-    };
+    }
+    for (id, session) in &closed.sessions {
+        for remote in &out {
+            detach_one_session(session, *id, remote);
+        }
+    }
+    drop(wm);
+    drop(shares);
+    drop(sessions);
     let reason = scribe_common::protocol::ShareEndReason::WindowClosed;
-    end_share_for(server, &out, (window_id, reason), &ControllerIdentity::Local).await;
+    end_share_for(server, &out, (window, reason), &ControllerIdentity::Local).await;
+    Some(closed)
 }
 
 /// Close a window: destroy every session it owns and remove the window from
@@ -7771,42 +7714,12 @@ async fn handle_close_window(window_id: WindowId, context: &ClientDispatchContex
         return;
     }
 
-    // The workspace read guard is a statement temporary: it is gone before the
-    // registry guard below, so this never inverts the documented lock order.
-    let session_ids = context.server.workspace_manager.read().await.sessions_for_window(window_id);
-    info!(%window_id, count = session_ids.len(), "closing window — destroying sessions");
-
-    put_remotes_out(context.server, window_id, context.writer, None).await;
-
-    // Session removal below drops the registry field, but emitting the clear
-    // first prevents an attached owner from holding a stale live-agent halo.
-    for &session_id in &session_ids {
-        set_focused_issue(
-            session_id,
-            None,
-            &context.server.live_sessions,
-            &context.server.window_shares,
-        )
-        .await;
-    }
-
-    // Step 1 — take: one registry write guard, holding nothing but the
-    // removals. The session values leave with it so the per-session work below
-    // (which includes the procfs identity read) runs with the global registry
-    // free, and so no `.await` can land inside the critical section.
-    let mut removed = Vec::with_capacity(session_ids.len());
-    {
-        let mut sessions = context.server.live_sessions.write().await;
-        removed.extend(
-            session_ids
-                .iter()
-                .filter_map(|&sid| sessions.remove(&sid).map(|session| (sid, session))),
-        );
-    }
-    // Forget each session's env-store state before the envelope sweep below,
-    // so no armed persist debounce can write an envelope back after it.
-    for &sid in &session_ids {
-        context.server.env_store.forget_session(sid).await;
+    let Some(ClosedSessions { sessions: removed, .. }) = take_for_close(context, None).await else {
+        return;
+    };
+    info!(%window_id, count = removed.len(), "closing window");
+    for (sid, _) in &removed {
+        context.server.env_store.forget_session(*sid).await;
     }
     // And the sessions of this window that ended on their own a moment ago:
     // one may still be writing an envelope the sweep below deletes.
@@ -7822,26 +7735,12 @@ async fn handle_close_window(window_id: WindowId, context: &ClientDispatchContex
         signal_if_handoff_session(sid, &session);
         ptys.extend(session.take_pty());
     }
-    // End this connection's attachment to each before any is cancelled, so
-    // input it still has queued for one is dropped rather than written to a
-    // session on its way out. The sinks stay: each is owed its `SessionExited`.
-    for (_, handles) in &exit_handles {
-        lock_sinks(&handles.client_writer).revoke(context.writer);
-    }
     // Only now do we hand the children to the blocking pool, so a
     // SIGHUP-ignoring child can neither hold the global `live_sessions` write
     // lock nor park a Tokio worker.
     for pty in ptys {
         pty.teardown();
     }
-
-    // Remove window and all session→window mappings.
-    let mut wm = context.server.workspace_manager.write().await;
-    for &sid in &session_ids {
-        wm.remove_session(sid);
-    }
-    wm.remove_window(window_id);
-    drop(wm);
 
     // Best-effort envelope sweep for the whole window. Idempotent — a
     // missing per-window dir is treated as success. Failures are logged
@@ -8611,14 +8510,14 @@ fn listed_session_ids(
 }
 
 async fn handle_list_sessions(
-    live_sessions: &LiveSessionRegistry,
-    workspace_manager: &Arc<RwLock<WorkspaceManager>>,
+    server: &IpcServerState,
     writer: &SharedWriter,
     window_id: WindowId,
     is_remote: bool,
 ) {
-    let queue = writer.queue();
+    let IpcServerState { live_sessions, window_shares, workspace_manager, .. } = server;
     let mut sessions = live_sessions.read().await;
+    let mut shares = window_shares.read().await;
     let mut wm = workspace_manager.read().await;
     let mut ids = listed_session_ids(&sessions, &wm, (window_id, is_remote));
     let pending: Vec<_> = ids
@@ -8632,13 +8531,18 @@ async fn handle_list_sessions(
         .collect();
     if !pending.is_empty() {
         drop(wm);
+        drop(shares);
         drop(sessions);
         resolve_pending_git_branches(&pending, live_sessions).await;
         // Membership, selection and CWD may all have changed during the walk.
         // Take one fresh snapshot and use only branches keyed to its CWDs.
         sessions = live_sessions.read().await;
+        shares = window_shares.read().await;
         wm = workspace_manager.read().await;
         ids = listed_session_ids(&sessions, &wm, (window_id, is_remote));
+    }
+    if shares.get(&window_id).and_then(|s| s.participant_for_writer(writer)).is_none() {
+        return;
     }
     let build_info = |sid: SessionId, s: &LiveSession| {
         s.meta.session_info(SessionListing {
@@ -8686,8 +8590,8 @@ async fn handle_list_sessions(
         }
     }
     let workspace_tree = wm.window_tree(window_id).cloned();
-    // Keep both read guards through enqueue so a newer update cannot overtake the list.
-    queue.enqueue(&ServerMessage::SessionList { sessions: infos, workspace_tree, workspaces });
+    // Keep the snapshot and its recipient stable through enqueue.
+    writer.send(&ServerMessage::SessionList { sessions: infos, workspace_tree, workspaces });
 }
 
 /// Snapshot each window's owning-machine participant: the audience for
@@ -8883,16 +8787,22 @@ pub fn spawn_ci_view_sweeper(
             tick.tick().await;
             retire_ci_heads(&workspace_manager, &window_shares, &views, epoch_secs()).await;
             if crate::github_ci::github_ci_enabled() {
-                let cwds: Vec<_> = live_sessions
-                    .read()
-                    .await
-                    .values()
-                    .filter_map(|session| session.meta.cwd.clone())
-                    .collect();
-                let watcher = Arc::clone(&watcher);
-                tokio::task::spawn_blocking(move || watcher.retain_cwds(&cwds));
+                prune_git_watches(Arc::clone(&live_sessions), Arc::clone(&watcher));
             }
         }
+    });
+}
+
+/// Drop, on the blocking pool, the git watches no live session's directory uses.
+fn prune_git_watches(live_sessions: LiveSessionRegistry, watcher: Arc<GitRefWatcherControl>) {
+    tokio::task::spawn_blocking(move || {
+        watcher.retain_cwds(|| {
+            live_sessions
+                .blocking_read()
+                .values()
+                .filter_map(|session| session.meta.cwd.clone())
+                .collect()
+        });
     });
 }
 
@@ -9209,20 +9119,16 @@ async fn handle_attach_sessions(
     dimensions: &[TerminalSize],
     context: &mut ClientDispatchContext<'_>,
 ) {
-    // Feature 015 (T012): authorize the attach and learn whether to add the sink
-    // additively (shared mode, a viewer joins) or replace it (SingleController /
-    // legacy takeover re-point). A denied connection attaches nothing.
-    let Some(mode) =
-        connection_may_attach(&context.server.window_shares, context.window_id, context.writer)
-            .await
-    else {
+    if connection_may_attach(&context.server.window_shares, context.window_id, context.writer)
+        .await
+        .is_none()
+    {
         debug!(
             window_id = %context.window_id,
             "AttachSessions denied: connection may not attach to this window"
         );
         return;
-    };
-    let additive = !matches!(mode, scribe_config::SharingMode::SingleController);
+    }
     let authority = AttachAuthority::of(context);
 
     let (session_ids, dimensions) =
@@ -9237,25 +9143,14 @@ async fn handle_attach_sessions(
         &session_ids,
         &dimensions,
         &context.server.live_sessions,
-        crate::attach_flow::AttachClientContext {
-            writer: context.writer,
-            additive,
-            authority: &authority,
-        },
+        crate::attach_flow::AttachClientContext { writer: context.writer, authority: &authority },
     )
     .await;
-    if additive {
-        for (&id, &size) in session_ids.iter().zip(&dimensions) {
-            if attached.contains(&id) {
-                store_participant_viewport(
-                    context.server,
-                    context.window_id,
-                    context.writer,
-                    id,
-                    size,
-                )
+    // record_viewport_report checks the current mode under the share write guard.
+    for (&id, &size) in session_ids.iter().zip(&dimensions) {
+        if attached.contains(&id) {
+            store_participant_viewport(context.server, context.window_id, context.writer, id, size)
                 .await;
-            }
         }
     }
     admit_attached_sessions(&authority, &context.server.live_sessions, attached, context.writer)
@@ -9633,7 +9528,8 @@ async fn apply_reload_to_sessions(
 /// another. "Restart or re-init required" is the semantic, not a gap.
 ///
 /// On `true → false`: stop every per-session persist timer (via
-/// [`EnvStoreState::drop_scheduler`]) and best-effort delete every
+/// [`EnvStoreState::drop_scheduler`]), those of sessions that have just ended
+/// included, and best-effort delete every
 /// envelope under `restore/env/<window_id>/` for every distinct
 /// `env_window_id` in the live-session registry (via
 /// [`env_store::store::delete_window_envelopes`]). Failures are logged at
@@ -9658,18 +9554,14 @@ async fn apply_env_persistence_transition(
     }
 
     if old_enabled && !new_enabled {
-        // Disable transition: stop schedulers across all sessions and
-        // best-effort delete every envelope under each distinct
-        // `env_window_id`. Snapshot session_ids + window_ids under the
-        // read lock, then drop the lock before doing any async work that
-        // could await for a non-trivial time.
-        let (session_ids, window_ids): (Vec<SessionId>, HashSet<WindowId>) = {
-            let sessions = live_sessions.read().await;
-            let ids: Vec<SessionId> = sessions.keys().copied().collect();
-            let wids: HashSet<WindowId> =
-                sessions.values().map(|live| live.env_window_id).collect();
-            (ids, wids)
-        };
+        let _transition = env_store.persistence_transition().await;
+        // Ask the env store, not the live registry: a session that has just
+        // ended may still have a persist armed, which would wait for this
+        // transition and save right after the wipe.
+        let session_ids = env_store.tracked_sessions().await;
+        // Released before the deletes, which can take a while.
+        let window_ids: HashSet<WindowId> =
+            live_sessions.read().await.values().map(|live| live.env_window_id).collect();
 
         for sid in &session_ids {
             env_store.drop_scheduler(*sid).await;
@@ -11067,33 +10959,26 @@ async fn select_pty_read_or_clipboard(
     state: &mut PtyReaderState,
     buf: &mut [u8],
 ) -> Option<ReadResult> {
-    if let Some(deadline) = state.ansi_processor.sync_timeout().sync_timeout() {
-        let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
-        tokio::pin!(sleep);
-        tokio::select! {
-            () = &mut sleep => {
-                flush_pending_sync_update(state).await;
-                None
+    let deadline = state.ansi_processor.sync_timeout().sync_timeout();
+    // An already pending read may wake after the handoff stopped waiting for it.
+    // Pause must win even when bytes are ready. Each read also drains clipboard commands.
+    tokio::select! {
+        biased;
+        () = state.cancel.cancelled() => Some(ReadResult::Cancelled),
+        () = state.pause.requested() => None,
+        () = async {
+            if let Some(deadline) = deadline {
+                tokio::time::sleep_until(deadline.into()).await;
             }
-            () = state.cancel.cancelled() => Some(ReadResult::Cancelled),
-            () = state.pause.requested() => None,
-            () = state.replies.written() => None,
-            result = read_pty_bytes(&mut state.pty_read, buf) => Some(result),
-            cmd = next_clipboard_command(&mut state.clipboard_command_rx) => {
-                handle_clipboard_command(state, cmd).await;
-                None
-            }
+        }, if deadline.is_some() => {
+            flush_pending_sync_update(state).await;
+            None
         }
-    } else {
-        tokio::select! {
-            () = state.cancel.cancelled() => Some(ReadResult::Cancelled),
-            () = state.pause.requested() => None,
-            () = state.replies.written() => None,
-            result = read_pty_bytes(&mut state.pty_read, buf) => Some(result),
-            cmd = next_clipboard_command(&mut state.clipboard_command_rx) => {
-                handle_clipboard_command(state, cmd).await;
-                None
-            }
+        () = state.replies.written() => None,
+        result = read_pty_bytes(&mut state.pty_read, buf) => Some(result),
+        cmd = next_clipboard_command(&mut state.clipboard_command_rx) => {
+            handle_clipboard_command(state, cmd).await;
+            None
         }
     }
 }
@@ -11131,10 +11016,13 @@ async fn handle_clipboard_command(state: &mut PtyReaderState, cmd: ClipboardComm
             handle_clipboard_bridge_read_reply(state, request_id, payload, &from).await;
         }
         ClipboardCommand::AddresseeGone { writer } => {
-            handle_clipboard_addressee_gone(state, &writer).await;
+            handle_clipboard_addressee_gone(state, |to| to.ptr_eq(&writer));
         }
-        ClipboardCommand::DeviceRevoked { device } => {
-            state.clipboard_burst.device_always.forget(&device);
+        ClipboardCommand::DeviceRevoked { device, pin_removed } => {
+            state.clipboard_burst.device_always.revoke(&device, pin_removed);
+            handle_clipboard_addressee_gone(state, |to| {
+                to.upgrade().is_some_and(|sink| sink.remote_device() == Some(device))
+            });
         }
         ClipboardCommand::RefreshPolicy { policy } => {
             handle_clipboard_policy_refresh(state, policy);
@@ -12280,22 +12168,10 @@ fn standing_clipboard_decision(
     state.clipboard_burst.device_always.decision_for(&target.remote_device()?, op)
 }
 
-/// End a prompt that waits on a connection other than `target`, which the
-/// next request goes to.
-///
-/// A session has one prompt at a time and later requests wait behind it for
-/// its answer. That answer is about the clipboard of the connection it was
-/// sent to, so it can neither decide for `target` nor may someone who walked
-/// away from a prompt keep `target`'s requests waiting. The prompt is denied
-/// once, as when its connection leaves.
-async fn supersede_prompt_for_another(state: &mut PtyReaderState, target: &SharedWriter) {
-    let waits_on_another = state
-        .pending_clipboard_prompt
-        .as_ref()
-        .is_some_and(|prompt| !is_clipboard_addressee(&prompt.addressee, target));
-    if waits_on_another {
-        deny_pending_prompt(state).await;
-    }
+/// Never leave the new driver's reads waiting for the previous one. Any
+/// bridge reads predate the open read prompt and must be answered first.
+fn supersede_clipboard_requests(state: &mut PtyReaderState, target: &SharedWriter) {
+    cancel_clipboard_requests(state, |to| !is_clipboard_addressee(to, target));
 }
 
 /// A resolved OSC 52 decision and the connection it speaks for: the one that
@@ -12304,14 +12180,13 @@ async fn supersede_prompt_for_another(state: &mut PtyReaderState, target: &Share
 /// What a decision allows is sent to that connection and to no other. Its
 /// own clipboard is the one it decided about, and the window's controller can
 /// change between the decision and its use: resolving the controller again
-/// at that point sent one connection's "allow" to another's clipboard. `to`
-/// is `None` when nobody is left to send to, which is always a denial. A
+/// at that point sent one connection's "allow" to another's clipboard. A
 /// connection that lost the session between its answer and its use is sent
 /// nothing ([`send_clipboard`]).
 #[derive(Clone, Copy)]
 struct ClipboardVerdict<'a> {
     decision: scribe_common::protocol::ClipboardDecision,
-    to: Option<&'a SharedWriter>,
+    to: &'a SharedWriter,
 }
 
 impl<'a> ClipboardVerdict<'a> {
@@ -12320,7 +12195,7 @@ impl<'a> ClipboardVerdict<'a> {
         use scribe_common::protocol::ClipboardDecision;
         let allowed =
             matches!(self.decision, ClipboardDecision::AllowOnce | ClipboardDecision::AlwaysAllow);
-        self.to.filter(|_| allowed)
+        allowed.then_some(self.to)
     }
 }
 
@@ -12378,9 +12253,9 @@ async fn handle_clipboard_store(
     }
     // Nobody to serve it: headless, and a headless write is dropped.
     let Some(target) = clipboard_target(state).await else { return };
-    supersede_prompt_for_another(state, &target).await;
+    supersede_clipboard_requests(state, &target);
     if let Some(decision) = standing_clipboard_decision(state, &target, ClipboardOp::Write) {
-        let verdict = ClipboardVerdict { decision, to: Some(&target) };
+        let verdict = ClipboardVerdict { decision, to: &target };
         apply_clipboard_write_decision(state, verdict, selection, text).await;
         return;
     }
@@ -12414,7 +12289,7 @@ async fn handle_clipboard_store_prompt(
         return;
     }
     if let Some(decision) = reusable_clipboard_decision(state, target, ClipboardOp::Write) {
-        let verdict = ClipboardVerdict { decision, to: Some(target) };
+        let verdict = ClipboardVerdict { decision, to: target };
         apply_clipboard_write_decision(state, verdict, selection, text).await;
         return;
     }
@@ -12512,11 +12387,11 @@ async fn handle_clipboard_load(
         queue_empty_pty_reply(state, &formatter);
         return;
     };
-    supersede_prompt_for_another(state, &target).await;
+    supersede_clipboard_requests(state, &target);
     // What a device said for good about its own clipboard holds whatever
     // this machine's policy says and whoever else is in the window.
     if let Some(decision) = standing_clipboard_decision(state, &target, ClipboardOp::Read) {
-        let verdict = ClipboardVerdict { decision, to: Some(&target) };
+        let verdict = ClipboardVerdict { decision, to: &target };
         apply_clipboard_read_decision(state, verdict, selection, formatter).await;
         return;
     }
@@ -12572,7 +12447,7 @@ async fn handle_clipboard_load_prompt(
         return;
     }
     if let Some(decision) = reusable_clipboard_decision(state, target, ClipboardOp::Read) {
-        let verdict = ClipboardVerdict { decision, to: Some(target) };
+        let verdict = ClipboardVerdict { decision, to: target };
         apply_clipboard_read_decision(state, verdict, selection, formatter).await;
         return;
     }
@@ -12611,6 +12486,10 @@ async fn forward_clipboard_read_to(
     selection: scribe_common::protocol::ClipboardSelection,
     formatter: ClipboardReplyFormatter,
 ) {
+    if state.pending_clipboard_reads.len() >= MAX_BRIDGE_READS {
+        queue_empty_pty_reply(state, &formatter);
+        return;
+    }
     let request_id = allocate_prompt_id();
     let request = ServerMessage::ClipboardBridgeReadRequest {
         session_id: state.session_id,
@@ -12621,59 +12500,64 @@ async fn forward_clipboard_read_to(
         queue_empty_pty_reply(state, &formatter);
         return;
     }
-    let addressee = Arc::downgrade(target);
-    state.pending_clipboard_reads.insert(request_id, PendingClipboardRead { formatter, addressee });
+    state.pending_clipboard_reads.push_back(PendingClipboardRead {
+        request_id,
+        formatter,
+        addressee: Arc::downgrade(target),
+    });
 }
 
-/// End what was waiting on `writer`'s connection, which can no longer answer
-/// for this session ([`ClipboardCommand::AddresseeGone`]).
-///
-/// A bridge read sent to it is answered empty. A prompt sent to it is
-/// resolved as denied once: the program's read gets its empty reply, a write
-/// is dropped, and everything deferred behind the prompt is resolved the same
-/// way. The denial is not recorded for burst reuse, because nobody decided
-/// it, and a decision that connection did make is forgotten, so the next
-/// request prompts whoever it goes to then.
-async fn handle_clipboard_addressee_gone(
+/// Invalidate both pending requests and the connection's cached burst answer.
+fn handle_clipboard_addressee_gone(
     state: &mut PtyReaderState,
-    writer: &std::sync::Weak<ClientSink>,
+    gone: impl Fn(&std::sync::Weak<ClientSink>) -> bool,
 ) {
-    let stranded: Vec<_> = state
-        .pending_clipboard_reads
-        .iter()
-        .filter(|(_, read)| read.addressee.ptr_eq(writer))
-        .map(|(request_id, _)| *request_id)
-        .collect();
-    for request_id in stranded {
-        if let Some(read) = state.pending_clipboard_reads.remove(&request_id) {
-            queue_empty_pty_reply(state, &read.formatter);
-        }
-    }
-    // Its cached decision goes with it: whoever is asked next decides anew.
-    if state.clipboard_decided_by.ptr_eq(writer) {
+    if gone(&state.clipboard_decided_by) {
         forget_clipboard_decision(state);
     }
-    if state.pending_clipboard_prompt.as_ref().is_some_and(|p| p.addressee.ptr_eq(writer)) {
-        deny_pending_prompt(state).await;
-    }
+    cancel_clipboard_requests(state, gone);
 }
 
-/// Resolve the open prompt, and everything deferred behind it, as denied once
-/// by nobody in particular.
-async fn deny_pending_prompt(state: &mut PtyReaderState) {
-    let Some(pending) = state.pending_clipboard_prompt.take() else { return };
-    debug!(
-        session_id = %state.session_id,
-        request_id = ?pending.request_id,
-        "OSC 52 prompt denied: the connection it was sent to left or is no longer driving",
-    );
-    let denied = ClipboardVerdict {
-        decision: scribe_common::protocol::ClipboardDecision::DenyOnce,
-        to: None,
-    };
+/// End the bridge reads and the prompt if they wait on a superseded connection.
+/// All of them wait on the same one: a request for anyone else ends them
+/// first. No user decided, so cache no burst decision.
+fn cancel_clipboard_requests(
+    state: &mut PtyReaderState,
+    superseded: impl Fn(&std::sync::Weak<ClientSink>) -> bool,
+) {
+    let read = state.pending_clipboard_reads.front().map(|read| &read.addressee);
+    let prompt = state.pending_clipboard_prompt.as_ref().map(|prompt| &prompt.addressee);
+    if !read.or(prompt).is_some_and(superseded) {
+        return;
+    }
+    finish_clipboard_reads_empty(state);
+    state.pending_clipboard_prompt = None;
     state.clipboard_burst.outstanding_prompt = None;
-    apply_pending_prompt_decision(state, pending, denied).await;
-    drain_pending_for_prompt(state, denied).await;
+    // Only writes can be left, and a denied write is dropped.
+    state.clipboard_burst.pending_for_prompt.clear();
+}
+
+/// Answer every waiting read empty, in issue order. An open read prompt stays
+/// open for the reads that follow: ending it would leave its dialog on screen
+/// and ignore the user's "deny", so a flood of reads could outrun any answer.
+fn finish_clipboard_reads_empty(state: &mut PtyReaderState) {
+    use scribe_common::protocol::ClipboardOp;
+
+    let prompt = state.pending_clipboard_prompt.as_mut();
+    let deferred = if prompt.as_ref().is_some_and(|p| p.op == ClipboardOp::Read) {
+        state.clipboard_burst.drain_pending()
+    } else {
+        Vec::new()
+    };
+    let waiting = state
+        .pending_clipboard_reads
+        .drain(..)
+        .map(|read| read.formatter)
+        .chain(prompt.and_then(|p| p.read_formatter.take()))
+        .chain(deferred.into_iter().filter_map(|request| request.read_formatter));
+    for format in waiting {
+        state.replies.push(PtyReply::Bytes(format("").into_bytes()));
+    }
 }
 
 /// Park an OSC 52 read request behind an open prompt (FR-016). Mismatched
@@ -12711,11 +12595,10 @@ fn defer_clipboard_read_during_prompt(
     }
 }
 
-/// Queue an empty OSC 52 reply for the given formatter. Used by deny /
-/// headless / overflow paths where the PTY-side program must not block on a
-/// never-emitted reply. The read loop writes it, in order with every other
-/// reply.
+/// Answer a read empty. It cannot overtake the reads still waiting, so they
+/// are answered empty ahead of it.
 fn queue_empty_pty_reply(state: &mut PtyReaderState, formatter: &ClipboardReplyFormatter) {
+    finish_clipboard_reads_empty(state);
     state.replies.push(PtyReply::Bytes(formatter("").into_bytes()));
 }
 
@@ -12750,7 +12633,7 @@ async fn apply_clipboard_read_decision(
         forward_clipboard_read_to(state, to, selection, formatter).await;
     } else {
         // Deny: PTY-side program sees an empty OSC 52 reply (UX-002).
-        send_pty_reply(state, PtyReply::Bytes(formatter("").into_bytes())).await;
+        queue_empty_pty_reply(state, &formatter);
     }
 }
 
@@ -12790,7 +12673,7 @@ async fn handle_clipboard_prompt_response(
     }
 
     // A mobile input holder never inherits a pending desktop clipboard grant.
-    let verdict = ClipboardVerdict { decision: effective, to: Some(from) };
+    let verdict = ClipboardVerdict { decision: effective, to: from };
     apply_pending_prompt_decision(state, pending, verdict).await;
     drain_pending_for_prompt(state, verdict).await;
 }
@@ -12888,7 +12771,7 @@ async fn apply_pending_prompt_decision(
             } else {
                 debug!(
                     session_id = %state.session_id,
-                    "ClipboardPromptResponse Read path missing formatter — empty reply skipped",
+                    "ClipboardPromptResponse for a read already answered empty",
                 );
             }
         }
@@ -12928,46 +12811,40 @@ async fn drain_pending_for_prompt(state: &mut PtyReaderState, verdict: Clipboard
 }
 
 /// Apply the client's `ClipboardBridgeReadReply` (spec 010 C4 read fan-in).
+///
+/// A client answers in the order it was asked, so an earlier read still open
+/// was dropped from its bounded job queue and will never be answered. It is
+/// finished empty first: the program matches replies to queries by order alone.
 async fn handle_clipboard_bridge_read_reply(
     state: &mut PtyReaderState,
     request_id: scribe_common::protocol::PromptId,
     payload: Result<String, scribe_common::protocol::BridgeError>,
     from: &SharedWriter,
 ) {
-    let Some(pending) = state.pending_clipboard_reads.get(&request_id) else {
-        debug!(
-            session_id = %state.session_id,
-            ?request_id,
-            "ClipboardBridgeReadReply with no matching pending read",
-        );
-        return;
-    };
-    // The text is written to the program as the host's clipboard, so only
-    // the connection that was asked for it may supply it. The read stays
-    // pending for that connection's own reply.
-    if !is_clipboard_addressee(&pending.addressee, from) {
+    let answered = state.pending_clipboard_reads.iter().position(|read| {
+        read.request_id == request_id && is_clipboard_addressee(&read.addressee, from)
+    });
+    let Some(skipped) = answered else {
         // Not a warning: any connection attached to the session can send
         // these in a loop, and a warning each would be a log it controls.
-        debug!(
-            session_id = %state.session_id,
-            ?request_id,
-            "ClipboardBridgeReadReply from a connection the read was not sent to — ignoring",
-        );
+        debug!(session_id = %state.session_id, ?request_id, "late or misdirected clipboard reply");
         return;
+    };
+    for read in state.pending_clipboard_reads.drain(..skipped) {
+        state.replies.push(PtyReply::Bytes((read.formatter)("").into_bytes()));
     }
-    let Some(PendingClipboardRead { formatter, .. }) =
-        state.pending_clipboard_reads.remove(&request_id)
+    let Some(PendingClipboardRead { formatter, .. }) = state.pending_clipboard_reads.pop_front()
     else {
         return;
     };
-    // `BridgeError` collapses onto an empty payload per UX-002 and research
-    // decision 7's headless mapping.
     let authority = state
         .live_sessions
         .read()
         .await
         .get(&state.session_id)
         .map(|session| Arc::clone(&session.handles.input_authority));
+    // `BridgeError` collapses onto an empty payload per UX-002 and research
+    // decision 7's headless mapping.
     let reply = ClipboardReply::new(authority, formatter, payload.unwrap_or_default())
         .while_attached(&state.handles.client_writer, from);
     send_pty_reply(state, PtyReply::Clipboard(reply)).await;
@@ -13948,11 +13825,12 @@ pub fn new_window_shares() -> WindowShares {
 }
 
 /// One session's handoff record plus the lock handles that finish it off the
-/// registry guard: its `Term`, image seam, and resize fd.
+/// registry guard: its `Term`, image seam, capability latch, and resize fd.
 type StagedHandoffSession = (
     HandoffSession,
     Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
     SessionImageState,
+    SharedImageSharing,
     Arc<OwnedFd>,
 );
 
@@ -13985,6 +13863,7 @@ impl LiveSession {
             handoff,
             Arc::clone(&self.handles.term),
             Arc::clone(&self.handles.terminal_images),
+            Arc::clone(&self.handles.image_sharing),
             Arc::clone(&self.handles.resize_fd),
         )
     }
@@ -14005,9 +13884,9 @@ pub async fn serialize_live_for_handoff(
 ///
 /// [`pause_pty_readers_for_handoff`] read the registry once, earlier, and a
 /// session created since then has a reader nobody paused. The set serialized
-/// here and the set paused must be the same set, so the gates are taken under
-/// the very guard that stages the sessions and the pause is extended to any
-/// it does not hold, waiting at most `timeout` for those readers to park.
+/// here and the set paused must agree. Capture the identities first and
+/// extend the pause to any uncovered gates, waiting at most `timeout` for
+/// those readers to park. Only then copy the surviving sessions' metadata.
 pub async fn serialize_paused_live_for_handoff(
     live_sessions: &LiveSessionRegistry,
     readers: &mut ReaderPause,
@@ -14020,28 +13899,26 @@ async fn serialize_live_sessions(
     live_sessions: &LiveSessionRegistry,
     cover: Option<(&mut ReaderPause, std::time::Duration)>,
 ) -> (Vec<HandoffSession>, Vec<Arc<OwnedFd>>) {
-    // Copy the sync metadata and clone the per-session lock handles under the
-    // registry guard, then release it: the Term and image-seam locks below are
-    // awaited, and the registry must never be held across an `.await` (see
-    // [`LiveSessionRegistry`]), or every attach/create/close stalls for the
-    // whole snapshot walk.
-    let (staged, gates): (Vec<StagedHandoffSession>, Vec<Arc<SessionExitGate>>) = {
-        let sessions = live_sessions.read().await;
-        sessions
+    // A late reader can consume title, CWD and resume reports while settling.
+    // It needs the registry to publish them, so stage only after it has parked.
+    let staged: Vec<_> = if let Some((readers, timeout)) = cover {
+        let (ids, gates): (Vec<_>, Vec<_>) = live_sessions
+            .read()
+            .await
             .iter()
-            .map(|(&id, live)| (live.stage_for_handoff(id), Arc::clone(&live.handles.exit_gate)))
-            .unzip()
-    };
-    if let Some((readers, timeout)) = cover {
+            .map(|(&id, live)| (id, Arc::clone(&live.handles.exit_gate)))
+            .unzip();
         let (added, unparked) = readers.cover(gates, timeout).await;
         if added > 0 {
-            warn!(
-                added,
-                unparked,
-                "sessions appeared after the handoff pause went out; paused them before the snapshot"
-            );
+            warn!(added, unparked, "extended the handoff pause to late sessions");
         }
-    }
+        let sessions = live_sessions.read().await;
+        ids.into_iter()
+            .filter_map(|id| sessions.get(&id).map(|live| live.stage_for_handoff(id)))
+            .collect()
+    } else {
+        live_sessions.read().await.iter().map(|(&id, live)| live.stage_for_handoff(id)).collect()
+    };
     let mut handoff_sessions = Vec::with_capacity(staged.len());
     let mut fds = Vec::with_capacity(staged.len());
     // One export per payload, so the shared image-byte ceiling is charged
@@ -14051,7 +13928,7 @@ async fn serialize_live_sessions(
     let mut images =
         crate::terminal_image_handoff::HandoffImageExport::new(images_master_enabled());
 
-    for (mut handoff, term, terminal_images, resize_fd) in staged {
+    for (mut handoff, term, terminal_images, image_sharing, resize_fd) in staged {
         let session_id = handoff.session_id;
         let term = term.lock().await;
         let snapshot = snapshot_term(&term);
@@ -14083,6 +13960,10 @@ async fn serialize_live_sessions(
         let seam = terminal_images.lock().await;
         handoff.image_state =
             images.session(seam.session(), &mut |definition| seam.canonical_rgba(definition));
+        if let Some(state) = &mut handoff.image_state {
+            let sharing = *lock_image_sharing(&image_sharing);
+            state.latched = sharing.images_enabled().then(|| sharing.effective());
+        }
         drop(seam);
 
         handoff_sessions.push(handoff);
@@ -15694,6 +15575,22 @@ mod tests {
         assert!(!env_store.has_baseline(ended).await, "an ended session kept its environment");
         assert!(env_store.has_baseline(running).await, "a running session lost its baseline");
         assert_eq!(env_store.tracked_sessions().await, [running]);
+    }
+
+    /// A session that ended is out of the live registry while its last persist
+    /// can still be armed. Switching the feature off has to disarm it too.
+    // @lat: [[test#Test Harness#Env Store Session Lifecycle]]
+    #[tokio::test]
+    async fn disabling_env_persistence_disarms_a_session_that_already_ended() {
+        let env_store = Arc::new(crate::env_store::EnvStoreState::default());
+        env_store.seed_last_enabled(true);
+        let ended = SessionId::new();
+        // No delta is recorded, so even a persist that fired writes nothing.
+        env_store.schedule_persist(ended, WindowId::new(), "ended".to_owned()).await;
+        assert_eq!(env_store.tracked_sessions().await, [ended]);
+
+        apply_env_persistence_transition(&env_store, &LiveSessionRegistry::default(), false).await;
+        assert!(env_store.tracked_sessions().await.is_empty(), "its persist task is still armed");
     }
 
     /// An explicit close takes the session's env-store state with it. The
@@ -17403,11 +17300,7 @@ mod tests {
             &[id],
             &[],
             &live_sessions,
-            crate::attach_flow::AttachClientContext {
-                writer: &controller,
-                additive: false,
-                authority: &authority,
-            },
+            crate::attach_flow::AttachClientContext { writer: &controller, authority: &authority },
         )
         .await;
         assert!(
@@ -18090,7 +17983,6 @@ mod tests {
             &live_sessions,
             crate::attach_flow::AttachClientContext {
                 writer: &next_writer,
-                additive: false,
                 authority: &AttachAuthority::sole_controller(&next_writer),
             },
         )
@@ -18126,7 +18018,6 @@ mod tests {
             &live_sessions,
             crate::attach_flow::AttachClientContext {
                 writer: &writer,
-                additive: false,
                 authority: &AttachAuthority::sole_controller(&writer),
             },
         )
@@ -19360,7 +19251,7 @@ mod tests {
         let live_sessions = new_live_session_registry();
         let window_shares = new_window_shares();
         let workspace_manager = Arc::new(RwLock::new(WorkspaceManager::new(Vec::new())));
-        let client_writer = initial_client_writer(None);
+        let client_writer = ClientWriter::default();
 
         finalize_session_exit(
             &gate,
@@ -19905,13 +19796,7 @@ mod tests {
 
         // Stall the first snapshot at the workspace guard. Queue a live writer
         // behind its read guard so the change lands during branch resolution.
-        let list = handle_list_sessions(
-            &server.live_sessions,
-            &server.workspace_manager,
-            &fixture.writer,
-            fixture.source_window,
-            false,
-        );
+        let list = handle_list_sessions(server, &fixture.writer, fixture.source_window, false);
         let change = async {
             let mut sessions = server.live_sessions.write().await;
             sessions.get_mut(&id).unwrap().meta.cwd = Some(new.clone());
@@ -20935,14 +20820,12 @@ mod tests {
         let (_claim_server_read, claim_server_write) = tokio::io::split(claim_server);
         let (mut claim_read, _claim_client_write) = tokio::io::split(claim_client);
         let claim_writer = test_shared_writer(claim_server_write);
-        handle_list_sessions(
-            &server.live_sessions,
-            &server.workspace_manager,
-            &claim_writer,
-            target,
-            false,
-        )
-        .await;
+        server
+            .window_shares
+            .write()
+            .await
+            .insert(target, WindowShare::new_single_controller(Participant::local(&claim_writer)));
+        handle_list_sessions(&server, &claim_writer, target, false).await;
         let list = read_move_frame(&mut claim_read).await;
         let ServerMessage::SessionList { sessions, workspaces, workspace_tree, .. } = list else {
             panic!("expected a SessionList for the claimed window");

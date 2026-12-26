@@ -129,10 +129,13 @@ impl DeviceAlways {
         }
     }
 
-    /// Forget what `device` answered, for both operations.
-    pub fn forget(&mut self, device: &DeviceId) {
-        self.read.remove(device);
-        self.write.remove(device);
+    /// A failed revoke leaves the device trusted, so its veto still stands.
+    pub fn revoke(&mut self, device: &DeviceId, pin_removed: bool) {
+        for axis in [&mut self.read, &mut self.write] {
+            if pin_removed || axis.get(device) == Some(&ClipboardDecision::AlwaysAllow) {
+                axis.remove(device);
+            }
+        }
     }
 
     /// A fresh host policy may withdraw permission, but cannot grant it over a device's veto.

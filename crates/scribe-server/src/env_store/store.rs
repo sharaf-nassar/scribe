@@ -24,8 +24,12 @@
 //!   * `<launch_id>` is a wire string, so every path builder goes through
 //!     [`checked_launch_id`] before it touches the filesystem or keystore.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex as SyncMutex, Weak};
+
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use scribe_common::app::current_state_dir;
 use scribe_common::ids::WindowId;
@@ -74,6 +78,35 @@ pub fn checked_launch_id(launch_id: &str) -> Result<&str, StoreError> {
     let well_formed = (1..=MAX_LAUNCH_ID_LEN).contains(&launch_id.len())
         && launch_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
     if well_formed { Ok(launch_id) } else { Err(StoreError::InvalidLaunchId) }
+}
+
+/// The lock of each launch with an operation in progress, by launch id.
+type LaunchLocks = HashMap<String, Weak<Mutex<()>>>;
+
+/// Serialize a launch's file and key operations together, including a transfer
+/// between windows. Unrelated launches never wait on another launch's I/O.
+#[derive(Debug)]
+pub(super) struct LockedLaunch<'a> {
+    pub(super) id: &'a str,
+    _guard: OwnedMutexGuard<()>,
+}
+
+impl<'a> LockedLaunch<'a> {
+    pub(super) async fn lock(id: &'a str) -> Self {
+        static LOCKS: LazyLock<SyncMutex<LaunchLocks>> = LazyLock::new(SyncMutex::default);
+        let lock = {
+            let mut locks = LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            locks.retain(|_, lock| lock.strong_count() != 0);
+            // Invalid wire ids all fail at the path boundary; never retain their strings.
+            let key = checked_launch_id(id).unwrap_or("");
+            locks.get(key).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                locks.insert(key.to_owned(), Arc::downgrade(&lock));
+                lock
+            })
+        };
+        Self { id, _guard: lock.lock_owned().await }
+    }
 }
 
 /// File name of one envelope, `<launch_id>.envz`, for a validated id. The
@@ -146,6 +179,7 @@ pub async fn read_envelope(
     let path = envelope_path(window_id, launch_id)?;
     let launch_id_owned = launch_id.to_owned();
 
+    let _launch = LockedLaunch::lock(launch_id).await;
     let bytes = match tokio::fs::read(&path).await {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -160,11 +194,12 @@ pub async fn read_envelope(
 /// Encrypt + atomically write an envelope. Fetches the DEK (creating one
 /// if absent), seals the delta, and writes to disk via write-temp + rename
 /// with 0o600 perms. Idempotent: callers may invoke on every persist tick.
-pub async fn write_envelope(
+pub(super) async fn write_locked_envelope(
     window_id: WindowId,
-    launch_id: &str,
+    launch: &LockedLaunch<'_>,
     delta: &TerminalEnvDelta,
 ) -> Result<(), StoreError> {
+    let launch_id = launch.id;
     // Validate before `ensure_env_dir` so a rejected id creates nothing.
     let file_name = envelope_file_name(launch_id)?;
     let dir = ensure_env_dir(window_id).await?;
@@ -210,6 +245,7 @@ pub async fn stage_envelope_transfer(
 ) -> Result<bool, StoreError> {
     let file_name = envelope_file_name(launch_id)?;
     let source_path = env_dir_for(source_window)?.join(&file_name);
+    let _launch = LockedLaunch::lock(launch_id).await;
     let sealed = match tokio::fs::read(&source_path).await {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -245,6 +281,14 @@ fn write_private_atomic_file(final_path: &Path, content: &[u8]) -> Result<(), St
 
 /// Delete an envelope + its DEK. Idempotent; missing entries are not errors.
 pub async fn delete_envelope(window_id: WindowId, launch_id: &str) -> Result<(), StoreError> {
+    delete_locked_envelope(window_id, &LockedLaunch::lock(launch_id).await).await
+}
+
+pub(super) async fn delete_locked_envelope(
+    window_id: WindowId,
+    launch: &LockedLaunch<'_>,
+) -> Result<(), StoreError> {
+    let launch_id = launch.id;
     let path = envelope_path(window_id, launch_id)?;
     match tokio::fs::remove_file(&path).await {
         Ok(()) => {}
@@ -465,13 +509,15 @@ mod tests {
                 matches!(read_envelope(window, &id).await, Err(StoreError::InvalidLaunchId)),
                 "read must reject {id:?}"
             );
+            let launch = LockedLaunch::lock(&id).await;
             assert!(
                 matches!(
-                    write_envelope(window, &id, &delta).await,
+                    write_locked_envelope(window, &launch, &delta).await,
                     Err(StoreError::InvalidLaunchId)
                 ),
                 "write must reject {id:?}"
             );
+            drop(launch);
             assert!(
                 matches!(
                     stage_envelope_transfer(window, other, &id).await,

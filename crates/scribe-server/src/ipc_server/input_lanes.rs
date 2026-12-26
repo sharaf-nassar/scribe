@@ -14,7 +14,7 @@
 //!
 //! A local window's interrupt key clears its session's lane of the typing
 //! that has not started, when the terminal itself would flush its input for
-//! that key (see [`Sender::Local`] and [`key_kind`]). It still
+//! that key (see [`Sender::Local`] and [`input_effect`]). It still
 //! waits behind the write that has started: nothing here reorders bytes
 //! within a write, so a Ctrl+C at a paste the program is not reading follows
 //! that paste.
@@ -44,9 +44,9 @@
 //! nothing.
 
 use super::{
-    ClientDispatchContext, ClientMessage, ConnState, HashMap, HashSet, LegacyInputData,
-    LegacyInputHandles, SessionId, VecDeque, WindowId, connection_may_type, guard, lock_sinks,
-    owned_session_id, prepare_focus_event, prepare_key_input, prepare_paste_input, pty_input,
+    ClientDispatchContext, ClientMessage, ConnState, HashMap, LegacyInputData, LegacyInputHandles,
+    SessionId, VecDeque, WindowId, connection_may_type, guard, lock_sinks, owned_session_id,
+    prepare_focus_event, prepare_key_input, prepare_paste_input, pty_input,
     session_message_is_authorized, session_owned_by_window, share_connection_may_type,
 };
 use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
@@ -90,7 +90,7 @@ pub(super) enum Sender {
     /// * **Disconnect.** Admitted input gets [`LOCAL_DRAIN_GRACE`] to reach
     ///   its PTY, then what is still queued is discarded.
     /// * **Interrupt.** A key the terminal would answer by flushing its own
-    ///   input queue (see [`key_kind`]) does the same to the keys
+    ///   input queue (see [`input_effect`]) does the same to the keys
     ///   and pastes still waiting in its lane, and takes their place behind
     ///   the write that is already running. The kernel throws away what it
     ///   holds for a Ctrl+C at a shell; this throws away the rest of what
@@ -111,31 +111,44 @@ pub(super) enum Sender {
 
 type Write<'a> = BoxFuture<'a, (SessionId, usize, io::Result<()>)>;
 
-/// What a job carries, for the interrupt rule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    /// A key or a paste: what an interrupt discards.
-    Typed,
-    /// A key the terminal answers by taking the next byte literally (Ctrl+V
-    /// at a shell). Typing like any other, except that the key admitted after
-    /// it for the same session is not an interrupt whatever it is: the kernel
-    /// neither signals nor flushes for it.
-    LiteralNext,
-    /// Discard this input only if its literal-next key is discarded too.
-    Quoted,
-    /// A key the terminal answers by flushing its input. It discards the
-    /// typing queued before it and is never discarded itself: each one
-    /// pressed reaches the program.
-    Interrupt,
-    /// A focus report, which the user did not type and an interrupt leaves.
-    Focus,
+/// Whether the terminal will quote the next byte. Paste brackets and focus
+/// reports are chosen at write time, so admission may have two possible answers.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Quote {
+    #[default]
+    Clear,
+    Pending,
+    Uncertain,
+}
+
+impl Quote {
+    fn either(self, other: Self) -> Self {
+        if self == other { self } else { Self::Uncertain }
+    }
+
+    fn after_key(bytes: &[u8], literal_next: Option<u8>) -> [Self; 2] {
+        let run = bytes.iter().rev().take_while(|&&byte| Some(byte) == literal_next).count();
+        let odd = !run.is_multiple_of(2);
+        let state = |quoted| if quoted { Self::Pending } else { Self::Clear };
+        [state(odd), state(odd ^ (run == bytes.len()))]
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct InputEffect {
+    interrupt: bool,
+    keep: bool,
+    /// Trailing quote when the first byte is unquoted / quoted respectively.
+    after: [Quote; 2],
 }
 
 /// One job waiting behind its lane's head. Never polled, so it holds nothing.
 struct Queued<'a> {
     write: Write<'a>,
     paste_bytes: usize,
-    kind: Kind,
+    /// This frame may consume a quote from the preceding frame.
+    joins_previous: bool,
+    keep: bool,
 }
 
 /// One session's queue behind its running head.
@@ -153,10 +166,8 @@ pub(super) struct Pending<'a> {
     sender: Sender,
     active: FuturesUnordered<Write<'a>>,
     lanes: HashMap<SessionId, Lane<'a>>,
-    /// Sessions whose last admitted input was a literal-next key, so that the
-    /// next one is taken literally. Kept apart from the lanes: it outlives a
-    /// lane that has emptied.
-    literal_next: HashSet<SessionId>,
+    /// A quote can outlive an emptied lane. Only non-clear states are stored.
+    literal_next: HashMap<SessionId, Quote>,
     frames: usize,
     paste_bytes: usize,
 }
@@ -175,53 +186,108 @@ pub(super) fn is_input(msg: &ClientMessage) -> bool {
     guard(msg).is_ordered_input()
 }
 
-/// What the session's terminal would do with the key `data`, as far as the
-/// interrupt rule cares.
-///
-/// [`Kind::Interrupt`] when it would answer by flushing its input queue: the
-/// line discipline has signals on (`ISIG`), flushes on them (`NOFLSH` clear),
-/// and `data` is exactly its interrupt, quit or suspend character as the
-/// program has them set now. [`Kind::LiteralNext`] when it would take the
-/// following byte literally instead: canonical mode with extended processing
-/// (`ICANON` and `IEXTEN`) and `data` is its literal-next character, Ctrl+V
-/// by default.
-///
-/// That is asked of the terminal, not assumed. A program in raw mode (an
-/// editor, ssh, a TUI) has `ISIG` off and receives Ctrl+C as a byte like any
-/// other, and a program may bind interrupt to another key. The read is one
-/// `tcgetattr` on the PTY master, which reports the slave's modes, and it is
-/// only made for a frame that is a single control byte. A terminal whose
-/// modes cannot be read interrupts nothing.
-fn key_kind(data: &[u8], tty: &OwnedFd) -> Kind {
-    use rustix::termios::{LocalModes, SpecialCodeIndex};
+/// Classify a local frame from one termios snapshot. Only a standalone key
+/// can flush. For quoting, only the trailing run of VLNEXT bytes matters:
+/// each quotes the next byte, even across frame boundaries.
+fn input_effect(data: &LegacyInputData<'_>, tty: &OwnedFd) -> InputEffect {
+    use Quote::{Clear, Pending as Quoted, Uncertain};
+    use rustix::termios::{InputModes, LocalModes, SpecialCodeIndex as C};
 
-    // 0x00 and 0xff are how a terminal says a character is disabled.
-    let &[byte] = data else { return Kind::Typed };
-    if !(0x01..=0x1f).contains(&byte) && byte != 0x7f {
-        return Kind::Typed;
-    }
-    let Ok(modes) = rustix::termios::tcgetattr(tty) else { return Kind::Typed };
+    let unknown = InputEffect { keep: true, after: [Uncertain; 2], interrupt: false };
+    let Ok(modes) = rustix::termios::tcgetattr(tty) else { return unknown };
     let local = modes.local_modes;
-    let is = |index: SpecialCodeIndex| modes.special_codes[index] == byte;
-    // The kernel looks for a signal character first.
-    if local.contains(LocalModes::ISIG)
-        && !local.contains(LocalModes::NOFLSH)
-        && (is(SpecialCodeIndex::VINTR)
-            || is(SpecialCodeIndex::VQUIT)
-            || is(SpecialCodeIndex::VSUSP))
-    {
-        return Kind::Interrupt;
+    let input = modes.input_modes;
+    // Leave byte transformations and competing special characters to the kernel.
+    if input.contains(InputModes::ISTRIP) || local.contains(LocalModes::EXTPROC) {
+        return unknown;
     }
-    if local.contains(LocalModes::ICANON | LocalModes::IEXTEN) && is(SpecialCodeIndex::VLNEXT) {
-        return Kind::LiteralNext;
+    #[cfg(target_os = "linux")]
+    if input.bits() & libc::IUCLC != 0 {
+        return unknown;
     }
-    Kind::Typed
+    let codes = &modes.special_codes;
+    let quoting = local.contains(LocalModes::IEXTEN)
+        && (local.contains(LocalModes::ICANON) || cfg!(target_os = "macos"));
+    let quote = (quoting && codes[C::VLNEXT] != libc::_POSIX_VDISABLE).then_some(codes[C::VLNEXT]);
+    let signals = [codes[C::VINTR], codes[C::VQUIT], codes[C::VSUSP]];
+    let flow_char = |byte| {
+        input.contains(InputModes::IXON) && [codes[C::VSTART], codes[C::VSTOP]].contains(&byte)
+    };
+    if quote.is_some_and(|q| {
+        matches!(q, b'\r' | b'\n')
+            || flow_char(q)
+            || (local.contains(LocalModes::ISIG) && signals.contains(&q))
+            || [codes[C::VERASE], codes[C::VWERASE], codes[C::VKILL]].contains(&q)
+    }) {
+        return unknown;
+    }
+    let identity = [Clear, Quoted];
+    match *data {
+        LegacyInputData::Key(bytes) => {
+            let signal = match bytes {
+                &[byte]
+                    if byte != libc::_POSIX_VDISABLE
+                        && local.contains(LocalModes::ISIG)
+                        && !local.contains(LocalModes::NOFLSH)
+                        && signals.contains(&byte) =>
+                {
+                    Some(byte)
+                }
+                _ => None,
+            };
+            if signal.is_some_and(|byte| {
+                flow_char(byte)
+                    || (local.contains(LocalModes::IEXTEN) && codes[C::VDISCARD] == byte)
+            }) {
+                return unknown;
+            }
+            InputEffect {
+                interrupt: signal.is_some(),
+                after: Quote::after_key(bytes, quote),
+                keep: false,
+            }
+        }
+        LegacyInputData::Paste(text) => {
+            // Bracketed paste ends in ESC [ 201 ~; a bare paste can even be empty.
+            // Never scan the paste body to decide whether to discard typing.
+            let bracketed = if quote == Some(b'~') { Quoted } else { Clear };
+            let after = if text.is_empty() {
+                identity.map(|before| before.either(bracketed))
+            } else if text.as_bytes().last().copied() == quote {
+                [Uncertain; 2]
+            } else {
+                [Clear.either(bracketed); 2]
+            };
+            InputEffect { after, ..InputEffect::default() }
+        }
+        LegacyInputData::Focus(gained) => {
+            let report = if gained { super::FOCUS_GAINED } else { super::FOCUS_LOST };
+            let sent = if report.last().copied() == quote { Quoted } else { Clear };
+            InputEffect {
+                keep: true,
+                after: identity.map(|before| before.either(sent)),
+                interrupt: false,
+            }
+        }
+    }
 }
 
 /// One checked input, ready to queue.
 pub(super) struct Input<'a> {
     job: Job<'a>,
     paste_bytes: usize,
+    effect: InputEffect,
+}
+
+impl<'a> Input<'a> {
+    fn new(job: Job<'a>, paste_bytes: usize, sender: Sender) -> Self {
+        let effect = if sender == Sender::Local {
+            input_effect(&job.data(), &job.handles.tty)
+        } else {
+            InputEffect::default()
+        };
+        Self { job, paste_bytes, effect }
+    }
 }
 
 /// What one frame writes: nothing, one input, or a focus report for the
@@ -245,7 +311,7 @@ pub(super) async fn admit<'a>(
         return [None, None];
     }
     let sessions = &conn.server.live_sessions;
-    let (id, handles, paste_bytes, kind) = match &msg {
+    let (id, handles, paste_bytes) = match &msg {
         ClientMessage::KeyInput { session_id, data, generation, dismisses_attention } => {
             let handles = prepare_key_input(
                 *session_id,
@@ -255,25 +321,20 @@ pub(super) async fn admit<'a>(
                 conn.writer,
             )
             .await;
-            let kind = match &handles {
-                Some(handles) if sender == Sender::Local => key_kind(data, &handles.tty),
-                _ => Kind::Typed,
-            };
-            (*session_id, handles, 0, kind)
+            (*session_id, handles, 0)
         }
         ClientMessage::PasteInput { session_id, text, generation } => {
             let handles = prepare_paste_input(*session_id, text, *generation, context).await;
-            (*session_id, handles, text.len(), Kind::Typed)
+            (*session_id, handles, text.len())
         }
         ClientMessage::FocusChanged { gained, lost } => {
-            let lost = admit_focus(*lost, false, conn, context).await;
-            return [lost, admit_focus(*gained, true, conn, context).await];
+            let lost = admit_focus(*lost, false, conn, context, sender).await;
+            return [lost, admit_focus(*gained, true, conn, context, sender).await];
         }
         _ => return [None, None],
     };
-    let input = handles.map(|handles| Input {
-        job: Job { id, window, remote, conn, handles, msg, kind },
-        paste_bytes,
+    let input = handles.map(|handles| {
+        Input::new(Job { id, window, remote, conn, handles, msg }, paste_bytes, sender)
     });
     [input, None]
 }
@@ -283,6 +344,7 @@ async fn admit_focus<'a>(
     focused: bool,
     conn: ConnState<'a>,
     context: &ClientDispatchContext<'_>,
+    sender: Sender,
 ) -> Option<Input<'a>> {
     let id = owned_session_id(context, target).await?;
     let handles = prepare_focus_event(id, focused, &conn.server.live_sessions, conn.writer).await?;
@@ -291,8 +353,8 @@ async fn admit_focus<'a>(
         lost: (!focused).then_some(id),
     };
     let (window, remote) = context.origin();
-    let job = Job { id, window, remote, conn, handles, msg, kind: Kind::Focus };
-    Some(Input { job, paste_bytes: 0 })
+    let job = Job { id, window, remote, conn, handles, msg };
+    Some(Input::new(job, 0, sender))
 }
 
 impl<'a> Pending<'a> {
@@ -306,7 +368,7 @@ impl<'a> Pending<'a> {
             sender,
             active: FuturesUnordered::new(),
             lanes: HashMap::new(),
-            literal_next: HashSet::new(),
+            literal_next: HashMap::new(),
             frames: 0,
             paste_bytes: 0,
         }
@@ -324,9 +386,9 @@ impl<'a> Pending<'a> {
     /// closes it.
     pub(super) fn queue(&mut self, admitted: Admitted<'a>) -> Result<bool, ()> {
         let mut refusal_began = false;
-        for Input { job, paste_bytes } in admitted.into_iter().flatten() {
-            let id = job.id;
-            match self.push(job, paste_bytes) {
+        for input in admitted.into_iter().flatten() {
+            let id = input.job.id;
+            match self.push(input) {
                 Ok(()) | Err(Full::Lane { first: false }) => {}
                 Err(Full::Connection) => return Err(()),
                 Err(Full::Lane { first: true }) => {
@@ -338,15 +400,10 @@ impl<'a> Pending<'a> {
         Ok(refusal_began)
     }
 
-    fn push(&mut self, job: Job<'a>, paste_bytes: usize) -> Result<(), Full> {
+    fn push(&mut self, Input { job, paste_bytes, effect }: Input<'a>) -> Result<(), Full> {
         let id = job.id;
-        // The byte after a literal-next is taken as it is, whatever it is.
-        let kind = if job.kind != Kind::Focus && self.literal_next.contains(&id) {
-            Kind::Quoted
-        } else {
-            job.kind
-        };
-        if kind == Kind::Interrupt {
+        let before = self.literal_next.get(&id).copied().unwrap_or_default();
+        if effect.interrupt && before == Quote::Clear {
             self.discard_unstarted_typing(id);
         }
         match self.sender {
@@ -374,23 +431,27 @@ impl<'a> Pending<'a> {
         lane.frames += 1;
         lane.paste_bytes += paste_bytes;
         if running {
-            lane.waiting.push_back(Queued { write, paste_bytes, kind });
+            lane.waiting.push_back(Queued {
+                write,
+                paste_bytes,
+                joins_previous: before != Quote::Clear,
+                keep: effect.keep || (effect.interrupt && before != Quote::Pending),
+            });
         } else {
             self.active.push(write);
         }
-        // What was admitted is what the terminal reads next, so it uses up a
-        // literal-next before it, and only a literal-next leaves one. A focus
-        // report may write nothing at all, and then the terminal is still
-        // waiting for its literal byte: it leaves the quote standing, which
-        // errs towards keeping what was typed.
-        match kind {
-            Kind::LiteralNext => {
-                self.literal_next.insert(id);
-            }
-            Kind::Quoted => {
+        let [clear, quoted] = effect.after;
+        let after = match before {
+            Quote::Clear => clear,
+            Quote::Pending => quoted,
+            Quote::Uncertain => clear.either(quoted),
+        };
+        if after != before {
+            if after == Quote::Clear {
                 self.literal_next.remove(&id);
+            } else {
+                self.literal_next.insert(id, after);
             }
-            Kind::Typed | Kind::Interrupt | Kind::Focus => {}
         }
         Ok(())
     }
@@ -402,24 +463,21 @@ impl<'a> Pending<'a> {
     fn discard_unstarted_typing(&mut self, id: SessionId) {
         let Some(lane) = self.lanes.get_mut(&id) else { return };
         let (mut frames, mut paste_bytes) = (0usize, 0usize);
-        // A quote outside the waiting queue has already started. Stripping
-        // its partner would make the terminal take the interrupt literally.
-        let mut discarded_quote = false;
+        // Keep a whole chain if any member has started or must survive the
+        // flush. A multi-byte key can consume one quote and supply another.
+        let mut needed_by_next = false;
+        for queued in lane.waiting.iter_mut().rev() {
+            queued.keep |= needed_by_next;
+            needed_by_next = queued.keep && queued.joins_previous;
+        }
+        let mut previous_kept = true; // The running head always stays.
         lane.waiting.retain(|queued| {
-            let discard = match queued.kind {
-                Kind::LiteralNext => {
-                    discarded_quote = true;
-                    true
-                }
-                Kind::Quoted => std::mem::take(&mut discarded_quote),
-                Kind::Typed => true,
-                Kind::Interrupt | Kind::Focus => false,
-            };
-            if discard {
+            previous_kept = queued.keep || (previous_kept && queued.joins_previous);
+            if !previous_kept {
                 frames += 1;
                 paste_bytes += queued.paste_bytes;
             }
-            !discard
+            previous_kept
         });
         lane.frames -= frames;
         lane.paste_bytes -= paste_bytes;
@@ -505,7 +563,6 @@ struct Job<'a> {
     conn: ConnState<'a>,
     handles: LegacyInputHandles,
     msg: ClientMessage,
-    kind: Kind,
 }
 
 impl Job<'_> {

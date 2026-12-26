@@ -13,8 +13,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `from`, `from`, `from`, `from`, `from`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
 
-/// Whether a failure means the link to the computer is gone, so that the
-/// request may be tried again on a new one.
+/// Whether a failure means the link was lost and can be redialled.
 bool linkLost({required FailureCode code}) =>
     RustLib.instance.api.crateApiSimpleLinkLost(code: code);
 
@@ -629,6 +628,13 @@ enum FailureCode {
   /// Input may or may not have reached the session.
   inputUncertain,
   image,
+
+  /// The host removed, disabled or denied this device's access. Only the
+  /// user may initiate another connection.
+  accessDenied,
+
+  /// The current attachment can be read again, but input is no longer ready.
+  notReady,
 }
 
 /// The modifier keys held with a key.

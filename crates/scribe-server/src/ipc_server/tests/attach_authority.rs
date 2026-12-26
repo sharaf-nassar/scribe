@@ -157,25 +157,80 @@ async fn admitting_a_connection_that_lost_its_window_removes_its_sink() {
 #[tokio::test]
 async fn a_creator_that_lost_its_window_is_not_left_attached_to_what_it_created() {
     let fixture = transfer_fixture([None, None]).await;
-    let (creator, _client) = ci_test_writer();
+    let (writer, mut client) = ci_test_writer();
+    let creator =
+        Creator { writer: &writer, split_direction: None, resume_requested: false, seeded: true };
     let id = fixture.left_session;
-    {
-        let sessions = fixture.server.live_sessions.read().await;
-        let mut sinks = lock_sinks(&sessions[&id].handles.client_writer);
-        sinks.set_sole(Arc::clone(&creator));
-    }
-    // Not in the window's share: displaced, or removed from it, mid-create.
-    let context = ClientDispatchContext {
-        server: &fixture.server,
-        writer: &creator,
-        window_id: fixture.source_window,
-        is_remote: true,
+    let ids = StartSessionIds {
+        session: id,
+        workspace: fixture.left_workspace,
+        window: fixture.source_window,
     };
+    let server = &fixture.server;
+    {
+        let sessions = server.live_sessions.read().await;
+        let shares = server.window_shares.read().await;
+        let mut wm = server.workspace_manager.write().await;
+        let session = &sessions[&id];
+        // Displaced during spawn: not even a temporary live sink may see startup bytes.
+        assert!(!admit_created_session(&creator, ids, session, &shares, &mut wm));
+        let output = ServerMessage::PtyOutput { session_id: id, data: b"startup".to_vec() };
+        send_to_client(&session.handles.client_writer, Some(1), &output);
+    }
+    assert!(!has_sink(server, id, &writer).await);
+    assert!(!session_attached(&server.live_sessions, id, &writer).await);
+    writer.send(&ServerMessage::Bell { session_id: id });
+    assert!(matches!(next_frame(&mut client, "marker").await, ServerMessage::Bell { .. }));
+}
 
-    admit_created_session(&context, id).await;
+#[tokio::test]
+async fn a_refused_create_keeps_the_recovered_history_for_retry() {
+    let fixture = transfer_fixture([None, None]).await;
+    let server = &fixture.server;
+    let (mut snapshots, _) = serialize_live_for_handoff(&server.live_sessions).await;
+    let replay = snapshots.pop().unwrap().session_replay.unwrap();
+    let launch = "recovered";
+    server.recovered_sessions.lock().unwrap().insert(launch.into(), replay);
+    let (writer, mut client) = ci_test_writer();
+    // Dispatch has already authorized the create, but this writer has since lost the window.
+    let mut context = ClientDispatchContext {
+        server,
+        writer: &writer,
+        window_id: fixture.source_window,
+        is_remote: false,
+    };
+    let request =
+        CreateSessionRequest::from_message(create_naming(Some(launch), "/bin/cat")).unwrap();
+    handle_create_session(request, &mut context).await;
+    assert_eq!(server.live_sessions.read().await.len(), 2);
+    assert_eq!(
+        server.workspace_manager.read().await.sessions_for_window(fixture.source_window).len(),
+        2
+    );
+    assert!(server.recovered_sessions.lock().unwrap().contains_key(launch));
+    writer.send(&ServerMessage::Bell { session_id: fixture.left_session });
+    assert!(matches!(next_frame(&mut client, "marker").await, ServerMessage::Bell { .. }));
+}
 
-    assert!(!has_sink(&fixture.server, id, &creator).await);
-    assert!(!session_attached(&fixture.server.live_sessions, id, &creator).await);
+#[tokio::test]
+async fn a_session_list_rechecks_the_recipient_after_branch_resolution() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let server = &fixture.server;
+    let id = fixture.left_session;
+    server.live_sessions.write().await.get_mut(&id).unwrap().meta.cwd = Some("/work/old".into());
+    // Queue displacement behind the first snapshot's share guard. It wins
+    // when the Git lookup releases the registries.
+    let busy = server.workspace_manager.write().await;
+    let list = handle_list_sessions(server, &fixture.writer, fixture.source_window, true);
+    let displace = async {
+        server.window_shares.write().await.remove(&fixture.source_window);
+    };
+    tokio::join!(biased; list, displace, async { drop(busy) });
+    fixture.writer.send(&ServerMessage::Bell { session_id: id });
+    assert!(matches!(
+        next_frame(&mut fixture.client_read, "marker").await,
+        ServerMessage::Bell { .. }
+    ));
 }
 
 /// A re-home ends the attachment of every sink left on the moved session, not
@@ -555,11 +610,7 @@ async fn an_exit_while_attach_waits_for_authority_installs_no_sink() {
         &ids,
         &[],
         &server.live_sessions,
-        crate::attach_flow::AttachClientContext {
-            writer: &writer,
-            authority: &authority,
-            additive: false,
-        },
+        crate::attach_flow::AttachClientContext { writer: &writer, authority: &authority },
     );
     tokio::pin!(attach);
     assert!(futures_util::poll!(&mut attach).is_pending());

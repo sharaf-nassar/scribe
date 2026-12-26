@@ -90,6 +90,7 @@ async fn cancelling_input_discards_the_stream_and_cached_control() {
     let (stream, mut peer) = tokio::io::duplex(1024);
     let mut observer = Observer {
         stream: Some(Box::new(stream)),
+        shutdown: None,
         next_request: 1,
         attachment: Some("attachment".into()),
         control_available: true,
@@ -128,6 +129,7 @@ async fn a_shared_session_types_with_epoch_zero_and_offers_no_claim() {
     let (stream, mut peer) = tokio::io::duplex(1024);
     let mut observer = Observer {
         stream: Some(Box::new(stream)),
+        shutdown: None,
         next_request: 1,
         attachment: Some("attachment".into()),
         control_available: true,
@@ -158,6 +160,7 @@ async fn a_shared_session_types_with_epoch_zero_and_offers_no_claim() {
 fn project_observer(stream: tokio::io::DuplexStream) -> Observer {
     Observer {
         stream: Some(Box::new(stream)),
+        shutdown: None,
         next_request: 1,
         attachment: None,
         control_available: true,
@@ -179,7 +182,7 @@ async fn answer(
 
 /// A computer that ends the connection is not refusing the request it was
 /// reading: the link is gone, and the caller is told so apart from a refusal
-/// on a link that stays up, which is what lets a phone dial again.
+/// on a link that stays up. A queued request must see the same reason.
 #[tokio::test]
 async fn a_computer_ending_the_connection_is_told_apart_from_a_refusal() {
     let (stream, mut peer) = tokio::io::duplex(1024);
@@ -199,8 +202,39 @@ async fn a_computer_ending_the_connection_is_told_apart_from_a_refusal() {
     let ended = observer.sessions().await;
     assert!(matches!(ended, Err(ClientError::Shutdown(Refusal::AccessRevoked))), "{ended:?}");
     assert!(observer.stream.is_none());
-    assert!(matches!(observer.sessions().await, Err(ClientError::Closed)));
+    for result in [
+        observer.sessions().await.map(|_| ()),
+        observer.frame(0, true).await.map(|_| ()),
+        observer.release().await.map(|_| ()),
+        observer.detach().await,
+    ] {
+        assert!(matches!(result, Err(ClientError::Shutdown(Refusal::AccessRevoked))), "{result:?}");
+    }
     drop(host.await.unwrap());
+}
+
+/// The computer says why and closes between two requests, so the next request
+/// cannot be sent. The reason it left is reported, not the failed write; a
+/// computer that left none is a lost link.
+#[tokio::test]
+async fn a_reason_left_before_the_close_outlives_the_failed_request() {
+    for left in [Some(Refusal::AccessRevoked), None] {
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let mut observer = project_observer(stream);
+        if let Some(reason) = left {
+            framing::write(&mut peer, &Response::Shutdown { reason }, RESPONSE_LIMIT)
+                .await
+                .unwrap();
+        }
+        drop(peer);
+        let ended = observer.sessions().await;
+        match left {
+            Some(_) => {
+                assert!(matches!(ended, Err(ClientError::Shutdown(Refusal::AccessRevoked))));
+            }
+            None => assert!(matches!(ended, Err(ClientError::Wire(WireError::Io(_))))),
+        }
+    }
 }
 
 fn sample_project(problem: &str) -> crate::project::Project {

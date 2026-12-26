@@ -93,9 +93,15 @@ pub enum GitRefWatchError {
 }
 
 #[derive(Clone, Debug)]
+struct Worktree {
+    git_dir: PathBuf,
+    last_registration: u64,
+}
+
+#[derive(Clone, Debug)]
 struct Repository {
-    // Canonical worktree root -> private Git directory.
-    worktrees: BTreeMap<PathBuf, PathBuf>,
+    // Keyed by canonical worktree root.
+    worktrees: BTreeMap<PathBuf, Worktree>,
     common_dir: PathBuf,
 }
 
@@ -130,7 +136,8 @@ impl Repository {
     }
 
     fn from_resolved_paths(root: PathBuf, git_dir: PathBuf, common_dir: PathBuf) -> Self {
-        Self { worktrees: BTreeMap::from([(root, git_dir)]), common_dir }
+        let worktree = Worktree { git_dir, last_registration: 0 };
+        Self { worktrees: BTreeMap::from([(root, worktree)]), common_dir }
     }
 }
 
@@ -339,7 +346,10 @@ fn watch_paths(repository: &Repository, native: bool) -> Vec<(PathBuf, Recursive
     let mut paths = BTreeMap::new();
     if native {
         paths.extend(
-            repository.worktrees.values().cloned().map(|path| (path, RecursiveMode::NonRecursive)),
+            repository
+                .worktrees
+                .values()
+                .map(|tree| (tree.git_dir.clone(), RecursiveMode::NonRecursive)),
         );
         paths.insert(repository.common_dir.clone(), RecursiveMode::NonRecursive);
     } else {
@@ -543,11 +553,11 @@ impl WatchedRepository {
         Ok(Self { repository, snapshot: None, baseline_failures: 0, backend, registration })
     }
 
-    fn retain_roots(&mut self, roots: &BTreeSet<PathBuf>) -> bool {
-        self.repository.worktrees.retain(|root, git_dir| {
-            let keep = roots.contains(root);
-            if !keep && git_dir != &self.repository.common_dir {
-                self.backend.unwatch(git_dir);
+    fn retain_roots(&mut self, roots: &BTreeSet<PathBuf>, cutoff: u64) -> bool {
+        self.repository.worktrees.retain(|root, tree| {
+            let keep = tree.last_registration >= cutoff || roots.contains(root);
+            if !keep && tree.git_dir != self.repository.common_dir {
+                self.backend.unwatch(&tree.git_dir);
             }
             keep
         });
@@ -806,25 +816,27 @@ impl GitRefWatcherControl {
     /// Drop watches no longer covered by a session. Run on the blocking pool;
     /// this canonicalizes paths but never invokes Git.
     ///
-    /// The paths are resolved before the repository map is taken. Resolving
+    /// Take the registration cutoff before asking for session paths: a root
+    /// registered or revisited after that point may be missing from the list.
+    /// The paths are resolved with the repository map released. Resolving
     /// one touches the filesystem, and on a mount that has stopped answering
     /// it does not return; done under the map, that parked every registration
     /// and rescan behind the sweep. A sweep that is still resolving when the
     /// next one is due makes that one a no-op, so a dead mount parks one
     /// blocking thread and not one more every half minute.
-    pub fn retain_cwds(&self, cwds: &[PathBuf]) {
+    pub fn retain_cwds(&self, session_cwds: impl FnOnce() -> Vec<PathBuf>) {
         let Some(watcher) = self.watcher() else { return };
-        if lock_repositories(&watcher.repositories).is_empty() {
-            return;
-        }
         if self.sweeping.swap(true, Ordering::Acquire) {
             debug!("the previous git watch sweep is still resolving paths; skipping this one");
             return;
         }
-        let resolved: Vec<PathBuf> =
-            cwds.iter().filter_map(|cwd| cwd.canonicalize().ok()).collect();
+        let cutoff = watcher.registrations.load(Ordering::Relaxed);
+        if !lock_repositories(&watcher.repositories).is_empty() {
+            let resolved: Vec<_> =
+                session_cwds().into_iter().filter_map(|cwd| cwd.canonicalize().ok()).collect();
+            watcher.retain_resolved(&resolved, cutoff);
+        }
         self.sweeping.store(false, Ordering::Release);
-        watcher.retain_resolved(&resolved);
     }
 
     /// Transfer the internal push stream to its single server-side consumer.
@@ -904,10 +916,9 @@ impl GitRefWatcher {
         }
     }
 
-    /// Keep only the repositories and worktrees that contain one of `cwds`,
-    /// which are already resolved: nothing here touches the filesystem the
-    /// sessions live on, so it is safe under the repository map.
-    fn retain_resolved(&self, cwds: &[PathBuf]) {
+    /// Prune worktrees not covered by a resolved session path or a registration
+    /// since the cutoff. No session path lookup runs under the repository map.
+    fn retain_resolved(&self, cwds: &[PathBuf], cutoff: u64) {
         let mut repositories = lock_repositories(&self.repositories);
         let roots: BTreeSet<_> = repositories
             .values()
@@ -919,7 +930,7 @@ impl GitRefWatcher {
                 cwd.ancestors().find(|ancestor| roots.contains(*ancestor)).map(Path::to_path_buf)
             })
             .collect();
-        repositories.retain(|_, watched| watched.retain_roots(&retained));
+        repositories.retain(|_, watched| watched.retain_roots(&retained, cutoff));
     }
 
     /// Under the repository map, without Git: add the worktree to a repository
@@ -927,16 +938,19 @@ impl GitRefWatcher {
     /// its baseline outstanding. Entering it first is what keeps a ref change
     /// made while the baseline is taken: the worker finds the repository,
     /// sees the baseline is not in, and looks again once it is.
-    fn register(&self, repository: Repository) -> Result<Registered, GitRefWatchError> {
+    fn register(&self, mut repository: Repository) -> Result<Registered, GitRefWatchError> {
         let key = repository.common_dir.clone();
         let mut repositories = lock_repositories(&self.repositories);
+        let registration = self.registrations.fetch_add(1, Ordering::Relaxed);
+        for tree in repository.worktrees.values_mut() {
+            tree.last_registration = registration;
+        }
         if let Some(watched) = repositories.get_mut(&key) {
             let count = watched.repository.worktrees.len();
             watched.repository.worktrees.extend(repository.worktrees);
             watched.ensure_paths(&self.worker_tx)?;
             return Ok(Registered::Known { grew: count != watched.repository.worktrees.len() });
         }
-        let registration = self.registrations.fetch_add(1, Ordering::Relaxed);
         let watched =
             WatchedRepository::register(repository.clone(), &self.worker_tx, registration)?;
         repositories.insert(key, watched);
@@ -1637,7 +1651,7 @@ mod tests {
         let (registering, sweeping) = (Arc::clone(&control), Arc::clone(&control));
         let work = fixture.work.clone();
         let registering = std::thread::spawn(move || registering.watch_cwd(&work));
-        let sweeping = std::thread::spawn(move || sweeping.retain_cwds(&[]));
+        let sweeping = std::thread::spawn(move || sweeping.retain_cwds(Vec::new));
         // Long enough for both to have discovered the repository and queued.
         std::thread::sleep(Duration::from_millis(300));
 
@@ -1681,17 +1695,50 @@ mod tests {
         let link = fixture.base.join("link-to-work");
         std::os::unix::fs::symlink(&fixture.work, &link).expect("link to the checkout");
         let control = GitRefWatcherControl::new(true);
-        let watched = || {
+        let watched_count = || {
             let watcher = control.watcher().expect("running");
             lock_repositories(&watcher.repositories).len()
         };
 
         assert!(control.watch_cwd(&fixture.work).expect("watch repository"));
-        control.retain_cwds(std::slice::from_ref(&link));
-        assert_eq!(watched(), 1, "the sweep did not resolve the session's path");
+        control.retain_cwds(|| vec![link.clone()]);
+        assert_eq!(watched_count(), 1, "the sweep did not resolve the session's path");
 
-        control.watcher().expect("running").retain_resolved(std::slice::from_ref(&link));
-        assert_eq!(watched(), 0, "a path was resolved under the repository map");
+        let watcher = control.watcher().expect("running");
+        let cutoff = watcher.registrations.load(super::Ordering::Relaxed);
+        watcher.retain_resolved(std::slice::from_ref(&link), cutoff);
+        assert_eq!(watched_count(), 0, "a path was resolved under the repository map");
+    }
+
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Git runs outside the repository map]]
+    #[test]
+    fn sweep_preserves_new_and_revisited_worktrees_after_the_session_snapshot() {
+        let main = Fixture::new();
+        let other = Fixture::new();
+        let linked = main.base.join("linked");
+        run(&main.work, ["worktree", "add", "-b", "linked", linked.to_str().expect("path")]);
+        let control = GitRefWatcherControl::new(true);
+        assert!(control.watch_cwd(&main.work).expect("watch main"));
+        assert!(control.watch_cwd(&linked).expect("watch linked"));
+
+        control.retain_cwds(|| {
+            let snapshot = vec![main.work.clone()];
+            assert!(control.watch_cwd(&other.work).expect("enter another repository"));
+            assert!(!control.watch_cwd(&linked).expect("return to watched worktree"));
+            snapshot
+        });
+        let watcher = control.watcher().expect("running");
+        let repositories = lock_repositories(&watcher.repositories);
+        assert!(repositories.contains_key(&other.work.join(".git")), "new repository lost");
+        let roots = &repositories[&main.work.join(".git")].repository.worktrees;
+        assert!(roots.contains_key(&linked), "revisited worktree lost");
+        assert!(roots.contains_key(&main.work), "snapshotted worktree lost");
+        drop(repositories);
+
+        control.retain_cwds(|| vec![main.work.clone()]);
+        let remaining = lock_repositories(&watcher.repositories);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[&main.work.join(".git")].repository.worktrees.len(), 1);
     }
 
     /// A new repository is entered into the map before its baseline is taken,
@@ -2026,7 +2073,7 @@ mod tests {
             .expect("fixture is a linked worktree");
 
         assert!(linked.join(".git").is_file());
-        let git_dir = &repo.worktrees[&linked];
+        let git_dir = &repo.worktrees[&linked].git_dir;
         assert_ne!(git_dir, &repo.common_dir);
         assert_eq!(repo.common_dir, fixture.work.join(".git"));
         assert!(watch_paths(&repo, true).contains(&(git_dir.clone(), RecursiveMode::NonRecursive)));
@@ -2088,7 +2135,7 @@ mod tests {
 
         let subdir = fixture.work.join("subdir");
         fs::create_dir(&subdir).expect("create subdir");
-        control.retain_cwds(&[subdir]);
+        control.retain_cwds(|| vec![subdir]);
         {
             let running = control.lock();
             let watcher = &running.as_ref().expect("running").watcher;
@@ -2107,7 +2154,7 @@ mod tests {
             .expect("main push");
         assert_eq!(event.repository_root, fixture.work);
         assert_eq!(event.head_sha, head);
-        control.retain_cwds(&[]);
+        control.retain_cwds(Vec::new);
         assert!(control.watch_cwd(&fixture.work).expect("watch was released"));
     }
 

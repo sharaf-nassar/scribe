@@ -63,14 +63,8 @@ async fn a_session_list_names_a_resume_command_to_this_machine_only() {
         ProgramResumeState::new(None, Some(pi_session()));
 
     for (is_remote, expected) in [(false, Some(pi_session())), (true, None)] {
-        handle_list_sessions(
-            &fixture.server.live_sessions,
-            &fixture.server.workspace_manager,
-            &fixture.writer,
-            fixture.source_window,
-            is_remote,
-        )
-        .await;
+        handle_list_sessions(&fixture.server, &fixture.writer, fixture.source_window, is_remote)
+            .await;
         let ServerMessage::SessionList { sessions, .. } =
             next_frame(&mut fixture.client_read, "session list").await
         else {

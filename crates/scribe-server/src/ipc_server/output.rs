@@ -242,8 +242,8 @@ impl AttachedSinks {
     /// session, which has no replay to race and so needs no buffering. Reattach
     /// goes through [`AttachedSinks::begin_attach`] instead.
     ///
-    /// The sink is not yet attached: the create path calls
-    /// [`AttachedSinks::admit`] once the session is announced and registered.
+    /// The create path calls [`AttachedSinks::admit`] under the same lock
+    /// before it announces the session or starts the reader.
     pub(super) fn set_sole(&mut self, writer: SharedWriter) {
         self.sinks.clear();
         // A freshly created session has no scene, so this sink's empty scene
@@ -479,14 +479,6 @@ impl AttachedSinks {
         let mut typed: Vec<_> = self.sinks.iter().filter(|s| s.admitted && s.typed > 0).collect();
         typed.sort_by_key(|sink| std::cmp::Reverse(sink.typed));
         typed.into_iter().map(|sink| &sink.writer).collect()
-    }
-
-    /// End `writer`'s attachment and leave its sink in place, for a session
-    /// this connection is closing: it still has to be sent `SessionExited`.
-    pub(super) fn revoke(&mut self, writer: &SharedWriter) {
-        if let Some(sink) = self.sinks.iter_mut().find(|s| Arc::ptr_eq(&s.writer, writer)) {
-            sink.admitted = false;
-        }
     }
 
     /// End every connection's attachment and leave the sinks in place. A
@@ -1742,11 +1734,8 @@ mod tests {
             sinks.admit(writer);
         }
 
-        sinks.revoke(&closer);
-        assert!(!sinks.is_attached(&closer) && sinks.contains(&closer));
-        assert!(sinks.is_attached(&viewer), "revoking one connection leaves the others");
-
         sinks.revoke_all();
+        assert!(!sinks.is_attached(&closer) && sinks.contains(&closer));
         assert!(!sinks.is_attached(&viewer) && sinks.contains(&viewer));
 
         let exited = ServerMessage::SessionExited { session_id: id, exit_code: None, signal: None };

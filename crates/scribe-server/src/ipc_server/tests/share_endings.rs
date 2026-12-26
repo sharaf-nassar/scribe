@@ -438,16 +438,20 @@ async fn a_session_filed_while_the_last_one_closes_keeps_the_remotes_in() {
     told(&mut laptop).await;
 
     let shares = server.window_shares.write().await;
-    let close = {
-        let (server, writer) = (server.clone(), Arc::clone(&owner.writer));
-        tokio::spawn(async move { handle_close_session(closing, &server, &writer).await })
+    let context = ClientDispatchContext {
+        server: &server,
+        writer: &owner.writer,
+        window_id: owner.window_id,
+        is_remote: false,
     };
-    tokio::time::sleep(SILENCE).await;
+    let close = handle_close_session(closing, &context);
+    tokio::pin!(close);
+    assert!(futures_util::poll!(&mut close).is_pending());
     let mut manager = server.workspace_manager.write().await;
     manager.assign_session_to_window(laptop.window_id, fixture.right_session);
     drop(manager);
     drop(shares);
-    close.await.unwrap();
+    close.await;
 
     assert_eq!(standing(&told(&mut laptop).await), ["exited"]);
     let window = laptop.window_id;
@@ -464,6 +468,7 @@ async fn claiming_a_window_that_was_killed_leaves_nothing_behind() {
     let Adopted { fixture, program: _program, laptop, owner } = adopted(allowing()).await;
     let window = owner.window_id;
     owner.sends(ClientMessage::CloseWindow { window_id: window }).await;
+    assert!(!fixture.server.window_shares.read().await.contains_key(&window));
     detach_client_window(window, &fixture.server, &owner.writer, false).await;
     detach_client_window(window, &fixture.server, &laptop.writer, false).await;
 
@@ -593,21 +598,67 @@ async fn a_mirror_of_a_tab_that_moved_away_ends() {
     );
 }
 
-/// Two clients of the owning machine each close one of a window's last two
-/// sessions. A session stays filed under the window until it is torn down, so
-/// each close used to see the other's still there, and the remotes were told
-/// by neither. The second close to ask puts them out.
 // @lat: [[server#Remote Control#Sharing#When the owning machine's view goes]]
 #[tokio::test]
 async fn closing_the_last_two_sessions_at_once_still_tells_the_remotes() {
     let Adopted { fixture, program: _program, mut laptop, owner } = adopted(allowing()).await;
-    let (server, window) = (&fixture.server, laptop.window_id);
+    owner
+        .sends(ClientMessage::AttachSessions {
+            session_ids: vec![fixture.right_session],
+            dimensions: Vec::new(),
+        })
+        .await;
     told(&mut laptop).await;
-
-    // Both closes get this far before either tears its session down.
-    put_remotes_out(server, window, &owner.writer, Some(fixture.right_session)).await;
-    assert_eq!(standing(&told(&mut laptop).await), Vec::<String>::new());
-    put_remotes_out(server, window, &owner.writer, Some(fixture.left_session)).await;
-
+    tokio::join!(biased;
+        owner.sends(ClientMessage::CloseSession { session_id: fixture.right_session }),
+        owner.sends(ClientMessage::CloseSession { session_id: fixture.left_session }),
+    );
     assert_eq!(standing(&told(&mut laptop).await), ["ended: WindowClosed", "displaced"]);
+}
+
+#[tokio::test]
+async fn a_takeover_between_dispatch_and_close_preserves_the_new_controllers_sessions() {
+    let fixture = transfer_fixture([None, None]).await;
+    let server = &fixture.server;
+    let old = Controller::joins(&fixture, remote(), ClaimIntent::Takeover).await;
+    let window_id = old.window_id;
+    let close = ClientMessage::CloseWindow { window_id };
+    assert!(connection_may_type(&server.window_shares, window_id, &old.writer, &close).await);
+    let next = Controller::joins(&fixture, remote(), ClaimIntent::Takeover).await;
+    let context = ClientDispatchContext { server, writer: &old.writer, window_id, is_remote: true };
+    // Even in the gap between changing the share and detaching the old sink,
+    // neither the session close nor the window close may commit.
+    attach_alongside(&server.live_sessions, fixture.left_session, &old.writer).await;
+    handle_close_session(fixture.left_session, &context).await;
+    handle_close_window(window_id, &context).await;
+    assert_eq!(server.live_sessions.read().await.len(), 2);
+    assert_eq!(is_in_the_window(&next, fixture.left_session).await, (true, true));
+}
+
+#[tokio::test]
+async fn enabling_sharing_while_the_host_attaches_keeps_the_new_viewer() {
+    let fixture = transfer_fixture([None, None]).await;
+    let server = &fixture.server;
+    let host = Controller::joins(&fixture, ControllerIdentity::Local, ClaimIntent::Takeover).await;
+    let busy = server.workspace_manager.write().await;
+    let id = fixture.left_session;
+    let size = viewport(123, 37);
+    let attach =
+        host.sends(ClientMessage::AttachSessions { session_ids: vec![id], dimensions: vec![size] });
+    tokio::pin!(attach);
+    assert!(futures_util::poll!(&mut attach).is_pending());
+    drop(busy);
+    let snapshot = SharingSnapshot {
+        mode: scribe_config::SharingMode::FreeForAll,
+        ..SharingSnapshot::default()
+    };
+    *server.remote_control.sharing.lock().unwrap() = snapshot;
+    reconcile_shares_for_mode_change(server, snapshot).await;
+    let guest = Controller::joins(&fixture, remote(), ClaimIntent::Join).await;
+    assert_eq!(is_in_the_window(&guest, id).await, (true, true));
+    attach.await;
+    assert_eq!(is_in_the_window(&guest, id).await, (true, true));
+    let shares = server.window_shares.read().await;
+    let owner = shares[&host.window_id].participant_for_writer(&host.writer).unwrap();
+    assert_eq!(owner.viewports.get(&id), Some(&size));
 }

@@ -50,9 +50,9 @@ use scribe_image_decode::{
 use scribe_pty::graphics_framing::{
     GraphicsEvent, GraphicsFailure, GraphicsFailureCategory, GraphicsFramer, GraphicsProtocol,
     GraphicsStorageBudget, GraphicsStorageClass, GraphicsStorageRejection, GraphicsStorageVec,
-    KittyAction, KittyChunkState, KittyCommand, KittyCommandControls, KittyCompression,
-    KittyControlPresence, KittyFormat, PendingGraphicsTransfer, RawByteRange, RawBytes,
-    SixelCommand, SixelMode,
+    KittyAction, KittyChunkHint, KittyChunkState, KittyCommand, KittyCommandControls,
+    KittyCompression, KittyControlPresence, KittyFormat, PendingGraphicsTransfer, RawByteRange,
+    RawBytes, SixelCommand, SixelMode,
 };
 use unicode_width::UnicodeWidthChar;
 use vte::ansi::Processor as AnsiProcessor;
@@ -1822,6 +1822,7 @@ impl SessionTerminal {
                     protocol: GraphicsProtocol::Kitty,
                     category: GraphicsFailureCategory::TruncatedSequence,
                     limit: None,
+                    kitty_chunk: None,
                     image_id: pending.controls.image_id,
                     placement_id: pending.controls.placement_id,
                     // The transfer's first chunk set the quiet level for every
@@ -2222,6 +2223,8 @@ impl SessionTerminal {
                 records: plan.records,
                 framing: self.framer.export_partial(),
                 pending_kitty,
+                // The live session owns the latch independently of this seam.
+                latched: None,
             },
         }
     }
@@ -2393,11 +2396,59 @@ impl SessionTerminal {
                 )?;
             }
             GraphicsEvent::Failure(framing) => {
-                let reason = framing_reason(framing.category);
-                self.append_decode_failure(SeamFailure { framing, reason }, staged)?;
+                let failure = self.framing_failure(framing, staged);
+                self.append_decode_failure(failure, staged)?;
             }
         }
         Ok(())
+    }
+
+    /// A rejected command never reaches the decoder, but it still ends the
+    /// pending transfer, exactly as a valid one that cannot continue it does.
+    /// Unless it names another image it was that transfer's next chunk, and
+    /// owes the first chunk's one addressed reply.
+    fn framing_failure(
+        &mut self,
+        mut framing: GraphicsFailure,
+        staged: &mut StagedRead,
+    ) -> SeamFailure {
+        let reason = framing_reason(framing.category);
+        if let Some(chunk) = framing.kitty_chunk {
+            if let Some(failure) = self.discarded_kitty_chunk(framing.range, chunk) {
+                return failure;
+            }
+            if let Some(pending) = &self.pending_kitty_decode
+                && (framing.image_id.is_none() || framing.image_id == pending.controls.image_id)
+            {
+                framing.image_id = pending.controls.image_id;
+                framing.placement_id = pending.controls.placement_id;
+                framing.quiet = pending.controls.quiet;
+            }
+            if let Some(pending) = self.pending_kitty_decode.take() {
+                staged.completed_kitty_transfer = Some(pending);
+            }
+            if chunk.more {
+                self.discarding_kitty =
+                    Some(DiscardedKittyTransfer { reason, quiet: framing.quiet });
+            }
+        }
+        SeamFailure { framing, reason }
+    }
+
+    fn discarded_kitty_chunk(
+        &mut self,
+        range: RawByteRange,
+        chunk: KittyChunkHint,
+    ) -> Option<SeamFailure> {
+        let discarded = self.discarding_kitty.take()?;
+        if !chunk.continuation {
+            return None;
+        }
+        if chunk.more {
+            self.discarding_kitty = Some(discarded);
+        }
+        let reply = ReplyAddress { quiet: discarded.quiet, ..ReplyAddress::NONE };
+        Some(kitty_failure(range, discarded.reason, reply))
     }
 
     /// Record one image string that completed while the capability was off.
@@ -2439,27 +2490,21 @@ impl SessionTerminal {
         command: KittyCommand,
         staged: &mut StagedRead,
     ) -> Result<(), SessionTerminalError> {
-        if let Some(discarded) = self.discarding_kitty.take()
-            && command.is_bare_chunk()
-        {
-            if command.chunk_state == KittyChunkState::More {
-                self.discarding_kitty = Some(discarded);
-            }
-            let reply = ReplyAddress { quiet: discarded.quiet, ..ReplyAddress::NONE };
-            return self
-                .append_decode_failure(kitty_failure(range, discarded.reason, reply), staged);
-        }
         let more = command.chunk_state == KittyChunkState::More;
-        let quiet = self.reply_address(&command).quiet;
+        let chunk = KittyChunkHint { continuation: command.is_bare_chunk(), more };
+        if let Some(failure) = self.discarded_kitty_chunk(range, chunk) {
+            return self.append_decode_failure(failure, staged);
+        }
         self.stage_live_kitty_event(range, command, staged)?;
-        if more && self.pending_kitty_decode.is_none() {
-            // More was announced and nothing is accumulating it.
-            let reason = if self.images_enabled {
-                TerminalImageRejectionReason::MalformedControl
-            } else {
-                TerminalImageRejectionReason::PolicyDisabled
-            };
-            self.discarding_kitty = Some(DiscardedKittyTransfer { reason, quiet });
+        // Keep the exact failure, including causes that share a framing category.
+        if more
+            && let Some(SessionTerminalOutput::Image {
+                boundary: TerminalImageBoundary::Failure { reason, framing },
+                ..
+            }) = staged.outputs.as_slice().last()
+        {
+            self.discarding_kitty =
+                Some(DiscardedKittyTransfer { reason: *reason, quiet: framing.quiet });
         }
         Ok(())
     }
@@ -3302,6 +3347,7 @@ impl FailureSite {
                 protocol: self.protocol,
                 category: rejection_category(reason),
                 limit: None,
+                kitty_chunk: None,
                 quiet: self.reply.quiet,
                 image_id: self.reply.image_id,
                 placement_id: self.reply.placement_id,
@@ -3583,6 +3629,19 @@ impl PtyTerminalImageState {
     ) -> Result<(), SessionTerminalError> {
         self.scene_revision = self.scene_revision.saturating_add(1);
         self.terminal.restore_handoff(state, install)
+    }
+
+    /// A disabled successor must still swallow the rest of a split image string.
+    pub(crate) fn restore_framing_only(
+        &mut self,
+        state: &SessionImageHandoff,
+    ) -> Result<(), SessionTerminalError> {
+        self.terminal
+            .framer
+            .restore_partial(&state.framing)
+            .map_err(SessionTerminalError::Storage)?;
+        self.terminal.pending_transfer = self.terminal.framer.pending_transfer();
+        Ok(())
     }
 
     /// Borrow the session seam a bounded handoff export reads from.
@@ -4722,8 +4781,7 @@ mod policy_gate_tests {
     }
 
     /// The first chunk arrived before any viewer latched, so there is no
-    /// transfer for the rest to complete. A latch landing mid-transfer — which
-    /// every upgrade produces, since restored sessions start unlatched — must
+    /// transfer for the rest to complete. A latch landing mid-transfer must
     /// not turn each remaining chunk into a command of its own: read alone
     /// they have no identifier and no quiet level, and a megabyte PNG is
     /// hundreds of them.
@@ -4757,6 +4815,73 @@ mod policy_gate_tests {
         assert_eq!(replies(&next), ["\x1b_Gi=7;OK\x1b\\"]);
     }
 
+    #[test]
+    fn malformed_final_chunk_retires_the_transfer_and_answers_its_first_chunk() {
+        let mut images = PtyTerminalImageState::new(private_policy());
+        drop(images.process_bytes(FIRST_CHUNK).unwrap());
+        let bad = images.process_bytes(b"\x1b_Gm=0;!!!!\x1b\\").unwrap();
+        assert_eq!(reasons(&bad), [TerminalImageRejectionReason::MalformedPayload]);
+        assert_eq!(replies(&bad), ["\x1b_Gi=7;EINVAL\x1b\\"]);
+        assert!(images.validation_pending_kitty_decode_state().is_none());
+        assert!(!images.holds_image_resources());
+        assert_eq!(replies(&images.process_bytes(KITTY).unwrap()), ["\x1b_Gi=7;OK\x1b\\"]);
+    }
+
+    /// The live path accepts chunks that repeat their opening controls and
+    /// ends the transfer on any other command, so a failure must do both too.
+    #[test]
+    fn a_failed_command_with_its_own_controls_also_ends_the_transfer() {
+        for (bad, reply) in [
+            ("\x1b_Gi=7,m=0;!!!!\x1b\\", "\x1b_Gi=7,p=3;EINVAL\x1b\\"),
+            ("\x1b_Ga=T,f=24,s=1,v=1,i=8,m=1;!!!!\x1b\\", "\x1b_Gi=8;EINVAL\x1b\\"),
+        ] {
+            let mut images = PtyTerminalImageState::new(private_policy());
+            let opening = b"\x1b_Ga=T,f=24,s=2,v=1,i=7,p=3,m=1;AQID\x1b\\";
+            drop(images.process_bytes(opening).unwrap());
+            assert_eq!(replies(&images.process_bytes(bad.as_bytes()).unwrap()), [reply]);
+            assert!(!images.holds_image_resources());
+            assert_eq!(replies(&images.process_bytes(KITTY).unwrap()), ["\x1b_Gi=7;OK\x1b\\"]);
+        }
+    }
+
+    #[test]
+    fn malformed_middle_chunk_uses_the_original_quiet_level_and_drops_the_tail() {
+        for quiet in [1, 2] {
+            let mut images = PtyTerminalImageState::new(private_policy());
+            let opening = format!("\x1b_Ga=T,f=24,s=3,v=1,i=7,p=3,q={quiet},m=1;AQID\x1b\\");
+            drop(images.process_bytes(opening.as_bytes()).unwrap());
+            let bad = images.process_bytes(b"\x1b_Gm=1,q=0;A\x1b\\").unwrap();
+            if quiet == 1 {
+                assert_eq!(replies(&bad), ["\x1b_Gi=7,p=3;EINVAL\x1b\\"]);
+            } else {
+                assert!(replies(&bad).is_empty());
+            }
+            assert!(!images.holds_image_resources());
+            let tail = images.process_bytes(b"\x1b_Gq=1,m=0;BAUG\x1b\\").unwrap();
+            assert_eq!(reasons(&tail), [TerminalImageRejectionReason::MalformedPayload]);
+            assert!(replies(&tail).is_empty());
+        }
+    }
+
+    #[test]
+    fn kitty_payload_overflow_answers_once_and_keeps_the_quota_reason() {
+        let mut images = PtyTerminalImageState::new(private_policy());
+        let data = format!("\x1b_Ga=T,f=24,s=1,v=1,i=7,q=0;{}\x1b\\", "A".repeat(4100));
+        let overflow = images.process_bytes(data.as_bytes()).unwrap();
+        assert_eq!(replies(&overflow), ["\x1b_Gi=7;ENOSPC\x1b\\"]);
+
+        drop(images.process_bytes(FIRST_CHUNK).unwrap());
+        let middle = format!("\x1b_Gm=1;{}\x1b\\", "A".repeat(4100));
+        let middle_overflow = images.process_bytes(middle.as_bytes()).unwrap();
+        assert_eq!(replies(&middle_overflow), ["\x1b_Gi=7;ENOSPC\x1b\\"]);
+        assert!(!images.holds_image_resources());
+        let tail = images.process_bytes(b"\x1b_Gm=0;!!!!\x1b\\").unwrap();
+        assert_eq!(reasons(&tail), [TerminalImageRejectionReason::QuotaExceeded]);
+        assert!(replies(&tail).is_empty());
+        let stray = images.process_bytes(FINAL_CHUNK).unwrap();
+        assert_eq!(reasons(&stray), [TerminalImageRejectionReason::MalformedControl]);
+    }
+
     /// The same leftover chunks follow a transfer an enabled session refused.
     /// Its first chunk is answered once; the rest are dropped in silence.
     #[test]
@@ -4775,8 +4900,8 @@ mod policy_gate_tests {
         assert_eq!(
             reasons(&tail),
             [
-                TerminalImageRejectionReason::MalformedControl,
-                TerminalImageRejectionReason::MalformedControl
+                TerminalImageRejectionReason::InvalidDimensions,
+                TerminalImageRejectionReason::InvalidDimensions
             ]
         );
         assert!(replies(&tail).is_empty(), "a dropped chunk was answered: {:?}", replies(&tail));

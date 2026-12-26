@@ -777,7 +777,8 @@ pub(crate) async fn hand_off_to_peer(peer_fd: OwnedFd, sources: HandoffSources<'
 /// * **Elsewhere (macOS, BSD):** the two adjacent system calls between the
 ///   look and the close. A shutdown there would discard queued bytes without
 ///   refusing new ones, so there is no second look. An ACK landing in that
-///   gap is accepted and lost. Closing it needs a protocol change.
+///   gap is accepted and lost. The receiver checks for the resulting
+///   rollback while waiting for ownership and again under the singleton lock.
 pub(crate) fn close_peer_unless_acknowledged(peer_fd: OwnedFd) -> bool {
     if take_queued_ack(&peer_fd) || refuse_then_look_again(&peer_fd) {
         return true;
@@ -1409,19 +1410,51 @@ pub fn receive_handoff() -> Result<ReceivedHandoff, ScribeError> {
 
     // Publish before the ACK: once the old server exits, clients must be
     // able to queue in our backlog throughout session restoration.
-    let listener = acknowledge_handoff(
-        fd,
-        crate::updater::post_upgrade::installer_status(),
-        &server_socket_path(),
-    )?;
+    let lock_file = crate::ipc_server::open_server_lock()?;
+    let socket_path = server_socket_path();
+    let (listener, takeover) =
+        acknowledge_handoff(fd, crate::updater::post_upgrade::installer_status(), &socket_path)?;
 
     // The old process releases its advisory lock only after observing the ACK
     // and defusing the handed-off PTYs. Keep the replacement out of its accept
     // loop until it owns that lock itself, so every post-upgrade server remains
     // protected by the same singleton contract as a cold start.
-    let lock = Some(crate::ipc_server::acquire_server_lock()?);
+    let lock = Some(wait_for_handoff_lock(lock_file, &takeover)?);
 
     Ok((state, fds, lock, listener))
+}
+
+/// A successful send can race the sender's last read and close on macOS.
+/// A rollback proves refusal; a slow predecessor alone never does. Check
+/// again *under* the lock so even a later exit cannot revive a stale handoff.
+pub(crate) fn wait_for_handoff_lock(
+    mut file: std::fs::File,
+    takeover: &SocketTakeover<'_>,
+) -> Result<nix::fcntl::Flock<std::fs::File>, ScribeError> {
+    use nix::errno::Errno;
+    use nix::fcntl::{Flock, FlockArg};
+
+    let check_listener = || {
+        if takeover.still_published()? {
+            Ok(())
+        } else {
+            Err(ScribeError::IpcError {
+                reason: "handoff listener was replaced after the ACK".to_owned(),
+            })
+        }
+    };
+    loop {
+        match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+            Ok(lock) => {
+                check_listener()?;
+                return Ok(lock);
+            }
+            Err((retry, Errno::EAGAIN | Errno::EINTR)) => file = retry,
+            Err((_, error)) => return Err(std::io::Error::from(error).into()),
+        }
+        check_listener()?;
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 /// Whether the old server has closed or shut down its end of the handoff
@@ -1452,11 +1485,11 @@ fn send_upgrade_request(fd: RawFd) -> Result<(), ScribeError> {
 /// Stage the replacement listener, publish the installer's protection
 /// marker, then publish the socket and acknowledge. After a complete ACK
 /// this process owns the sessions; no later status error may stop it.
-pub(crate) fn acknowledge_handoff(
+pub(crate) fn acknowledge_handoff<'a>(
     fd: RawFd,
     status: &crate::updater::post_upgrade::InstallerStatus,
-    socket_path: &Path,
-) -> Result<tokio::net::UnixListener, ScribeError> {
+    socket_path: &'a Path,
+) -> Result<(tokio::net::UnixListener, SocketTakeover<'a>), ScribeError> {
     // A receiver stalled while reading state must not overwrite the marker
     // of an upgrade that has since succeeded.
     ensure_sender_waiting(fd)?;
@@ -1477,7 +1510,7 @@ pub(crate) fn acknowledge_handoff(
         return Err(error);
     }
     status.committed();
-    Ok(listener)
+    Ok((listener, takeover))
 }
 
 /// Receiver-only: the sender must still be able to roll back a stopped

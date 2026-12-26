@@ -360,6 +360,9 @@ pub struct DisplayOnlyTerminal {
     /// configured `terminal.scrollback_lines` through
     /// [`Self::set_scrollback_lines`].
     scrollback_lines: usize,
+    /// Capacity asked for on the alternate screen, where the primary grid it
+    /// applies to is hidden. [`Self::trim_to_scrollback`] takes it up.
+    deferred_scrollback: Option<usize>,
     /// Rows this grid has dropped off the top of its scrollback without an
     /// explicit trim. See [`Self::evictions`].
     evictions: Evictions,
@@ -440,6 +443,7 @@ impl DisplayOnlyTerminal {
             content_revision: 0,
             content_stale: false,
             scrollback_lines,
+            deferred_scrollback: None,
             evictions: Evictions { grid: NEXT_GRID_ID.fetch_add(1, Ordering::Relaxed), rows: 0 },
             history_rows: 0,
             history: Arc::default(),
@@ -833,10 +837,14 @@ impl DisplayOnlyTerminal {
     /// rows already held drops the oldest of them, exactly as the server's own
     /// grid does on the same config reload, so the caller forwards the count to
     /// the absolute-row anchors the way it does for [`Self::trim_history`], and
-    /// the selection goes for the reason given there. Rows dropped from the
-    /// primary screen while the alternate screen is showing are not counted:
-    /// the hidden grid's history cannot be read.
+    /// the selection goes for the reason given there. A shrink while on the
+    /// alternate screen is counted by the first step back on the primary.
     pub fn set_scrollback_lines(&mut self, scrollback_lines: usize) -> usize {
+        if self.on_alt_screen() {
+            // set_options would drop hidden rows that nothing can count.
+            self.deferred_scrollback = Some(scrollback_lines);
+            return 0;
+        }
         if scrollback_lines == self.scrollback_lines {
             return 0;
         }
@@ -849,7 +857,6 @@ impl DisplayOnlyTerminal {
         let dropped = before.saturating_sub(self.history_size());
         if dropped > 0 {
             self.bump_content_revision();
-            self.selection.clear();
             self.make_content();
         }
         dropped
@@ -866,6 +873,7 @@ impl DisplayOnlyTerminal {
         grid.update_history(ring_capacity(max_rows));
         let dropped = before.saturating_sub(self.history_size());
         if dropped > 0 {
+            self.clamp_to_history();
             self.selection.clear();
         }
         dropped
@@ -933,7 +941,9 @@ impl DisplayOnlyTerminal {
     /// A selection is left alone, unlike in [`Self::trim_history`]: its lines
     /// are relative to the live screen and this trim never leaves fewer rows
     /// of history than the step began with, so every selected line is still
-    /// addressable, and a drag in progress survives streaming output.
+    /// addressable, and a drag in progress survives streaming output. The
+    /// exception is a deferred shrink ([`Self::set_scrollback_lines`]), which
+    /// clears it when rows went.
     fn settle_overflow(&mut self, limit: usize) -> bool {
         // The alternate grid keeps no history, and must never be given a limit.
         let full = !self.on_alt_screen() && self.trim_to_scrollback(limit);
@@ -942,15 +952,21 @@ impl DisplayOnlyTerminal {
     }
 
     fn trim_to_scrollback(&mut self, limit: usize) -> bool {
-        let scrollback = self.scrollback_lines;
         let before = self.history_size();
+        let deferred = self.deferred_scrollback.take();
+        let scrollback = deferred.unwrap_or(self.scrollback_lines);
+        self.scrollback_lines = scrollback;
         let grid = self.term.grid_mut();
         if before > scrollback {
             grid.update_history(scrollback);
         }
         // Also undoes a widening no overflow followed.
         grid.update_history(ring_capacity(scrollback));
-        self.count_evicted(before.saturating_sub(self.history_size()));
+        let dropped = before.saturating_sub(self.history_size());
+        self.count_evicted(dropped);
+        if deferred.is_some() && dropped > 0 {
+            self.selection.clear();
+        }
         before >= limit
     }
 
@@ -2563,6 +2579,51 @@ mod tests {
         bare.feed_output(format!("{BEGIN_SYNC}{}", numbered_lines(1, 100)).as_bytes());
         assert!(bare.flush_parser_sync_timeout(later));
         assert_eq!(bare.history_size(), 0);
+    }
+
+    // @lat: [[client#GPUI Client Spike#Per-Pane Grids And Sizing#Scrollback capacity]]
+    #[gpui::test]
+    fn shrinking_hidden_primary_history_keeps_prompt_marks_on_their_rows() {
+        let (mut terminal, mut marks, session, text) = full_ring_with_a_mark();
+        let before = terminal.evictions().rows;
+        terminal.feed_output(b"\x1b[?1049h\x1b[Heditor");
+        assert_eq!(terminal.set_scrollback_lines(10), 0);
+        assert!(terminal.visible_text().contains("editor"));
+        terminal.feed_output(b"\x1b[?1049l\r\nnext");
+        assert_eq!(terminal.history_size(), 10);
+        assert_eq!(terminal.evictions().rows, before + 1991);
+        assert_eq!(settled_mark(&mut terminal, &mut marks, session), Some(text.clone()));
+
+        // Only the capacity in force on return counts, and it applies to rows
+        // printed in the same step as the exit.
+        terminal.feed_output(b"\x1b[?1049h");
+        assert_eq!(terminal.set_scrollback_lines(0), 0);
+        assert_eq!(terminal.set_scrollback_lines(3000), 0);
+        terminal.feed_output(format!("\x1b[?1049l{}", "\r\n".repeat(600)).as_bytes());
+        assert_eq!(terminal.evictions().rows, before + 1991);
+        assert_eq!(settled_mark(&mut terminal, &mut marks, session), Some(text));
+        terminal.feed_output(numbered_lines(1, 4000).as_bytes());
+        assert_eq!(terminal.history_size(), 3000, "the new capacity is in force");
+    }
+
+    // @lat: [[client#GPUI Client Spike#Per-Pane Grids And Sizing#Scrollback capacity]]
+    #[gpui::test]
+    fn vi_motion_is_safe_immediately_after_history_shrinks() {
+        for reload in [true, false] {
+            let mut terminal = DisplayOnlyTerminal::with_scrollback(20, 4, 5000);
+            terminal.feed_output(numbered_lines(1, 5100).as_bytes());
+            terminal.toggle_vi_mode();
+            terminal.scroll(Scroll::Top);
+            terminal.vi_motion(ViMotion::High);
+            assert_eq!(vi_mode::vi_cursor(&terminal.term).row, -5000);
+            let dropped =
+                if reload { terminal.set_scrollback_lines(0) } else { terminal.trim_history(0) };
+            assert_eq!(dropped, 5000);
+            assert_eq!(terminal.display_offset(), 0);
+            assert!(terminal.content().vi_cursor.is_some());
+            terminal.vi_motion(ViMotion::Right);
+            assert_eq!(vi_mode::vi_cursor(&terminal.term).row, 0);
+        }
     }
 
     // @lat: [[test#GPUI Terminal Viewport#The viewport and the vi cursor stay inside the history]]

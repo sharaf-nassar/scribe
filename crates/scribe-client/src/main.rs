@@ -6030,9 +6030,13 @@ impl TerminalView {
         if text.is_empty() {
             return;
         }
-        let pane = target.map_or_else(|| self.focused_pane(), |session| self.pane_for(session));
+        let Some(target) = target.or_else(|| self.focused_session()) else { return };
+        if !self.shared.attached.lock().is_ok_and(|ids| ids.contains(&target)) {
+            return;
+        }
         // A previous frame's DEC 2004 bit cannot safely bypass confirmation.
-        let bracketed = pane
+        let bracketed = self
+            .pane_for(target)
             .and_then(|pane| pane.try_read(|terminal| terminal.bracketed_paste()))
             .unwrap_or(false);
         self.clipboard.gate.update(cx, |gate, ctx| {
@@ -6081,7 +6085,7 @@ impl TerminalView {
             .and_then(|metadata| metadata.shell_name(session_id).map(ToOwned::to_owned))
             .unwrap_or_else(|| "sh".to_owned());
         let bracketed = self
-            .focused_pane()
+            .pane_for(session_id)
             .and_then(|pane| pane.try_read(|terminal| terminal.bracketed_paste()))
             .unwrap_or(false);
         for path in paths {
@@ -6092,28 +6096,34 @@ impl TerminalView {
                 bytes = insertion.len(),
                 "inserting a dropped file path into the focused pane"
             );
-            self.deliver_paste(&insertion, bracketed, None);
+            self.deliver_paste(&insertion, bracketed, session_id);
         }
         cx.notify();
     }
 
-    /// Send resolved paste bytes to the focused pane, split into frames the
-    /// server's `KeyInput` size limit accepts and wrapped in the DEC 2004
-    /// markers when the application asked for them.
-    fn deliver_paste(&self, text: &str, bracketed: bool, target: Option<SessionId>) {
-        let active = || self.focused_session();
-        let Some(session_id) = target.or_else(active) else { return };
-        match self.sink.atomic_paste(session_id, text) {
+    /// Keep retirement ordered with enqueue, including on legacy servers that
+    /// accept only `KeyInput` chunks and have no session generation check.
+    fn deliver_paste(&self, text: &str, bracketed: bool, session_id: SessionId) {
+        let live_target =
+            || self.shared.attached.lock().ok().filter(|ids| ids.contains(&session_id));
+        let Some(attached) = live_target() else {
+            tracing::info!(%session_id, "paste dropped: its session is no longer shown");
+            return;
+        };
+        let result = self.sink.atomic_paste(session_id, text);
+        drop(attached);
+        match result {
             Ok(true) => {
                 self.snap_to_bottom_for_input(session_id, text.as_bytes());
                 scribe_common::perf_probe::record_input_sent(session_id);
+                return;
             }
-            Ok(false) => {
-                for chunk in paste_chunks(text, bracketed) {
-                    self.send_session_key_bytes(session_id, chunk);
-                }
-            }
-            Err(error) => self.report_refused_input(error),
+            Ok(false) => {}
+            Err(error) => return self.report_refused_input(error),
+        }
+        for chunk in paste_chunks(text, bracketed) {
+            let Some(_attached) = live_target() else { return };
+            self.send_session_key_bytes(session_id, chunk);
         }
     }
 
@@ -24519,7 +24529,9 @@ mod tests {
                 probe.0.update(cx, |view, cx| {
                     assert!(shows_agent_consent(view, PromptId(7)));
                     view.clipboard.gate.update(cx, |gate, _| gate.set_confirmation_enabled(true));
-                    view.request_paste_into("rm -rf /\nyes", Some(SessionId::new()), cx);
+                    let mirror = SessionId::new();
+                    view.shared.attached.lock().unwrap().insert(mirror);
+                    view.request_paste_into("rm -rf /\nyes", Some(mirror), cx);
                     let close = AnyDialog::Close(CloseDialog::new(1));
                     assert!(!view.open_dialog(close, ModalReply::Plain, cx));
                 });
@@ -24561,53 +24573,85 @@ mod tests {
     // @lat: [[client#GPUI Dialogs#One modal slot]]
     #[gpui::test]
     fn a_confirmed_paste_reaches_the_session_it_was_confirmed_for(cx: &mut gpui::TestAppContext) {
-        let mut backend = suspend_test_backend();
         let (confirmed_for, other) = (SessionId::new(), SessionId::new());
-        backend.sink.set_session_controls([], HashMap::from([(confirmed_for, 1), (other, 1)]));
-        let handle = suspend_test_window(cx, &backend);
+        let pastes = pastes_confirmed_after_focus_moved(
+            cx,
+            (confirmed_for, other),
+            Some(confirmed_for),
+            false,
+        );
+        assert_eq!(
+            pastes,
+            vec![(other, "echo hello".to_owned()), (confirmed_for, "danger\ncmd".to_owned())]
+        );
+    }
 
+    /// Confirm a parked paste after focus moves and a harmless paste goes through.
+    fn pastes_confirmed_after_focus_moved(
+        cx: &mut gpui::TestAppContext,
+        (original, other): (SessionId, SessionId),
+        target: Option<SessionId>,
+        retired: bool,
+    ) -> Vec<(SessionId, String)> {
+        let mut backend = suspend_test_backend();
+        backend.sink.set_session_controls([], HashMap::from([(original, 1), (other, 1)]));
+        backend.shared.attached.lock().unwrap().extend([original, other]);
+        let focused = if target.is_some() { other } else { original };
+        let handle = suspend_test_window(cx, &backend);
         handle
             .update(cx, |probe, _, cx| {
                 probe.0.update(cx, |view, cx| {
                     view.clipboard.gate.update(cx, |gate, _| gate.set_confirmation_enabled(true));
-                    view.request_paste_into("danger\ncmd", Some(confirmed_for), cx);
+                    view.shared.focus.set_focused(Some(focused));
+                    view.request_paste_into("danger\ncmd", target, cx);
                 });
             })
             .unwrap();
         cx.run_until_parked();
-        // A harmless paste for another session goes straight through while the
-        // confirmation is up; then the user confirms (Tab to Paste, Enter).
+        let confirm =
+            |view: &mut TerminalView, window: &mut Window, view_cx: &mut Context<TerminalView>| {
+                assert!(matches!(view.dialog, Some(OpenModal { reply: ModalReply::Paste, .. })));
+                if retired {
+                    view.detach_session(original);
+                }
+                view.shared.focus.post(AttachIntent::Show(other));
+                view.request_paste("echo hello", view_cx);
+                for key in ["tab", "enter"] {
+                    view.handle_root_key_down(
+                        &key_down(key, gpui::Modifiers::default()),
+                        window,
+                        view_cx,
+                    );
+                }
+            };
         handle
             .update(cx, |probe, window, cx| {
-                probe.0.update(cx, |view, cx| {
-                    assert!(matches!(
-                        &view.dialog,
-                        Some(OpenModal { reply: ModalReply::Paste, .. })
-                    ));
-                    view.request_paste_into("echo hello", Some(other), cx);
-                    for key in ["tab", "enter"] {
-                        view.handle_root_key_down(
-                            &key_down(key, gpui::Modifiers::default()),
-                            window,
-                            cx,
-                        );
-                    }
-                });
+                probe.0.update(cx, |view, cx| confirm(view, window, cx));
             })
             .unwrap();
         cx.run_until_parked();
-
-        let pastes: Vec<(SessionId, String)> = drain_outbound(&mut backend)
+        drain_outbound(&mut backend)
             .into_iter()
             .filter_map(|message| match message {
                 ClientMessage::PasteInput { session_id, text, .. } => Some((session_id, text)),
                 _ => None,
             })
-            .collect();
-        assert_eq!(
-            pastes,
-            vec![(other, "echo hello".to_owned()), (confirmed_for, "danger\ncmd".to_owned())]
-        );
+            .collect()
+    }
+
+    // @lat: [[client#GPUI Client Spike#Bracketed Paste Gate]]
+    #[gpui::test]
+    fn an_ordinary_paste_stays_with_its_session_or_is_dropped_when_that_retires(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (original, other) = (SessionId::new(), SessionId::new());
+        let sent_to_other = (other, "echo hello".to_owned());
+
+        let followed = pastes_confirmed_after_focus_moved(cx, (original, other), None, false);
+        assert_eq!(followed, vec![sent_to_other.clone(), (original, "danger\ncmd".to_owned())]);
+
+        let dropped = pastes_confirmed_after_focus_moved(cx, (original, other), None, true);
+        assert_eq!(dropped, vec![sent_to_other]);
     }
 
     // @lat: [[client#GPUI Dialogs#One modal slot]]

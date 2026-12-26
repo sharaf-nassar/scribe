@@ -30,7 +30,7 @@ async fn a_reader_that_panics_ends_its_session_through_the_exit_funnel() {
     Box::pin(start_session(
         StartSessionIds { session: session_id, workspace, window },
         session,
-        Some(&writer),
+        None,
         SessionRuntimeContext {
             workspace_manager: &workspace_manager,
             live_sessions: &live_sessions,
@@ -40,11 +40,9 @@ async fn a_reader_that_panics_ends_its_session_through_the_exit_funnel() {
         },
     ))
     .await;
-    // As create does once the session is registered.
-    let authority = AttachAuthority::sole_controller(&writer);
-    admit_attached_sessions(&authority, &live_sessions, [session_id], &writer).await;
     let (gate, sinks) = {
         let sessions = live_sessions.read().await;
+        attach_sole_sink(&sessions[&session_id], &writer);
         let handles = &sessions[&session_id].handles;
         (Arc::clone(&handles.exit_gate), Arc::clone(&handles.client_writer))
     };

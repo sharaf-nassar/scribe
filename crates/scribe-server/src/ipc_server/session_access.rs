@@ -90,23 +90,7 @@ pub(super) async fn reclaim_desktop(
 }
 
 pub(super) async fn notify_desktop_window(server: &IpcServerState, window_id: super::WindowId) {
-    let _order = server.remote_control.inventory_order.lock().await;
-    let message = inventory(server, window_id).await;
-    let writers: Vec<_> = {
-        let shares = server.window_shares.read().await;
-        shares
-            .get(&window_id)
-            .into_iter()
-            .flat_map(|share| share.participants.values())
-            .filter(|participant| {
-                participant.session_controls == super::SessionControlSupport::Supported
-            })
-            .map(|participant| Arc::clone(&participant.writer))
-            .collect()
-    };
-    for writer in writers {
-        super::send_message(&writer, &message).await;
-    }
+    publish_inventory(server, window_id, None).await;
 }
 
 /// Send the window's inventory to this connection alone, if it opted in.
@@ -116,20 +100,25 @@ pub(super) async fn notify_desktop_window(server: &IpcServerState, window_id: su
 /// still in the window is asked once its turn has come: a connection displaced
 /// while it waited is owed nothing more about the window it lost.
 pub(super) async fn send_inventory(context: &super::ClientDispatchContext<'_>) {
-    let _order = context.server.remote_control.inventory_order.lock().await;
-    let supported = context
-        .server
-        .window_shares
-        .read()
-        .await
-        .get(&context.window_id)
-        .and_then(|share| share.participant_for_writer(context.writer))
-        .is_some_and(|participant| {
-            participant.session_controls == super::SessionControlSupport::Supported
-        });
-    if supported {
-        let message = inventory(context.server, context.window_id).await;
-        super::send_message(context.writer, &message).await;
+    publish_inventory(context.server, context.window_id, Some(context.writer)).await;
+}
+
+async fn publish_inventory(
+    server: &IpcServerState,
+    window_id: super::WindowId,
+    only: Option<&super::SharedWriter>,
+) {
+    let _order = server.remote_control.inventory_order.lock().await;
+    let message = inventory(server, window_id).await;
+    // Inventory construction can wait through a takeover. Keep membership stable through enqueue.
+    let shares = server.window_shares.read().await;
+    let Some(share) = shares.get(&window_id) else { return };
+    for participant in share.participants.values() {
+        if participant.session_controls == super::SessionControlSupport::Supported
+            && only.is_none_or(|writer| Arc::ptr_eq(writer, &participant.writer))
+        {
+            participant.writer.send(&message);
+        }
     }
 }
 
@@ -260,7 +249,7 @@ pub(super) async fn serve<R, W>(
     mut reader: R,
     mut writer: W,
     server: &IpcServerState,
-    mut revoked: tokio::sync::oneshot::Receiver<()>,
+    mut termination: super::remote::SeverReceiver,
     identity: ObserverIdentity<'_>,
 ) where
     R: AsyncRead + Unpin,
@@ -269,14 +258,14 @@ pub(super) async fn serve<R, W>(
     let access = Access { server, identity };
     let mut attachment = None;
     track(access, None).await;
-    let was_revoked = tokio::select! {
+    let shutdown = tokio::select! {
         biased;
-        _ = &mut revoked => true,
+        reason = &mut termination => reason.ok(),
         result = run(&mut reader, &mut writer, access, &mut attachment) => {
             if let Err(error) = result {
                 tracing::debug!(%error, "session-profile connection ended");
             }
-            false
+            None
         }
     };
     if let Some(target) = attachment.as_mut() {
@@ -284,8 +273,8 @@ pub(super) async fn serve<R, W>(
     }
     server.remote_control.forget_device(identity.connection.0);
     notify_desktop_windows(server).await;
-    if was_revoked {
-        let notice = Response::Shutdown { reason: Refusal::AccessRevoked };
+    if let Some(reason) = shutdown {
+        let notice = Response::Shutdown { reason };
         if !matches!(
             tokio::time::timeout(
                 Duration::from_millis(250),
@@ -294,7 +283,7 @@ pub(super) async fn serve<R, W>(
             .await,
             Ok(Ok(()))
         ) {
-            tracing::debug!("session revocation notice could not be delivered before close");
+            tracing::debug!("session shutdown notice could not be delivered before close");
         }
     }
 }

@@ -386,6 +386,16 @@ pub struct GraphicsFailure {
     pub image_id: Option<u32>,
     /// The `p=` the failing Kitty command spelled, echoed beside `image_id`.
     pub placement_id: Option<u32>,
+    /// Only a terminated APC with a readable control header can identify a chunk.
+    pub kitty_chunk: Option<KittyChunkHint>,
+}
+
+/// Transfer context that survives rejection of a Kitty payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KittyChunkHint {
+    /// A continuation spells only `m` and optionally `q`.
+    pub continuation: bool,
+    pub more: bool,
 }
 
 impl GraphicsFailure {
@@ -402,7 +412,32 @@ impl GraphicsFailure {
             quiet: 0,
             image_id: None,
             placement_id: None,
+            kitty_chunk: None,
         }
+    }
+
+    /// Recover readable operands independently of the control that failed.
+    fn with_kitty_controls(mut self, body: &[u8]) -> Self {
+        let controls = body.split(|byte| *byte == b';').next().unwrap_or_default();
+        let operand = |key: &[u8]| {
+            controls
+                .split(|byte| *byte == b',')
+                .filter_map(|pair| split_at_byte(pair, b'='))
+                .find(|(spelled, _)| *spelled == key)
+                .map(|(_, value)| value)
+        };
+        self.quiet = operand(b"q").and_then(|value| parse_quiet(value).ok()).unwrap_or(0);
+        self.image_id = operand(b"i").and_then(|value| parse_nonzero_u32(value).ok());
+        self.placement_id = operand(b"p").and_then(|value| parse_nonzero_u32(value).ok());
+        let more = operand(b"m");
+        self.kitty_chunk = Some(KittyChunkHint {
+            continuation: more.is_some()
+                && controls
+                    .split(|byte| *byte == b',')
+                    .all(|pair| pair.starts_with(b"m=") || pair.starts_with(b"q=")),
+            more: more == Some(b"1"),
+        });
+        self
     }
 }
 
@@ -554,19 +589,11 @@ impl KittyCommand {
         self.control_mask.get(word).is_some_and(|mask| mask & (1_u64 << bit) != 0)
     }
 
-    /// Whether this command spells `m=` and nothing else.
-    ///
-    /// That is the shape of a continuation chunk: every control of a chunked
-    /// transfer travels on its first chunk, and the rest carry only whether
-    /// more follows. A command that starts anything spells at least one other
-    /// control.
+    /// Kitty continuation chunks carry `m` and optionally repeat `q`.
     #[must_use]
     pub fn is_bare_chunk(&self) -> bool {
-        let mut only_more = [0_u64; 4];
-        if let Some(mask) = only_more.get_mut(usize::from(b'm') / 64) {
-            *mask = 1_u64 << u32::from(b'm' % 64);
-        }
-        self.control_mask == only_more
+        let keys = self.control_mask.iter().map(|word| word.count_ones()).sum::<u32>();
+        self.control_present(b'm') && keys == 1 + u32::from(self.control_present(b'q'))
     }
 
     /// Payload-free record of which controls this command carried explicitly.
@@ -1941,11 +1968,16 @@ impl GraphicsFramer {
         let range = RawByteRange::new(active.start, end);
         let protocol = active.kind.protocol();
         if active.failure.is_some() {
-            output.event(GraphicsEvent::Failure(Self::active_failure(
-                &active,
-                end,
-                GraphicsFailureCategory::MalformedFraming,
-            )))?;
+            let mut failure =
+                Self::active_failure(&active, end, GraphicsFailureCategory::MalformedFraming);
+            // Discarding excess payload leaves the complete header in the bounded prefix.
+            if matches!(active.kind, ActiveKind::Kitty)
+                && terminator_form == StringForm::SevenBit
+                && active.kitty_payload_started
+            {
+                failure = failure.with_kitty_controls(active.body.as_slice());
+            }
+            output.event(GraphicsEvent::Failure(failure))?;
             return Ok(FramerState::Ground);
         }
         if active.kind.form() != terminator_form {
@@ -1959,38 +1991,28 @@ impl GraphicsFramer {
 
         match active.kind {
             ActiveKind::Kitty => {
-                // Read the reply addressing before the parse consumes the
-                // body: a control that fails to parse must not cost the
-                // command the `q=`, `i=` and `p=` operands it did spell
-                // correctly.
-                let reply = KittyReplyHint::read(active.body.as_slice());
-                let body = active.body.into_payload();
-                match parse_kitty(body) {
-                    Ok(command) => output.event(GraphicsEvent::Kitty { range, command })?,
+                let mut body = active.body.into_payload();
+                match parse_kitty(&mut body) {
+                    Ok(mut command) => {
+                        command.payload = Some(body);
+                        output.event(GraphicsEvent::Kitty { range, command })?;
+                    }
                     Err((category, limit)) => {
-                        output.event(GraphicsEvent::Failure(GraphicsFailure {
-                            range,
-                            protocol,
-                            category,
-                            limit,
-                            quiet: reply.quiet,
-                            image_id: reply.image_id,
-                            placement_id: reply.placement_id,
-                        }))?;
+                        let mut failure = GraphicsFailure::new(range, protocol, category)
+                            .with_kitty_controls(body.as_slice());
+                        failure.limit = limit;
+                        output.event(GraphicsEvent::Failure(failure))?;
                     }
                 }
             }
             ActiveKind::UnsupportedKittyC1 => {
-                let reply = KittyReplyHint::read(active.body.as_slice());
-                output.event(GraphicsEvent::Failure(GraphicsFailure {
+                let failure = GraphicsFailure::new(
                     range,
                     protocol,
-                    category: GraphicsFailureCategory::UnsupportedProtocol,
-                    limit: None,
-                    quiet: reply.quiet,
-                    image_id: reply.image_id,
-                    placement_id: reply.placement_id,
-                }))?;
+                    GraphicsFailureCategory::UnsupportedProtocol,
+                )
+                .with_kitty_controls(active.body.as_slice());
+                output.event(GraphicsEvent::Failure(failure))?;
             }
             ActiveKind::Sixel { parameters, .. } => match parameters {
                 Err(category) => output.event(GraphicsEvent::Failure(GraphicsFailure::new(
@@ -2024,45 +2046,10 @@ impl GraphicsFramer {
             protocol: active.kind.protocol(),
             category,
             limit,
-            // This string broke while it was still being framed, so its body is
-            // not a control string we ever read; it gets the loud default and
-            // names no image.
             quiet: 0,
             image_id: None,
             placement_id: None,
-        }
-    }
-}
-
-/// Best-effort reply addressing from a Kitty body that framed all the way to
-/// its terminator but whose controls did not all parse.
-///
-/// `quiet` is `0` unless the controls carry one well-formed `q=` operand, which
-/// is what keeps a stream from silencing its own errors by never spelling a
-/// quiet level it could be held to. The identifiers are `None` unless spelled
-/// as a well-formed `i=` or `p=`. Scanning independently of the control loop
-/// means each operand is honored whether it precedes or follows the control
-/// that actually failed.
-struct KittyReplyHint {
-    quiet: u8,
-    image_id: Option<u32>,
-    placement_id: Option<u32>,
-}
-
-impl KittyReplyHint {
-    fn read(body: &[u8]) -> Self {
-        let controls = body.split(|byte| *byte == b';').next().unwrap_or_default();
-        let operand = |key: &[u8]| {
-            controls
-                .split(|byte| *byte == b',')
-                .filter_map(|pair| split_at_byte(pair, b'='))
-                .find(|(spelled, _)| *spelled == key)
-                .map(|(_, value)| value)
-        };
-        Self {
-            quiet: operand(b"q").and_then(|value| parse_quiet(value).ok()).unwrap_or(0),
-            image_id: operand(b"i").and_then(|value| parse_nonzero_u32(value).ok()),
-            placement_id: operand(b"p").and_then(|value| parse_nonzero_u32(value).ok()),
+            kitty_chunk: None,
         }
     }
 }
@@ -2159,7 +2146,7 @@ fn parse_sixel_mode_bytes(bytes: &[u8]) -> Option<(SixelMode, bool)> {
 }
 
 fn parse_kitty(
-    mut payload_owner: GraphicsPayload,
+    payload_owner: &mut GraphicsPayload,
 ) -> Result<KittyCommand, (GraphicsFailureCategory, Option<GraphicsLimit>)> {
     let bytes = payload_owner.as_slice();
     let separator = bytes.iter().position(|byte| *byte == b';');
@@ -2232,16 +2219,11 @@ fn parse_kitty(
         apply_kitty_control(&mut command, key, value)?;
     }
 
-    if payload_start > 0 && payload_start <= payload_owner.bytes.len() {
-        payload_owner.bytes.drain(..payload_start);
-    } else {
-        payload_owner.bytes.clear();
-    }
-    command.payload = Some(payload_owner);
-
-    if command.chunk_state == KittyChunkState::More && !command.payload().len().is_multiple_of(4) {
+    if command.chunk_state == KittyChunkState::More && !payload.len().is_multiple_of(4) {
         return Err((GraphicsFailureCategory::MalformedPayload, None));
     }
+    // Leave the header intact on error for the reply and transfer hints.
+    payload_owner.bytes.drain(..payload_start);
     Ok(command)
 }
 
@@ -2552,6 +2534,39 @@ mod tests {
                 if failure.category == GraphicsFailureCategory::MalformedControl
                     && failure.limit.is_none()
         ));
+    }
+
+    #[test]
+    fn kitty_payload_overflow_keeps_only_the_bounded_prefix_until_st() {
+        let budget = GraphicsStorageBudget::new(
+            StorageProcess::new(u64::MAX),
+            u64::MAX,
+            0,
+            StorageValidation::default(),
+        );
+        let mut framer =
+            GraphicsFramer::with_storage_budget(MAX_CONTROL_STRING_BYTES, Arc::clone(&budget));
+        let header = b"i=7,p=4,q=1,m=1;";
+        assert!(framer.push(b"\x1b_G").unwrap().is_empty());
+        assert!(framer.push(header).unwrap().is_empty());
+        assert!(framer.push(&[b'A'; MAX_KITTY_CHUNK_PAYLOAD_BYTES + 1]).unwrap().is_empty());
+        assert!(framer.push(&[b'B'; 512]).unwrap().is_empty());
+        let FramerState::Active(active) = &framer.state else { panic!("expected discard") };
+        assert_eq!(active.body.len(), header.len() + MAX_KITTY_CHUNK_PAYLOAD_BYTES);
+        // An upgrade can land inside the discarded payload.
+        let mut successor = GraphicsFramer::with_storage_budget(MAX_CONTROL_STRING_BYTES, budget);
+        successor.restore_partial(&framer.export_partial()).unwrap();
+        for mut candidate in [framer, successor] {
+            let events = candidate.push(b"\x1b\\").unwrap();
+            let [GraphicsEvent::Failure(failure)] = events.as_slice() else {
+                panic!("expected overflow")
+            };
+            let address = (failure.image_id, failure.placement_id, failure.quiet);
+            assert_eq!(address, (Some(7), Some(4), 1));
+            assert_eq!(failure.limit, Some(GraphicsLimit::KittyChunkPayload));
+            let chunk = KittyChunkHint { continuation: false, more: true };
+            assert_eq!(failure.kitty_chunk, Some(chunk));
+        }
     }
 
     /// The reply addressing of one Kitty command the parser rejected.

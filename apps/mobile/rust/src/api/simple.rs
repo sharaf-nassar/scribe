@@ -49,6 +49,11 @@ pub enum FailureCode {
     /// Input may or may not have reached the session.
     InputUncertain,
     Image,
+    /// The host removed, disabled or denied this device's access. Only the
+    /// user may initiate another connection.
+    AccessDenied,
+    /// The current attachment can be read again, but input is no longer ready.
+    NotReady,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -59,8 +64,7 @@ pub struct Failure {
     pub fingerprint: Option<String>,
 }
 
-/// Whether a failure means the link to the computer is gone, so that the
-/// request may be tried again on a new one.
+/// Whether a failure means the link was lost and can be redialled.
 #[flutter_rust_bridge::frb(sync)]
 pub fn link_lost(code: FailureCode) -> bool {
     matches!(code, FailureCode::Connection | FailureCode::Timeout | FailureCode::Closed)
@@ -190,11 +194,8 @@ impl From<ClientError> for Failure {
 /// one added there has to be given both before this compiles, where a
 /// catch-all once made it a lost link worded for a developer.
 ///
-/// The client has already dropped its stream by the time it reports a wire,
-/// frame, protocol, TLS, timeout or closed failure, or that the computer
-/// ended the connection, so each keeps a code that [`link_lost`] counts:
-/// input sent over a link that went that way is reported as unconfirmed,
-/// and the app redials.
+/// Keep an explicit access shutdown distinct from a lost link even during
+/// input: the app must warn about delivery without offering an automatic dial.
 fn classify(error: &ClientError) -> (FailureCode, Cow<'static, str>) {
     const UNREADABLE: &str = "That computer sent something this app could not read.";
     let (code, words) = match error {
@@ -207,21 +208,26 @@ fn classify(error: &ClientError) -> (FailureCode, Cow<'static, str>) {
         ClientError::Tls(tls) => (FailureCode::Connection, tls_words(tls)),
         ClientError::Timeout => (FailureCode::Timeout, "That computer did not answer in time."),
         ClientError::Closed => (FailureCode::Closed, "The connection to that computer is closed."),
-        // The shared client already words a refused approval as a sentence.
-        ClientError::Authentication(_) => {
-            return (FailureCode::Authentication, Cow::Owned(error.to_string()));
+        // The shared client already words a refused approval as a sentence. A
+        // busy computer, or one away from its network, has denied nothing.
+        ClientError::Authentication(reason) => {
+            let code = if matches!(reason.as_str(), "declined" | "disabled") {
+                FailureCode::AccessDenied
+            } else {
+                FailureCode::Authentication
+            };
+            return (code, Cow::Owned(error.to_string()));
         }
         ClientError::Incompatible => (
             FailureCode::UpdateHost,
             "Scribe on that computer and this app are versions that cannot work together. Update both.",
         ),
         ClientError::Refused(reason) => (refusal_code(*reason), refusal_sentence(*reason)),
-        // The computer hung up, and its reason is not acted on here. Today
-        // it gives one reason for every way it ends a link, whether this
-        // device was removed or remote access only went away for a moment,
-        // so the app redials as for any link that is gone: a device no
-        // longer welcome is told so when it dials, and any other gets back
-        // in.
+        // Older hosts also used AccessRevoked on disable. Never probe by
+        // redialling: a removed device would ask for approval again.
+        ClientError::Shutdown(reason @ (Refusal::AccessRevoked | Refusal::Disabled)) => {
+            (FailureCode::AccessDenied, refusal_sentence(*reason))
+        }
         ClientError::Shutdown(_) => (FailureCode::Closed, "That computer ended the connection."),
         ClientError::UnverifiedHost(_) => {
             (FailureCode::VerifyHost, "Check that computer's identity before connecting.")
@@ -238,17 +244,18 @@ fn classify(error: &ClientError) -> (FailureCode, Cow<'static, str>) {
 }
 
 /// What the app does about a refusal. A session that is gone leaves the
-/// link in place and a scene that moved on is read again; any other is the
-/// computer's answer to show.
+/// link in place, a scene that moved on is read again and lost access ends
+/// the link as the same shutdown does; any other is the computer's answer to
+/// show.
 fn refusal_code(reason: Refusal) -> FailureCode {
     match reason {
         Refusal::SessionNotFound | Refusal::StaleAttachment => FailureCode::SessionEnded,
         Refusal::StaleScene => FailureCode::StaleScene,
+        Refusal::NotReady => FailureCode::NotReady,
+        Refusal::Disabled | Refusal::AccessRevoked => FailureCode::AccessDenied,
         Refusal::InvalidRequest
         | Refusal::ResourceLimit
         | Refusal::ImagesUnavailable
-        | Refusal::Disabled
-        | Refusal::AccessRevoked
         | Refusal::InternalError
         | Refusal::DesktopUpdateRequired
         | Refusal::ApprovalRequired
@@ -256,7 +263,6 @@ fn refusal_code(reason: Refusal) -> FailureCode {
         | Refusal::ControlLost
         | Refusal::InputBusy
         | Refusal::RepeatedInput
-        | Refusal::NotReady
         | Refusal::Unknown => FailureCode::Refused,
     }
 }
@@ -1638,6 +1644,8 @@ mod tests {
             let expected = match reason {
                 Refusal::SessionNotFound | Refusal::StaleAttachment => FailureCode::SessionEnded,
                 Refusal::StaleScene => FailureCode::StaleScene,
+                Refusal::NotReady => FailureCode::NotReady,
+                Refusal::Disabled | Refusal::AccessRevoked => FailureCode::AccessDenied,
                 _ => FailureCode::Refused,
             };
             assert_eq!(failure.code, expected, "{name}");
@@ -1686,15 +1694,24 @@ mod tests {
             (ClientError::Protocol, FailureCode::Connection, "could not read"),
             (ClientError::Timeout, FailureCode::Timeout, "in time"),
             (ClientError::Closed, FailureCode::Closed, "is closed"),
-            (
-                ClientError::Shutdown(Refusal::AccessRevoked),
-                FailureCode::Closed,
-                "ended the connection",
-            ),
+            (ClientError::Shutdown(Refusal::AccessRevoked), FailureCode::AccessDenied, "removed"),
+            (ClientError::Shutdown(Refusal::Disabled), FailureCode::AccessDenied, "turned off"),
+            (ClientError::Shutdown(Refusal::NotReady), FailureCode::Closed, "ended the connection"),
             (
                 ClientError::Authentication("declined".into()),
-                FailureCode::Authentication,
+                FailureCode::AccessDenied,
                 "not approved",
+            ),
+            (
+                ClientError::Authentication("disabled".into()),
+                FailureCode::AccessDenied,
+                "turned off",
+            ),
+            (ClientError::Authentication("busy".into()), FailureCode::Authentication, "too many"),
+            (
+                ClientError::Authentication("not_trusted_network".into()),
+                FailureCode::Authentication,
+                "network it trusts",
             ),
             (ClientError::Incompatible, FailureCode::UpdateHost, "Update both"),
             (ClientError::Refused(Refusal::InputBusy), FailureCode::Refused, "busy"),
@@ -1709,10 +1726,7 @@ mod tests {
         ];
         for (error, code, words) in table {
             let raw = error.to_string();
-            // The client has dropped its stream before reporting each of
-            // these, or never had one: input sent then is unconfirmed, and
-            // only these are worth a redial.
-            let gone = matches!(
+            let retryable = matches!(
                 error,
                 ClientError::Wire(_)
                     | ClientError::Io(_)
@@ -1721,12 +1735,12 @@ mod tests {
                     | ClientError::Protocol
                     | ClientError::Timeout
                     | ClientError::Closed
-                    | ClientError::Shutdown(_)
+                    | ClientError::Shutdown(Refusal::NotReady)
             );
             let unverified = matches!(error, ClientError::UnverifiedHost(_));
             let failure = Failure::from(error);
             assert_eq!(failure.code, code, "{raw}");
-            assert_eq!(link_lost(failure.code), gone, "{raw}");
+            assert_eq!(link_lost(failure.code), retryable, "{raw}");
             assert!(failure.message.contains(words), "{raw}: {}", failure.message);
             assert!(failure.message.starts_with(char::is_uppercase), "{raw}");
             assert!(failure.message.ends_with('.'), "{raw}");
@@ -1873,5 +1887,7 @@ mod tests {
         // The computer answered, so its link is there to be used again.
         assert!(!link_lost(FailureCode::Refused));
         assert!(!link_lost(FailureCode::SessionEnded));
+        assert!(!link_lost(FailureCode::NotReady));
+        assert!(!link_lost(FailureCode::AccessDenied));
     }
 }

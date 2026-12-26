@@ -788,6 +788,30 @@ fn workspace_root_focus_index(
         })
 }
 
+/// Where focus goes once the roots were read again: the same target, with a
+/// Remove followed by path. Unlike [`workspace_root_focus_index`], a vanished
+/// root never hands focus to the Remove that took its place.
+fn workspace_focus_index_after_reload(
+    targets: &[SettingsFocusTarget],
+    focused: &SettingsFocusTarget,
+) -> usize {
+    targets
+        .iter()
+        .position(|target| match (target, focused) {
+            (
+                SettingsFocusTarget::WorkspaceRootRemove { root: a, .. },
+                SettingsFocusTarget::WorkspaceRootRemove { root: b, .. },
+            ) => a == b,
+            _ => focus_targets_match(target, focused),
+        })
+        .or_else(|| {
+            targets
+                .iter()
+                .position(|target| matches!(target, SettingsFocusTarget::WorkspaceRootInput))
+        })
+        .unwrap_or(0)
+}
+
 fn release_inline_input(
     active_input: &mut Option<NativeInputTarget>,
     input_selection: &mut NativeInputSelection,
@@ -1243,7 +1267,11 @@ impl SettingsWindow {
 
     /// Adopt a fresh read of the file. An indexed editor or menu cannot stay open
     /// over a different rule, even one with the same regex or action parameter.
+    /// Keyboard focus is an index too, so on the Workspaces page it is resolved
+    /// again: changed roots must not leave it on another root's Remove.
     fn adopt_config(&mut self, config: ScribeConfig, saved_smart_selection: Option<&Value>) {
+        let focused =
+            (self.page == SettingsPage::Workspaces).then(|| self.focused_target()).flatten();
         let rule_changed = |key: &str| {
             rule_index_for_control(key).is_some_and(|index| {
                 self.config.terminal.smart_selection.rules.get(index)
@@ -1281,6 +1309,9 @@ impl SettingsWindow {
         .unwrap_or(0);
         self.theme_presets = build_theme_preset_cache();
         self.config_copy = ConfigCopy::File;
+        if let Some(focused) = focused {
+            self.focus_index = workspace_focus_index_after_reload(&self.focus_targets(), &focused);
+        }
     }
 
     /// Whether the window's copy is the fail-closed settings and not the
@@ -1297,8 +1328,18 @@ impl SettingsWindow {
                 self.status = Some(FALLBACK_ENDED_STATUS.to_owned());
             }
             let edit_was_focused = self.edit.is_focused(window);
+            let on_root_remove = |settings: &Self| {
+                matches!(
+                    settings.focused_target(),
+                    Some(SettingsFocusTarget::WorkspaceRootRemove { .. })
+                )
+            };
+            let remove_was_focused = on_root_remove(self);
             self.adopt_config(config, None);
-            if edit_was_focused && self.edit_key().is_none() {
+            // Keys stop arriving if the focused element is no longer drawn.
+            if (edit_was_focused && self.edit_key().is_none())
+                || (remove_was_focused && !on_root_remove(self))
+            {
                 window.focus(&self.focus_handle, cx);
             }
         }
@@ -1710,18 +1751,9 @@ impl SettingsWindow {
             targets.push(SettingsFocusTarget::Action(COPY_ANDROID_LINK_ACTION.to_owned()));
         }
         if self.page == SettingsPage::Workspaces && self.workspace_roots_match_search() {
-            targets.extend(
-                self.config
-                    .workspaces
-                    .roots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, root)| self.workspace_root_matches_search(root))
-                    .map(|(index, root)| SettingsFocusTarget::WorkspaceRootRemove {
-                        index,
-                        root: root.clone(),
-                    }),
-            );
+            targets.extend(self.visible_workspace_roots().map(|(index, root)| {
+                SettingsFocusTarget::WorkspaceRootRemove { index, root: root.clone() }
+            }));
             if self.workspace_root_controls_match_search() {
                 targets.push(SettingsFocusTarget::WorkspaceRootInput);
                 targets.push(SettingsFocusTarget::WorkspaceRootBrowse);
@@ -2176,8 +2208,14 @@ impl SettingsWindow {
         workspace_root_controls_match_query(&self.search_query.trim().to_lowercase())
     }
 
-    fn workspace_root_matches_search(&self, root: &str) -> bool {
-        workspace_root_matches_query(&self.search_query.trim().to_lowercase(), root)
+    fn visible_workspace_roots(&self) -> impl Iterator<Item = (usize, &String)> {
+        // An edited file can repeat a path. Remove acts on all copies, so it
+        // must have only one focus target and one accessibility id.
+        let query = self.search_query.trim().to_lowercase();
+        let mut seen = std::collections::HashSet::new();
+        self.config.workspaces.roots.iter().enumerate().filter(move |(_, root)| {
+            seen.insert(root.as_str()) && workspace_root_matches_query(&query, root)
+        })
     }
 
     /// Move to the first page the search still matches, when the current one
@@ -5768,11 +5806,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
         let roots = &self.config.workspaces.roots;
-        let matching_roots = roots
-            .iter()
-            .enumerate()
-            .filter(|(_, root)| self.workspace_root_matches_search(root))
-            .collect::<Vec<_>>();
+        let matching_roots = self.visible_workspace_roots().collect::<Vec<_>>();
         let rows = if roots.is_empty() {
             vec![
                 div()
@@ -5834,8 +5868,9 @@ impl SettingsWindow {
         let target = SettingsFocusTarget::WorkspaceRootRemove { index, root: root.to_owned() };
         let focused = self.target_is_focused(&target);
         let label = format!("Remove workspace root {root}");
+        // GPUI keeps native focus under the element ids, so these name the path.
         let button = action_button("Remove", &colors)
-            .id(("workspace-root-remove", index))
+            .id(("workspace-root-remove", key_hash(root)))
             .when(focused, |el| el.border_color(colors.accent))
             .focusable()
             .tab_stop(true)
@@ -5846,7 +5881,7 @@ impl SettingsWindow {
                 this.remove_workspace_root(&target, root_window, ctx);
             }));
         div()
-            .id(("workspace-root", index))
+            .id(("workspace-root", key_hash(root)))
             .role(Role::ListItem)
             .aria_label(root.to_owned())
             .aria_position_in_set(set_position.0 + 1)
@@ -9473,6 +9508,42 @@ mod tests {
                 assert!(settings.target_is_focused(&SettingsFocusTarget::Action(
                     super::REFRESH_TRUST_ACTION.into()
                 )));
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Workspace root focus follows the path across a reload]]
+    #[gpui::test]
+    fn workspace_root_focus_follows_its_path_across_a_reload(cx: &mut gpui::TestAppContext) {
+        settings_window(cx)
+            .update(cx, |settings, _window, _window_cx| {
+                let roots = |paths: &[&str]| {
+                    let mut config = ScribeConfig::default();
+                    config.workspaces.roots = paths.iter().map(|&path| path.to_owned()).collect();
+                    config
+                };
+                settings.page = SettingsPage::Workspaces;
+                settings.config = roots(&["/a", "/b"]);
+                settings.begin_pointer_interaction(&SettingsFocusTarget::WorkspaceRootRemove {
+                    index: 0,
+                    root: "/a".to_owned(),
+                });
+                settings.keyboard_navigation = true;
+
+                settings.adopt_config(roots(&["/b", "/a", "/a"]), None);
+                assert_eq!(settings.visible_workspace_roots().count(), 2);
+                assert!(settings.target_is_focused(&SettingsFocusTarget::WorkspaceRootRemove {
+                    index: 1,
+                    root: "/a".to_owned(),
+                }));
+
+                // The root is gone: focus must not fall onto another Remove.
+                settings.adopt_config(roots(&["/b", "/c"]), None);
+                assert!(settings.target_is_focused(&SettingsFocusTarget::WorkspaceRootInput));
+
+                // Nor may an added root push a Remove under a control below the list.
+                settings.adopt_config(roots(&["/b", "/c", "/d"]), None);
+                assert!(settings.target_is_focused(&SettingsFocusTarget::WorkspaceRootInput));
             })
             .expect("settings window");
     }

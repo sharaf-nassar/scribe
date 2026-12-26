@@ -996,7 +996,7 @@ stop_client_processes() {
 #   committed   the ACK is sent. The old server exits on it, so the successor
 #               is the only owner of every session, and the old server may be
 #               retired.
-#   ready       it serves.
+#   ready       it serves. A partial restore adds `partial RESTORED/OFFERED`.
 #
 # The server states the last three in ${STATE_DIR}/upgrade-status as
 # `<phase> <pid>` (crates/scribe-server/src/updater/post_upgrade.rs), each
@@ -1014,34 +1014,39 @@ stop_client_processes() {
 # fork here is time in which the answer can change.
 read_upgrade_status() {
     local status_file="${STATE_DIR}/upgrade-status"
-    local phase="" pid=""
+    local phase="" pid="" detail=""
 
     UPGRADE_STATUS_PHASE=""
     [ -n "${UPGRADE_PID:-}" ] || return 0
     [ -f "$status_file" ] && [ ! -L "$status_file" ] || return 0
-    { read -r phase pid _ < "$status_file"; } 2>/dev/null || true
+    { read -r phase pid detail < "$status_file"; } 2>/dev/null || true
     [ "$pid" = "$UPGRADE_PID" ] || return 0
     case "$phase" in
-        committing|committed|ready)
+        ready)
+            UPGRADE_STATUS_PHASE=ready
+            if [[ "$detail" =~ ^partial[[:space:]]([0-9]+/[0-9]+)$ ]]; then
+                UPGRADE_STATUS_PHASE="partial ${BASH_REMATCH[1]}"
+            elif [ -n "$detail" ]; then
+                UPGRADE_STATUS_PHASE=committed
+            fi
+            ;;
+        committing|committed)
             UPGRADE_STATUS_PHASE="$phase"
             ;;
     esac
     return 0
 }
 
-# upgrade_log_says TEXT
-# Whether the successor's log contains TEXT. Root reads the log only while it
-# is a plain file.
-upgrade_log_says() {
-    regular_state_file "${UPGRADE_LOG}" && grep -q "$1" "${UPGRADE_LOG}" 2>/dev/null
-}
-
-# upgrade_log_phase
-# Prints the phase the log fallback shows: "ready", "committed" or nothing.
+# The ready line also carries the counts if the last status write failed.
 upgrade_log_phase() {
-    if upgrade_log_says "IPC server listening"; then
+    local line=""
+    regular_state_file "$UPGRADE_LOG" || return 0
+    line="$(grep -m1 -F 'IPC server listening' "$UPGRADE_LOG" 2>/dev/null || true)"
+    if [[ "$line" =~ partial[[:space:]]restore[[:space:]]([0-9]+/[0-9]+) ]]; then
+        printf 'partial %s\n' "${BASH_REMATCH[1]}"
+    elif [ -n "$line" ]; then
         printf 'ready\n'
-    elif upgrade_log_says "handoff received"; then
+    elif grep -qF 'handoff received' "$UPGRADE_LOG" 2>/dev/null; then
         printf 'committed\n'
     fi
     return 0
@@ -1053,13 +1058,13 @@ upgrade_successor_phase() {
     local log_phase=""
 
     read_upgrade_status
-    if [ "$UPGRADE_STATUS_PHASE" = "ready" ]; then
-        printf 'ready\n'
+    if [[ "$UPGRADE_STATUS_PHASE" = ready || "$UPGRADE_STATUS_PHASE" = partial\ * ]]; then
+        printf '%s\n' "$UPGRADE_STATUS_PHASE"
         return 0
     fi
     log_phase="$(upgrade_log_phase)"
-    if [ "$log_phase" = "ready" ]; then
-        printf 'ready\n'
+    if [[ "$log_phase" = ready || "$log_phase" = partial\ * ]]; then
+        printf '%s\n' "$log_phase"
     elif [ "$UPGRADE_STATUS_PHASE" = "committed" ] || [ "$log_phase" = "committed" ]; then
         printf 'committed\n'
     elif [ "$UPGRADE_STATUS_PHASE" = "committing" ]; then
@@ -1074,8 +1079,8 @@ upgrade_successor_phase() {
 # and it hangs every one of them up when it is told to stop.
 upgrade_handoff_committed() {
     case "$(upgrade_successor_phase)" in
-        committed|ready)
-            return 0
+        committed|ready|partial\ *)
+            upgrade_successor_alive && return 0
             ;;
     esac
     return 1
@@ -1122,6 +1127,29 @@ retire_predecessor() {
     fi
 }
 
+# /proc/PID/stat: strip the parenthesised command (which may contain spaces
+# and ')') before reading state (3) and birth time (22) from one snapshot.
+# 1 = dead, 2 = cannot verify: never stop or claim success on uncertainty.
+read_upgrade_birth() {
+    local line="" fields=()
+    [ -n "${UPGRADE_PID:-}" ] || return 1 # the launch itself failed
+    [[ "$UPGRADE_PID" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$UPGRADE_PID" -gt 1 ] || return 2
+    if ! { read -r line < "/proc/$UPGRADE_PID/stat"; } 2>/dev/null; then
+        kill -0 "$UPGRADE_PID" 2>/dev/null || return 1
+        return 2
+    fi
+    read -r -a fields <<< "${line##*) }"
+    case "${fields[0]:-}" in Z|X|x) return 1 ;; esac
+    [[ "${fields[19]:-}" =~ ^[0-9]+$ ]] || return 2
+    UPGRADE_BIRTH="${fields[19]}"
+}
+
+upgrade_successor_alive() {
+    read_upgrade_birth || return $?
+    [ -n "${UPGRADE_START_TIME:-}" ] || return 2
+    [ "$UPGRADE_BIRTH" = "$UPGRADE_START_TIME" ]
+}
+
 # wait_for_upgrade_ready SECONDS
 # Wait for a successor that may no longer be stopped to start serving.
 # Returns 0 once it is ready, 1 if it died first, and 2 if it is still alive
@@ -1137,8 +1165,13 @@ wait_for_upgrade_ready() {
 
     while :; do
         phase="$(upgrade_successor_phase)"
-        [ "$phase" != "ready" ] || return 0
-        kill -0 "$UPGRADE_PID" 2>/dev/null || return 1
+        upgrade_successor_alive || return $?
+        case "$phase" in
+            ready|partial\ *)
+                UPGRADE_READY_PHASE="$phase"
+                return 0
+                ;;
+        esac
         [ "$remaining" -gt 0 ] || return 2
         if [ "$phase" = "committed" ]; then
             committed_for=$((committed_for + 1))
@@ -1196,7 +1229,7 @@ pid_is_stopped() {
 stop_uncommitted_upgrade_server() {
     local tries=0
 
-    kill -0 "$UPGRADE_PID" 2>/dev/null || return 0
+    upgrade_successor_alive || { [ "$?" = 1 ] && return 0; return 1; }
     [ -z "$(upgrade_log_phase)" ] || return 1
     read_upgrade_status
     [ -z "$UPGRADE_STATUS_PHASE" ] || return 1
@@ -1288,6 +1321,10 @@ spawn_upgrade_server() {
         UPGRADE_PID=$!
     fi
 
+    UPGRADE_START_TIME=""
+    read_upgrade_birth || return $?
+    UPGRADE_START_TIME="$UPGRADE_BIRTH"
+
     # First wait for the successor to take the sessions over. Until it has,
     # the old server still serves them and giving up is safe.
     while [ "$elapsed" -lt "$HOT_RELOAD_READY_TIMEOUT_SECS" ]; do
@@ -1295,10 +1332,7 @@ spawn_upgrade_server() {
         elapsed=$((elapsed + 1))
         phase="$(upgrade_successor_phase)"
         [ -z "$phase" ] || break
-        # Check if the upgrade process died
-        if ! kill -0 "$UPGRADE_PID" 2>/dev/null; then
-            return 1
-        fi
+        upgrade_successor_alive || return $?
     done
     [ -n "$phase" ] || return 1
 
@@ -1307,7 +1341,7 @@ spawn_upgrade_server() {
     # this step to the watchdog above killed the successor — and with it every
     # session — whenever restoration was slow or the readiness line was
     # filtered out of the log. So this wait only decides what gets reported.
-    if [ "$phase" != "ready" ]; then
+    if [[ "$phase" != ready && "$phase" != partial\ * ]]; then
         echo "  New server is taking over the terminal sessions; waiting for it to serve them..."
     fi
     wait_for_upgrade_ready "$HOT_RELOAD_RESTORE_TIMEOUT_SECS"
@@ -1446,6 +1480,10 @@ upgrade_running_server() {
             fi
         fi
 
+        # Retiring the predecessor can take seconds after the first ready poll.
+        if [ "$UPGRADE_RESULT" = "0" ]; then
+            upgrade_successor_alive || UPGRADE_RESULT=$?
+        fi
         if [ "$UPGRADE_RESULT" != "1" ]; then
             if [ "$HANDOFF_COMMITTED" = "1" ]; then
                 record_server_runtime_generation
@@ -1460,8 +1498,12 @@ upgrade_running_server() {
             fi
 
             if [ "$UPGRADE_RESULT" = "0" ]; then
-                echo "  ✓ ${APP_DISPLAY_NAME} server hot-reloaded successfully."
-                echo "    All terminal sessions have been preserved."
+                if [[ "$UPGRADE_READY_PHASE" = partial\ * ]]; then
+                    echo "  ⚠  ${APP_DISPLAY_NAME} server is running, but restored only ${UPGRADE_READY_PHASE#partial } terminal sessions."
+                    echo "     See ${UPGRADE_LOG} for details."
+                else
+                    echo "  ✓ ${APP_DISPLAY_NAME} server hot-reloaded successfully."
+                fi
             else
                 # Never stop this successor and never cold-restart over it:
                 # either closes every session, and it may still finish.
@@ -1469,7 +1511,7 @@ upgrade_running_server() {
                 SERVER_STILL_RESTORING=1
                 echo ""
                 if [ "$HANDOFF_COMMITTED" = "1" ]; then
-                    echo "  ⚠  ${APP_DISPLAY_NAME} server took over every terminal session but has not"
+                    echo "  ⚠  ${APP_DISPLAY_NAME} server took over the terminal sessions but has not"
                     echo "     finished restoring them. It was left running (PID ${UPGRADE_PID});"
                 else
                     echo "  ⚠  ${APP_DISPLAY_NAME} server began taking over the terminal sessions and has"

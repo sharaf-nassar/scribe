@@ -1,21 +1,18 @@
 //! Persisted cold-restart restore state for the GPUI client.
 //!
-//! Ported byte-for-byte from the legacy client's `restore_state.rs`. The
 //! [`RestoreStore`] persists one TOML snapshot per window under
 //! `$XDG_STATE_HOME/scribe/restore/windows/<window_id>.toml` plus a shared
 //! `index.toml`, all hardened to `0700`/`0600` because launch bindings can
-//! carry prompt text and provider conversation IDs. An advisory lock on
-//! `index.lock` serialises multi-process index mutations; see
-//! [`RestoreIndexLock`].
+//! carry prompt text and provider conversation IDs. [`RestoreIndexLock`]
+//! serialises index mutations with both current and legacy clients.
 //! [`RestoreStore::claim_first_window`] atomically claims the first replayable
 //! entry for cold-restart replay and reports how many windows remain so the
 //! caller can fan out `--restore-child` processes.
 
-use std::io::Write as _;
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use scribe_common::ai_state::AiProvider;
 use scribe_common::app::current_state_dir;
@@ -237,20 +234,71 @@ const PRIVATE_FILE_MODE: u32 = 0o600;
 
 /// Exclusive hold on the restore index, for one read-modify-write of it.
 ///
-/// It is an OS advisory lock on a file that is created once and never
-/// removed. The kernel releases it when the holder's descriptor closes, which
-/// includes the holder being killed, so nothing has to guess whether a lock is
-/// abandoned and nothing ever deletes a lock file. Dropping the guard closes
-/// the descriptor.
-///
-/// The lock file it replaced was created to take the lock and unlinked to
-/// release it. A window killed in between left the file behind, and every
-/// other window then slept on its UI thread until the file was 30 s old. A
-/// holder that stalled past those 30 s had its lock taken by another process
-/// and, on resuming, unlinked that process's file: its guard deleted a lock it
-/// no longer held.
+/// Keep the advisory lock on the permanent `index.lock` while also excluding
+/// legacy clients, which use create-new on `bootstrap.lock`. A hard link lets
+/// the next advisory holder recognise our marker after a crash without having
+/// to wait for the legacy 30 s lease to expire.
 struct RestoreIndexLock {
-    _held: std::fs::File,
+    held: std::fs::File,
+    bootstrap: PathBuf,
+}
+
+impl RestoreIndexLock {
+    fn try_bootstrap(&self, path: &Path) -> std::io::Result<bool> {
+        match std::fs::hard_link(path, &self.bootstrap) {
+            Ok(()) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        if still_names(&self.bootstrap, &self.held) {
+            return Ok(true);
+        }
+
+        // Legacy clients write Unix milliseconds, falling back to mtime if
+        // killed between create and write. Never reap a replacement by age.
+        let legacy = match std::fs::File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(&self.bootstrap)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let metadata = legacy.metadata()?;
+        if !metadata.is_file() {
+            return Ok(false);
+        }
+        let mut stamp = Vec::new();
+        (&legacy).take(32).read_to_end(&mut stamp)?;
+        let age = match String::from_utf8_lossy(&stamp).trim().parse::<u64>() {
+            Ok(ms) => Duration::from_millis(unix_time_ms().saturating_sub(ms)),
+            Err(_) => metadata.modified()?.elapsed().unwrap_or_default(),
+        };
+        if age > Duration::from_secs(30)
+            && still_names(&self.bootstrap, &legacy)
+            && let Err(error) = std::fs::remove_file(&self.bootstrap)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        Ok(false)
+    }
+}
+
+impl Drop for RestoreIndexLock {
+    fn drop(&mut self) {
+        if still_names(&self.bootstrap, &self.held) {
+            drop(std::fs::remove_file(&self.bootstrap));
+        }
+    }
+}
+
+fn still_names(path: &Path, file: &std::fs::File) -> bool {
+    file.metadata().is_ok_and(|held| {
+        path.symlink_metadata()
+            .is_ok_and(|current| current.dev() == held.dev() && current.ino() == held.ino())
+    })
 }
 
 /// How long a caller waits for the restore index when another window has it.
@@ -274,6 +322,15 @@ impl IndexWait {
             Self::Brief => Duration::from_millis(50),
             Self::Patient => Duration::from_secs(5),
         }
+    }
+
+    fn poll(self, started: Instant) -> Result<(), crate::window_state::StateError> {
+        let remaining = self.limit().saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(crate::window_state::StateError::LockBusy);
+        }
+        std::thread::sleep(INDEX_LOCK_POLL.min(remaining));
+        Ok(())
     }
 }
 
@@ -304,13 +361,7 @@ impl RestoreStore {
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing state dir"))
     }
 
-    /// Take the index lock, waiting no longer than `wait` allows.
-    ///
-    /// Builds older than this one serialise on a `bootstrap.lock` they create
-    /// and unlink, and are not excluded by this lock, nor this build by
-    /// theirs. While both run against one state directory, two index writes
-    /// can overlap and one window's entry be lost until that window next
-    /// flushes. A `bootstrap.lock` such a build left behind is ignored.
+    /// Both locks share one wait budget, including stale-marker retries.
     fn acquire_index_lock(
         &self,
         wait: IndexWait,
@@ -318,29 +369,39 @@ impl RestoreStore {
         let path = self.lock_path()?;
         self.ensure_restore_parent(&path)?;
         let file = open_private_lock_file(&path)?;
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(RestoreIndexLock { _held: file }),
-                Err(std::fs::TryLockError::WouldBlock) => {}
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => wait.poll(started)?,
                 Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
             }
-            if started.elapsed() >= wait.limit() {
-                return Err(crate::window_state::StateError::LockBusy);
-            }
-            std::thread::sleep(INDEX_LOCK_POLL);
         }
+        // The empty lock file uses the old client's mtime fallback.
+        file.set_modified(SystemTime::now())?;
+        let lock =
+            RestoreIndexLock { held: file, bootstrap: path.with_file_name("bootstrap.lock") };
+        while !lock.try_bootstrap(&path)? {
+            wait.poll(started)?;
+        }
+        Ok(lock)
     }
 
     fn write_toml_atomic<T: Serialize>(
         &self,
         path: Option<PathBuf>,
         value: &T,
+        lock: Option<&RestoreIndexLock>,
     ) -> Result<(), crate::window_state::StateError> {
         let path = path.ok_or(crate::window_state::StateError::NoStateDir)?;
         self.ensure_restore_parent(&path)?;
         let content = toml::to_string_pretty(value)?;
         let tmp_path = Self::write_private_temp_file(&path, content.as_bytes())?;
+        // A legacy waiter can steal a lease during a slow scan or sync_all.
+        if lock.is_some_and(|lock| !still_names(&lock.bootstrap, &lock.held)) {
+            drop(std::fs::remove_file(&tmp_path));
+            return Err(crate::window_state::StateError::LockBusy);
+        }
         if let Err(error) = std::fs::rename(&tmp_path, &path) {
             drop(std::fs::remove_file(&tmp_path));
             return Err(error.into());
@@ -393,13 +454,12 @@ impl RestoreStore {
             .into())
     }
 
-    /// Save the restore index to disk.
-    ///
-    /// # Errors
-    /// Returns [`StateError`](crate::window_state::StateError) when the state
-    /// directory is unavailable or the file cannot be written.
-    pub fn save_index(&self, index: &RestoreIndex) -> Result<(), crate::window_state::StateError> {
-        self.write_toml_atomic(self.index_path(), index)
+    fn save_index(
+        &self,
+        index: &RestoreIndex,
+        lock: &RestoreIndexLock,
+    ) -> Result<(), crate::window_state::StateError> {
+        self.write_toml_atomic(self.index_path(), index, Some(lock))
     }
 
     /// Insert or refresh a window entry in the restore index.
@@ -413,7 +473,7 @@ impl RestoreStore {
         window_id: WindowId,
         wait: IndexWait,
     ) -> Result<(), crate::window_state::StateError> {
-        let _lock = self.acquire_index_lock(wait)?;
+        let lock = self.acquire_index_lock(wait)?;
         let mut index = self.read_index_for_update()?;
         if !index.windows.contains(&window_id) {
             index.windows.push(window_id);
@@ -421,7 +481,7 @@ impl RestoreStore {
         // A fresh snapshot supersedes any earlier claim of the same window.
         remove_claim(&mut index, window_id);
         index.updated_at_ms = unix_time_ms();
-        self.save_index(&index)
+        self.save_index(&index, &lock)
     }
 
     /// Remove a window entry from the restore index.
@@ -435,12 +495,12 @@ impl RestoreStore {
         window_id: WindowId,
         wait: IndexWait,
     ) -> Result<(), crate::window_state::StateError> {
-        let _lock = self.acquire_index_lock(wait)?;
+        let lock = self.acquire_index_lock(wait)?;
         let mut index = self.read_index_for_update()?;
         index.windows.retain(|id| *id != window_id);
         remove_claim(&mut index, window_id);
         index.updated_at_ms = unix_time_ms();
-        self.save_index(&index)
+        self.save_index(&index, &lock)
     }
 
     /// Load the persisted logical state for a single window.
@@ -473,7 +533,7 @@ impl RestoreStore {
         &self,
         state: &WindowRestoreState,
     ) -> Result<(), crate::window_state::StateError> {
-        self.write_toml_atomic(self.window_path(state.window_id), state)
+        self.write_toml_atomic(self.window_path(state.window_id), state, None)
     }
 
     /// Remove a window's persisted logical state.
@@ -499,7 +559,7 @@ impl RestoreStore {
     /// via [`Self::remove_from_index`].
     #[must_use]
     pub fn claim_first_window(&self) -> Option<(WindowRestoreState, usize)> {
-        let _lock = self.acquire_index_lock(IndexWait::Patient).ok()?;
+        let lock = self.acquire_index_lock(IndexWait::Patient).ok()?;
         let mut index = self.read_index_for_update().ok()?;
         reclaim_stale_claims(&mut index, unix_time_ms());
         self.expire_set_aside_windows(SystemTime::now());
@@ -541,7 +601,10 @@ impl RestoreStore {
 
         index.windows = retained;
         index.updated_at_ms = unix_time_ms();
-        drop(self.save_index(&index));
+        // Another client took the lock over, so it may claim the same window.
+        if let Err(crate::window_state::StateError::LockBusy) = self.save_index(&index, &lock) {
+            return None;
+        }
 
         claimed.map(|state| (state, claimable))
     }
@@ -748,10 +811,7 @@ fn set_private_dir_permissions(_path: &Path) -> std::io::Result<()> {
 fn open_private_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        options.mode(PRIVATE_FILE_MODE);
-    }
+    options.mode(PRIVATE_FILE_MODE).custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
     options.open(path)
 }
 
@@ -1171,7 +1231,7 @@ mod tests {
 
         // Another window is inside its own index write.
         let other = store.acquire_index_lock(IndexWait::Brief).expect("the lock is free");
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let refused = store.upsert_index(WindowId::new(), IndexWait::Brief);
         let waited = started.elapsed();
         assert!(
@@ -1183,9 +1243,14 @@ mod tests {
         // Nothing was written while it was held.
         assert_eq!(store.read_index_for_update().expect("index").windows, vec![window]);
 
-        // It is released by the guard going away, and the file stays: there is
-        // nothing to unlink, so nothing can unlink a lock someone else holds.
+        // A legacy client cannot take its create-new lock either.
+        let bootstrap = other.bootstrap.clone();
+        assert_eq!(
+            create_private_file(&bootstrap).expect_err("the name is taken").kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
         drop(other);
+        assert!(!bootstrap.exists());
         let again = WindowId::new();
         store.upsert_index(again, IndexWait::Brief).expect("the lock was released");
         assert_eq!(store.read_index_for_update().expect("index").windows, vec![window, again]);
@@ -1194,20 +1259,86 @@ mod tests {
 
     // @lat: [[client#GPUI Client Spike#Cold Restart Restore#The index lock is bounded and never abandoned]]
     #[test]
-    fn a_lock_file_left_by_a_killed_window_blocks_nobody() {
+    fn a_legacy_index_writer_excludes_updates_until_its_final_save_is_visible() {
+        let dir = scratch_root();
+        let store = store_at(&dir);
+        let old = WindowId::new();
+        let new = WindowId::new();
+        for id in [old, new] {
+            store.save_window(&leaf_snapshot(id, WorkspaceId::new())).expect("save snapshot");
+        }
+        let bootstrap = dir.join("restore/bootstrap.lock");
+        let stamp = unix_time_ms().to_string();
+        std::fs::write(&bootstrap, &stamp).expect("legacy writer holds the lock");
+        let started = Instant::now();
+        assert!(matches!(
+            store.upsert_index(new, IndexWait::Brief),
+            Err(crate::window_state::StateError::LockBusy)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(std::fs::read_to_string(&bootstrap).expect("legacy lock"), stamp);
+        assert!(!dir.join("restore/index.toml").exists());
+
+        let mut index = store.read_index_for_update().expect("empty index");
+        index.windows.push(old);
+        std::fs::write(
+            dir.join("restore/index.toml"),
+            toml::to_string(&index).expect("legacy index"),
+        )
+        .expect("final legacy save");
+        std::fs::remove_file(bootstrap).expect("legacy writer released");
+        store.upsert_index(new, IndexWait::Patient).expect("final new save");
+        assert_eq!(read_index(&dir).windows, vec![old, new]);
+        store.remove_from_index(old, IndexWait::Brief).expect("explicitly removed");
+        let (claimed, remaining) = store.claim_first_window().expect("claim new");
+        assert_eq!((claimed.window_id, remaining), (new, 0));
+        assert!(store.load_window(old).is_ok(), "leftover snapshot must not resurrect the window");
+    }
+
+    // @lat: [[client#GPUI Client Spike#Cold Restart Restore#The index lock is bounded and never abandoned]]
+    #[test]
+    fn abandoned_bootstrap_locks_are_reclaimed() {
         let root = scratch_root();
         let store = RestoreStore { root: Some(root.clone()) };
-        // The lock file of this build after its holder died: the file is
-        // there, the kernel dropped the lock with the process.
-        drop(store.acquire_index_lock(IndexWait::Brief).expect("the lock is free"));
-        // And the one an older build created to take its lock and never
-        // unlinked, freshly stamped, which froze every other window for 30 s.
-        std::fs::write(root.join("bootstrap.lock"), unix_time_ms().to_string())
-            .expect("seed an older build's lock");
+        let bootstrap = root.join("bootstrap.lock");
+        let path = store.lock_path().expect("lock path");
+        let file = open_private_lock_file(&path).expect("create index lock");
+        std::fs::hard_link(&path, &bootstrap).expect("new client killed before unlink");
+        drop(store.acquire_index_lock(IndexWait::Brief).expect("reuse our fresh orphan"));
+        assert!(!bootstrap.exists());
 
-        let started = std::time::Instant::now();
-        store.upsert_index(WindowId::new(), IndexWait::Brief).expect("nothing holds the index");
-        assert!(started.elapsed() < Duration::from_secs(2));
+        // An old client reads the empty marker's mtime, not its link time.
+        file.set_modified(SystemTime::now() - Duration::from_mins(1)).expect("old index lock");
+        let guard = store.acquire_index_lock(IndexWait::Brief).expect("take an old index lock");
+        let modified = bootstrap.metadata().expect("marker").modified().expect("mtime");
+        assert!(modified.elapsed().expect("age") < Duration::from_secs(30));
+        drop(guard);
+
+        std::fs::write(&bootstrap, "0\n").expect("abandoned legacy lock");
+        drop(store.acquire_index_lock(IndexWait::Brief).expect("expired timestamp"));
+        let empty = create_private_file(&bootstrap).expect("legacy client killed before stamping");
+        empty.set_modified(SystemTime::now() - Duration::from_mins(1)).expect("backdate lock");
+        drop(store.acquire_index_lock(IndexWait::Brief).expect("expired mtime"));
+        assert!(!bootstrap.exists());
+    }
+
+    // @lat: [[client#GPUI Client Spike#Cold Restart Restore#The index lock is bounded and never abandoned]]
+    #[test]
+    fn a_displaced_index_writer_cannot_publish_or_unlink_its_successors_lock() {
+        let dir = scratch_root();
+        let store = store_at(&dir);
+        let lock = store.acquire_index_lock(IndexWait::Brief).expect("take lock");
+        let obsolete = store.read_index_for_update().expect("read old index");
+        let bootstrap = dir.join("restore/bootstrap.lock");
+        std::fs::remove_file(&bootstrap).expect("legacy client steals expired lease");
+        std::fs::write(&bootstrap, unix_time_ms().to_string()).expect("successor lock");
+        assert!(matches!(
+            store.save_index(&obsolete, &lock),
+            Err(crate::window_state::StateError::LockBusy)
+        ));
+        drop(lock);
+        assert!(bootstrap.exists());
+        assert!(!dir.join("restore/index.toml").exists());
     }
 
     // @lat: [[client#GPUI Client Spike#Cold Restart Restore#Restore-state disk fixtures are parallel-isolated]]

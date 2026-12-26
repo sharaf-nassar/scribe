@@ -5,9 +5,9 @@
 //! The pause is the bounded reader park in
 //! [`crate::ipc_server::pause_pty_readers_for_handoff`]; the crash-recovery
 //! dump reuses this export with the readers live.
-//! For images that is three distinct things, and dropping any one of them is a
-//! visible regression:
+//! The successor needs:
 //!
+//! * the negotiated capability, even if the session has no images yet;
 //! * the committed scene — definitions and placements under one generation,
 //!   shipped as the same bounded `Begin`/chunk/`Commit` burst a late attacher
 //!   receives, so the successor stages a whole scene or none of it;
@@ -25,7 +25,8 @@
 
 use crate::kitty_decode::KittyTransferState;
 use scribe_common::terminal_images::{
-    TerminalImageGeneration, TerminalImageReplayMessage, TerminalOutputSequence, TerminalScreenKind,
+    TerminalImageCapabilities, TerminalImageGeneration, TerminalImageReplayMessage,
+    TerminalOutputSequence, TerminalScreenKind,
 };
 use scribe_pty::graphics_framing::{
     KittyCommandControls, KittyControlPresence, PartialFramingState, RawByteRange,
@@ -57,6 +58,9 @@ pub struct SessionImageHandoff {
     pub records: Vec<TerminalImageReplayMessage>,
     pub framing: PartialFramingState,
     pub pending_kitty: Option<PendingKittyHandoff>,
+    /// Older senders did not record the negotiated subset; never infer it from a scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latched: Option<TerminalImageCapabilities>,
 }
 
 /// A chunked Kitty transfer that was mid-accumulation when reads paused.

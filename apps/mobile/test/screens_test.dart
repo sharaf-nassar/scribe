@@ -431,6 +431,41 @@ void main() {
     await _shot(tester, '6-disconnected');
   });
 
+  testWidgets('a session whose screen is not ready says so over the last one', (
+    tester,
+  ) async {
+    final remote = FakeRemote(
+      rows: sampleSessions,
+      screen: frameOf(const ['ready'], columns: 24, rows: 4),
+    );
+    final link = Connection(dial: (FakeHost()..answers.add(remote)).dial);
+    await link.connect(demoHost);
+    await link.open(link.sessions.first);
+    await _pump(tester, link);
+    expect(find.text('Viewing'), findsOneWidget);
+
+    remote.failing['frame'] = const Failure(
+      code: FailureCode.notReady,
+      message: 'That session is not ready yet.',
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump();
+    expect(find.text('Waiting for a screen'), findsOneWidget);
+    expect(
+      find.text('Typing is off until the screen updates.'),
+      findsOneWidget,
+    );
+    expect(find.text('Reconnect'), findsNothing);
+    expect(
+      tester
+          .widget<FilledButton>(find.byKey(const ValueKey('session-control')))
+          .onPressed,
+      isNull,
+    );
+    link.leaveHost();
+    await _settle(tester);
+  });
+
   testWidgets('a shared session types at once and has nothing to take', (
     tester,
   ) async {

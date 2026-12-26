@@ -1190,6 +1190,24 @@ async fn paused_reader_acknowledges_and_leaves_pty_output_unread_until_resumed()
 
 // @lat: [[server#Server#Handoff#Reader Pause]]
 #[tokio::test]
+async fn a_pending_read_cannot_beat_an_abandoned_pause() {
+    let fx = LiveReaderFixture::start().await;
+    let base = fx.commit().await;
+    fx.child_writes(b"before");
+    fx.wait_for_commit(base + 6).await;
+    // Do not yield this single-threaded runtime between the pause, the
+    // sender giving up on this reader, and the next output becoming ready.
+    let gate = &fx.attach.exit_gate;
+    let pause = crate::session_exit::ReaderPause::request(vec![Arc::clone(gate)]);
+    gate.abandon_pause_wait();
+    fx.child_writes(b"after");
+    fx.wait_until("reader parked", |fx| fx.attach.exit_gate.is_reader_parked()).await;
+    assert_eq!(fx.commit().await, base + 6);
+    assert_eq!(fx.read_as_successor(5).await, b"after");
+    drop(pause);
+}
+
+#[tokio::test]
 async fn a_reader_that_cannot_park_in_time_does_not_stall_the_pause() {
     let fx = LiveReaderFixture::start().await;
     let base = fx.commit().await;
@@ -1626,8 +1644,11 @@ async fn a_session_created_after_the_pause_went_out_is_paused_before_its_snapsho
     let late =
         LiveReaderFixture::start_in(Arc::clone(&first.registry), Arc::clone(&first.workspaces))
             .await;
-    let base = late.commit().await;
+    let metadata = b"\x1b]2;late title\x07\x1b]7;file://localhost/work/late\x07";
+    let base = late.commit().await + metadata.len() as u64;
     assert!(!late.attach.exit_gate.is_pause_requested());
+    // The reader can consume this only once the snapshot extends the pause.
+    late.child_writes(metadata);
 
     let (state, fds) =
         crate::handoff::serialize_state_for_handoff(first.sources(&ci, &transfers), &mut pause)
@@ -1637,6 +1658,10 @@ async fn a_session_created_after_the_pause_went_out_is_paused_before_its_snapsho
     assert_eq!(fds.len(), 2);
     assert_eq!(pause.len(), 2, "the pause must cover every session the payload carries");
     assert!(late.attach.exit_gate.is_reader_parked(), "it must be parked before its snapshot");
+    assert_eq!(late.commit().await, base);
+    let sent = state.sessions.iter().find(|s| s.session_id == late.attach.session_id).unwrap();
+    assert_eq!(sent.title.as_deref(), Some("late title"));
+    assert_eq!(sent.cwd.as_deref(), Some(std::path::Path::new("/work/late")));
     late.child_writes(b"after-snapshot");
     LiveReaderFixture::let_a_live_reader_run().await;
     assert_eq!(late.commit().await, base, "the late session's output belongs to the successor");
@@ -1944,6 +1969,65 @@ fn a_receiver_that_never_acknowledges_times_out_and_resumes_the_readers() {
         std::fs::remove_dir_all(dir).unwrap();
         fx.child_writes(b"still-here");
         fx.wait_for_commit(base + 10).await;
+    });
+}
+
+// @lat: [[test#Test Harness#Server handoff#Upgrade takeover replaces a live socket]]
+#[test]
+fn an_ack_lost_at_close_cannot_take_ownership_after_sender_rollback() {
+    use std::os::fd::AsRawFd as _;
+
+    run_or_fail_if_hung("receiver waited forever after sender rollback", || async {
+        let dir = handoff_test_dir("lost-ack");
+        let path = dir.join("server.sock");
+        let lock = || std::fs::File::create(dir.join("server.lock")).unwrap();
+        let predecessor = lock();
+        predecessor.try_lock().unwrap();
+        let old = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let pid = std::process::id();
+        let sender = ipc_server::SocketTakeover::preserve(&path, pid).unwrap();
+        let status = crate::updater::post_upgrade::InstallerStatus::new(dir.clone(), pid);
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (_listener, receiver) =
+            crate::handoff::acknowledge_handoff(ours.as_raw_fd(), &status, &path).unwrap();
+        // Model the macOS gap: the send succeeded, but the sender never read it.
+        drop(theirs);
+        sender.rollback();
+        assert!(crate::handoff::wait_for_handoff_lock(lock(), &receiver).is_err());
+        drop(predecessor);
+        assert!(crate::handoff::wait_for_handoff_lock(lock(), &receiver).is_err());
+        let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        old.set_nonblocking(true).unwrap();
+        old.accept().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    });
+}
+
+// @lat: [[test#Test Harness#Server handoff#Upgrade takeover replaces a live socket]]
+#[test]
+fn a_slow_predecessor_delays_ownership_without_refusing_it() {
+    run_or_fail_if_hung("receiver never took the released lock", || async {
+        let dir = handoff_test_dir("slow-exit");
+        let path = dir.join("server.sock");
+        let lock = || std::fs::File::create(dir.join("server.lock")).unwrap();
+        let predecessor = lock();
+        predecessor.try_lock().unwrap();
+        let _old = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut receiver = ipc_server::SocketTakeover::preserve(&path, std::process::id()).unwrap();
+        let (_, _listener) = ipc_server::acquire_server_socket(&path, true).unwrap();
+        receiver.publish().unwrap();
+
+        let delay = std::time::Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        let exiting = std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            drop(predecessor);
+        });
+        let _owned = crate::handoff::wait_for_handoff_lock(lock(), &receiver).unwrap();
+        assert!(started.elapsed() >= delay, "the predecessor still held the lock");
+        assert!(lock().try_lock().is_err(), "the successor must hold the singleton lock");
+        exiting.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     });
 }
 

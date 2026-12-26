@@ -586,6 +586,7 @@ fn refuses_unbacked_placement() -> Result<bool, String> {
         records,
         framing: Probe::new().images.export_handoff(&mut |_| None).state.framing,
         pending_kitty: None,
+        latched: None,
     };
     let mut receiver = Probe::new();
     Ok(receiver.images.restore_handoff(&payload, &mut |_, _| {}).is_err())

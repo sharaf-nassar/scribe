@@ -12,7 +12,7 @@ struct Phone {
     socket: tokio::io::DuplexStream,
     peer: StdUnixStream,
     worker: tokio::task::JoinHandle<()>,
-    _revocation: tokio::sync::oneshot::Sender<()>,
+    _revocation: remote::SeverSender,
     attachment: String,
     next_request: u64,
 }
@@ -1455,5 +1455,27 @@ async fn a_connection_displaced_while_its_answer_waits_is_told_nothing() {
         read_message::<ServerMessage, _>(&mut phone.fixture.client_read),
     );
     assert!(told.await.is_err(), "a displaced connection was sent the inventory");
+    finish(phone).await;
+}
+
+#[tokio::test]
+async fn displacement_during_inventory_collection_suppresses_the_reply() {
+    let mut phone = phone(64 * 1024).await;
+    opt_in(&mut phone.fixture).await;
+    {
+        let desktop = phone.desktop();
+        let busy = desktop.server.workspace_manager.write().await;
+        let answer = session_access::send_inventory(&desktop);
+        tokio::pin!(answer);
+        assert!(futures_util::poll!(&mut answer).is_pending());
+        desktop.server.window_shares.write().await.remove(&desktop.window_id);
+        drop(busy);
+        answer.await;
+    }
+    let told = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        read_message::<ServerMessage, _>(&mut phone.fixture.client_read),
+    );
+    assert!(told.await.is_err(), "the old connection received control details");
     finish(phone).await;
 }

@@ -38,10 +38,6 @@ static REPLAY_BUILD_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_REPLA
 #[derive(Clone, Copy)]
 pub struct AttachClientContext<'a> {
     pub writer: &'a SharedWriter,
-    /// Feature 015 (T012): add this connection's sink to each session's set
-    /// additively (a shared-mode viewer joins) rather than replacing it (the
-    /// `SingleController` / legacy takeover re-point).
-    pub additive: bool,
     /// What the attach was authorized against, asked again as each session's
     /// sink goes in.
     pub authority: &'a AttachAuthority,
@@ -53,8 +49,6 @@ pub async fn attach_sessions(
     live_sessions: &LiveSessionRegistry,
     client: AttachClientContext<'_>,
 ) -> HashSet<SessionId> {
-    // A shared attach reports a viewport, never an unconditional PTY resize.
-    let dimensions = if client.additive { &[] } else { dimensions };
     let entries = prepare_attach_entries(session_ids, dimensions, live_sessions).await;
     attach_prepared_entries(entries, live_sessions, client).await
 }
@@ -93,11 +87,11 @@ async fn prepare_attach_entries(
     live_sessions: &LiveSessionRegistry,
 ) -> Vec<AttachSessionData> {
     let targets = distinct_attach_targets(session_ids, dimensions);
-    let mut sessions = live_sessions.write().await;
+    let sessions = live_sessions.read().await;
     let mut entries = Vec::with_capacity(targets.len());
 
     for (session_id, target_dims) in targets {
-        if let Some(session) = sessions.get_mut(&session_id) {
+        if let Some(session) = sessions.get(&session_id) {
             entries.push(session.prepare_attach_data(session_id, target_dims));
         } else {
             warn!(%session_id, "AttachSessions: session not found");
@@ -123,7 +117,6 @@ async fn attach_prepared_entries(
     live_sessions: &LiveSessionRegistry,
     client: AttachClientContext<'_>,
 ) -> HashSet<SessionId> {
-    let additive = client.additive;
     let mut handles = Vec::with_capacity(entries.len());
     for entry in entries {
         let writer = Arc::clone(client.writer);
@@ -131,7 +124,7 @@ async fn attach_prepared_entries(
         let authority = client.authority.clone();
         handles.push(tokio::spawn(async move {
             let session_id = entry.session_id;
-            attach_one_session(&entry, &writer, &live_sessions, (additive, &authority))
+            attach_one_session(&entry, &writer, &live_sessions, &authority)
                 .await
                 .then_some(session_id)
         }));
@@ -181,7 +174,7 @@ async fn attach_one_session(
     entry: &AttachSessionData,
     writer: &SharedWriter,
     live_sessions: &LiveSessionRegistry,
-    (additive, authority): (bool, &AttachAuthority),
+    authority: &AttachAuthority,
 ) -> bool {
     let order = Arc::clone(&crate::ipc_server::lock_sinks(&entry.client_writer).replay_order);
     let _order = order.lock().await;
@@ -189,7 +182,7 @@ async fn attach_one_session(
         warn!(session_id = %entry.session_id, "replay build admission closed; attach abandoned");
         return false;
     };
-    let Some(began) = authority.begin_sink_attach(entry, writer, additive).await else {
+    let Some(began) = authority.begin_sink_attach(entry, writer).await else {
         info!(
             session_id = %entry.session_id,
             "connection lost the session while its attach was queued; not attaching"
@@ -199,11 +192,12 @@ async fn attach_one_session(
     if began.claim_ended {
         refresh_focus_soon(live_sessions, entry.session_id);
     }
-    let snapshot_commit = if resize_for_attach(entry, writer, live_sessions, began.restore).await {
-        send_attach_replay(entry, writer).await
-    } else {
-        None
-    };
+    let snapshot_commit =
+        if began.shared || resize_for_attach(entry, writer, live_sessions, began.restore).await {
+            send_attach_replay(entry, writer).await
+        } else {
+            None
+        };
     let Some(snapshot_commit) = snapshot_commit else {
         info!(
             session_id = %entry.session_id,
@@ -258,6 +252,13 @@ async fn resize_for_attach(
     live_sessions: &LiveSessionRegistry,
     restore: Option<TerminalSize>,
 ) -> bool {
+    // Only an exclusive attach reports a cell size for the session itself.
+    if let Some(size) = entry.target_dims.filter(|size| size.has_pixels())
+        && let Some(live) = live_sessions.write().await.get_mut(&entry.session_id)
+        && still_installed(entry, writer)
+    {
+        live.record_attach_cells(size);
+    }
     let mut attached = true;
     if let Some(size) = entry.target_dims.filter(|size| size.has_grid()) {
         // Asked with the Term held, so a sever that lands while this waits
@@ -535,8 +536,7 @@ mod tests {
         let writer: SharedWriter = crate::ipc_server::test_shared_writer(write);
 
         let authority = AttachAuthority::sole_controller(&writer);
-        let client =
-            AttachClientContext { writer: &writer, additive: false, authority: &authority };
+        let client = AttachClientContext { writer: &writer, authority: &authority };
         let attached = attach_prepared_entries(entries, &live_sessions, client).await;
 
         assert_eq!(attached, expected_ids);
@@ -577,8 +577,7 @@ mod tests {
 
         let mut fan_out = tokio::spawn(async move {
             let authority = AttachAuthority::sole_controller(&writer);
-            let client =
-                AttachClientContext { writer: &writer, additive: false, authority: &authority };
+            let client = AttachClientContext { writer: &writer, authority: &authority };
             attach_prepared_entries(entries, &live_sessions, client).await
         });
 
@@ -609,8 +608,7 @@ mod tests {
         let writer: SharedWriter = crate::ipc_server::test_shared_writer(write);
 
         let authority = AttachAuthority::sole_controller(&writer);
-        let client =
-            AttachClientContext { writer: &writer, additive: false, authority: &authority };
+        let client = AttachClientContext { writer: &writer, authority: &authority };
         let attached = attach_prepared_entries(vec![entry], &live_sessions, client).await;
 
         assert!(attached.is_empty(), "an exited session must not report as attached");

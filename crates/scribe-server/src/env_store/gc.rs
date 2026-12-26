@@ -70,7 +70,7 @@ struct LaunchRef {
 ///
 /// Never fails the caller: a machine with no state dir, no env tree, or an
 /// unreadable snapshot simply sweeps nothing. Deletion goes through
-/// [`store::delete_envelope`] so each removed file takes its keystore DEK with
+/// [`store::delete_locked_envelope`] so each removed file takes its keystore DEK with
 /// it.
 pub async fn sweep_orphaned_envelopes(retention: Duration) {
     let Some(state) = current_state_dir() else {
@@ -102,8 +102,9 @@ pub async fn sweep_orphaned_envelopes(retention: Duration) {
 
     let mut deleted = 0_usize;
     for orphan in &orphans {
-        match store::delete_envelope(orphan.window_id, &orphan.launch_id).await {
-            Ok(()) => deleted += 1,
+        match delete_if_still_old(orphan, retention).await {
+            Ok(true) => deleted += 1,
+            Ok(false) => {}
             Err(error) => tracing::warn!(
                 target: "scribe_server::env_store::gc",
                 ?error,
@@ -121,6 +122,29 @@ pub async fn sweep_orphaned_envelopes(retention: Duration) {
         retention_days = retention.as_secs() / 86_400,
         "swept orphaned env envelopes"
     );
+}
+
+async fn delete_if_still_old(
+    orphan: &Orphan,
+    retention: Duration,
+) -> Result<bool, store::StoreError> {
+    let path = store::envelope_path(orphan.window_id, &orphan.launch_id)?;
+    let Some(launch) = lock_old_envelope(&orphan.launch_id, &path, retention).await else {
+        return Ok(false);
+    };
+    store::delete_locked_envelope(orphan.window_id, &launch).await?;
+    Ok(true)
+}
+
+/// A replacement may have landed since the scan. Check its age under the
+/// same lock that will be held through the file and key delete.
+async fn lock_old_envelope<'a>(
+    id: &'a str,
+    path: &Path,
+    retention: Duration,
+) -> Option<store::LockedLaunch<'a>> {
+    let launch = store::LockedLaunch::lock(id).await;
+    is_older_than(tokio::fs::metadata(path).await, retention, SystemTime::now()).then_some(launch)
 }
 
 /// Remove the per-window directories the sweep just emptied. Best-effort:
@@ -195,7 +219,7 @@ fn collect_window_orphans(
         if rules.referenced.contains(launch_id) {
             continue;
         }
-        if !is_older_than(&path, rules.retention, rules.now) {
+        if !is_older_than(std::fs::metadata(&path), rules.retention, rules.now) {
             continue;
         }
         out.push(Orphan { window_id, launch_id: launch_id.to_owned() });
@@ -206,8 +230,12 @@ fn collect_window_orphans(
 ///
 /// Anything unreadable, or stamped in the future by a skewed clock, counts as
 /// young: the sweep only ever deletes on positive evidence of age.
-fn is_older_than(path: &Path, retention: Duration, now: SystemTime) -> bool {
-    let Ok(modified) = std::fs::metadata(path).and_then(|meta| meta.modified()) else {
+fn is_older_than(
+    metadata: std::io::Result<std::fs::Metadata>,
+    retention: Duration,
+    now: SystemTime,
+) -> bool {
+    let Ok(modified) = metadata.and_then(|meta| meta.modified()) else {
         return false;
     };
     now.duration_since(modified).is_ok_and(|age| age >= retention)
@@ -329,6 +357,21 @@ mod tests {
         let orphans = sweep(&root);
 
         assert_eq!(orphans, vec![Orphan { window_id: window, launch_id: "orphan-old".to_owned() }]);
+        drop(std::fs::remove_dir_all(&root));
+    }
+
+    // @lat: [[server#Server#Env Persistence#Orphaned Envelope GC]]
+    #[tokio::test]
+    async fn gc_skips_an_envelope_saved_after_its_orphan_scan() {
+        let root = scratch_dir("resaved");
+        let window = WindowId::new();
+        let id = "resaved";
+        let path = root.join("env").join(window.to_full_string()).join("resaved.envz");
+        write_envelope(&root, window, id, 31);
+        assert_eq!(sweep(&root), [Orphan { window_id: window, launch_id: id.into() }]);
+        assert!(lock_old_envelope(id, &path, ORPHAN_RETENTION).await.is_some());
+        write_envelope(&root, window, id, 0);
+        assert!(lock_old_envelope(id, &path, ORPHAN_RETENTION).await.is_none());
         drop(std::fs::remove_dir_all(&root));
     }
 

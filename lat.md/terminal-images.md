@@ -573,18 +573,18 @@ arriving during an ordinary read retire the same way: the refused admission
 becomes a typed quota boundary and the pending transfer is dropped with it - see
 [[terminal-images#Terminal Images#Mandatory Decode Scheduling]].
 
-A transfer that ends early leaves chunks still on their way. Every control of
-a chunked transfer travels on its first chunk, so read on their own the rest
-are commands with default controls: no identifier, no quiet level, a raw format
-with no dimensions. A megabyte PNG is hundreds of them.
+A transfer that ends early leaves chunks still on their way. The
+[Kitty direct transfer protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/#remote-client)
+puts the image controls on the first chunk; continuations carry `m` and
+optionally `q`. They have neither identifiers nor dimensions of their own.
 [[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#stage_kitty_event]]
 therefore remembers, payload-free, that a chunk announced more data while
 nothing is accumulating it — the transfer was refused, failed, or began while
-the capability was off — and records each following bare `m=` chunk as one
-failure boundary carrying that transfer's reason and naming no image, so none
-is answered. The transfer's own failure was the one reply it was owed. The
-final chunk ends the dropping, and so does any command that spells a control
-of its own, which is read as the new command it is. The marker is not carried
+the capability was off — and records each following continuation as one
+failure boundary with the original exact reason, even if the tail itself
+fails parsing. No image is named on those boundaries, so the transfer is
+answered at most once. The final chunk ends the dropping, as does a new
+command with its own image controls. The marker is not carried
 across a handoff; a successor reads leftover chunks as malformed commands,
 which name no image and are not answered either.
 
@@ -851,8 +851,12 @@ The identifiers travel the same way the quiet level does. For a command the
 parser rejected the framer reads a well-formed `i=` and `p=` straight from the
 controls, wherever they sit relative to the control that failed, and for a
 chunked transfer the seam carries the first chunk's identifiers to every later
-failure. A string that never framed to its terminator names nothing and is
-therefore not answered.
+failure. A terminated payload that exceeds 4,096 bytes keeps its header in
+the existing bounded prefix, so a named transfer can be answered `ENOSPC`
+without buffering the excess. A rejected command retires the pending transfer
+immediately, as a valid one that cannot continue it does. Unless it names
+another image, it is answered with the opening `i`, `p`, and `q`. A string that
+never framed to its terminator names nothing and is therefore not answered.
 
 [[crates/scribe-server/src/ipc_server.rs#publish_image_commit]] commits canonical
 image mutations and then plans replies from the result, both while ingress
@@ -1130,12 +1134,12 @@ of growing without bound or applying part of a stream it can no longer order.
 
 ## Image State Across Handoff
 
-A zero-downtime upgrade pauses PTY reads mid-stream, so the successor inherits three things or the application notices: the committed scene, the prefix of a control string that has not terminated, and any chunked transfer still accumulating.
+A zero-downtime upgrade preserves the negotiated image capability along with the committed scene, the prefix of any unterminated control string, and any chunked transfer still accumulating.
 
 The pause is the bounded reader park described in [[server#Server#Handoff#Reader Pause]]. The crash-recovery dump reuses the same export with its readers live, serialized against them only by the seam lock.
 
 [[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#export_handoff]]
-captures all three. The scene travels as the same bounded burst
+captures the scene, framing, and transfer. The scene travels as the same bounded burst
 [[crates/scribe-server/src/terminal_image_replay.rs#plan_replay|the replay planner]]
 builds for a late attacher, so there is exactly one way to stage a
 scene rather than a second handoff-only format, and the max-scene chunk ceiling
@@ -1189,17 +1193,24 @@ opens one [[crates/scribe-server/src/terminal_image_handoff.rs#HandoffImageExpor
 per payload and exports every session through it, so the shared image-byte
 ceiling is charged across the whole payload rather than per session. The
 handoff has parked the readers by then, so the lock is uncontended and the
-scene it reads is whatever the last read committed.
+scene it reads is whatever the last read committed. While holding that lock,
+the sender also snapshots the session's exact latched subset, even with zero
+viewers, no scene, and no pending chunks. The optional `latched` field is
+omitted when unset; older named-map payloads decode unlatched. Neither a
+scene nor a pending transfer implies any particular negotiated subset.
 
 Restore happens before the successor's reader consumes a byte:
 [[crates/scribe-server/src/session_manager.rs#ManagedSession]] carries the
 exported state through
 [[crates/scribe-server/src/session_manager.rs#restored_managed_session]], and
 [[crates/scribe-server/src/ipc_server.rs#new_session_image_seam]] stages it onto
-the fresh seam. A refused payload is logged and dropped — the seam it was
+the fresh seam and latches the saved subset under the successor's master
+switch. A disabled successor restores only framing so a split control string
+cannot leak into text. A refused payload is logged and dropped — the seam it was
 refused on is still empty, so the session starts imageless rather than
 half-restored, which is the same bounded degradation an over-ceiling export
-produces.
+produces. The latch survives the refusal, because the application negotiated it
+independently of any scene.
 
 ### Payload ceiling
 
@@ -1223,14 +1234,14 @@ payload from a server that predates it restores as an empty scene.
 New-to-old is not free, because a v6 server would ignore the field and land
 every session's text with its images silently gone.
 
-So [[crates/scribe-server/src/handoff.rs#handoff_state_version]] declares v7
-exactly when the payload carries image state, and
+For pre-Pi sessions [[crates/scribe-server/src/handoff.rs#handoff_state_version]]
+declares v7 exactly when the payload carries image state (Pi requires v8), and
 [[crates/scribe-server/src/handoff.rs#handoff_version_accepted]] refuses N+1 —
 an older server cold-restarts instead of dropping images. An image-free payload
 declares v6 and omits the image key entirely, so a pre-image named-map receiver
 accepts it and ignores unrelated additive keys. Turning the master image switch
-off is therefore the rollback path: the next payload is v6 again and an older
-server accepts it.
+off is therefore the rollback path for pre-Pi sessions: the next payload is
+v6 again and an older server accepts it.
 
 ## Typed Failures
 

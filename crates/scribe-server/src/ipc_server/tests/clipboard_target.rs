@@ -568,6 +568,167 @@ async fn a_devices_write_denial_survives_an_allowing_host_reload() {
     assert_eq!(laptop.asked().await, Asked::Read);
 }
 
+/// The trust store cannot replace a directory with its new document. Even
+/// while the old pin stands, all grants (including burst reuse) must go.
+// @lat: [[server#Sessions#Clipboard Gating#Always from a remote controller]]
+#[tokio::test]
+async fn failed_device_removal_keeps_clipboard_denials_but_expires_grants() {
+    use crate::lan::trust::{ApprovalRequest, TrustedDevicesStore};
+
+    let policy = ClipboardPolicyConfig {
+        write_mode: ClipboardMode::Prompt,
+        burst_window_ms: 60_000,
+        ..allowing()
+    };
+    let Adopted { fixture, mut program, mut laptop, owner } = adopted(policy).await;
+    let control = &fixture.server.remote_control;
+    let dir = std::env::temp_dir().join(format!("scribe-clipboard-{}", fixture.left_session));
+    let path = dir.join("devices.toml");
+    let mut store = TrustedDevicesStore::open(Some(path.clone()));
+    store
+        .approve(&ApprovalRequest {
+            device_id: LAPTOP,
+            cert_der: vec![7; 4],
+            device_name: "laptop".to_owned(),
+            network_label: String::new(),
+            network_id: None,
+            name_collision: false,
+        })
+        .unwrap();
+    *control.trusted_devices.lock().unwrap() = store;
+    program.write_all(READ).await.unwrap();
+    laptop.answers(ClipboardDecision::AlwaysDeny).await;
+    expect_empty_clipboard_replies(&mut program, 1).await;
+    program.write_all(WRITE).await.unwrap();
+    laptop.answers(ClipboardDecision::AlwaysAllow).await;
+    assert_eq!(laptop.asked().await, Asked::Write);
+
+    std::fs::rename(&path, dir.join("original.toml")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    handle_transient_revoke_trusted_device(&fixture.server, "07".repeat(32)).await;
+    assert!(control.trusted_devices.lock().unwrap().is_trusted(&LAPTOP));
+    // The fixture has no real sever channel: exercise even the original connection.
+    program.write_all(WRITE).await.unwrap();
+    laptop.answers(ClipboardDecision::DenyOnce).await;
+    detach_client_window(laptop.window_id, &fixture.server, &laptop.writer, false).await;
+    detach_client_window(owner.window_id, &fixture.server, &owner.writer, false).await;
+    let mut returning = Controller::joins(&fixture, remote(), ClaimIntent::Plain).await;
+    program.write_all(READ).await.unwrap();
+    expect_empty_clipboard_replies(&mut program, 1).await;
+    assert!(returning.is_left_alone().await);
+
+    std::fs::remove_dir(&path).unwrap();
+    handle_transient_revoke_trusted_device(&fixture.server, "07".repeat(32)).await;
+    assert!(!control.trusted_devices.lock().unwrap().is_trusted(&LAPTOP));
+    std::fs::remove_dir_all(dir).unwrap();
+    program.write_all(READ).await.unwrap();
+    assert_eq!(returning.asked().await, Asked::Read);
+}
+
+async fn answer_read(
+    client: &Controller,
+    request_id: scribe_common::protocol::PromptId,
+    text: &str,
+) {
+    let payload = Ok(text.to_owned());
+    client.sends(ClientMessage::ClipboardBridgeReadReply { request_id, payload }).await;
+}
+
+/// The guest consented and the read is already at its bridge. A later read
+/// for the owner must not supply the clipboard for that first query.
+// @lat: [[server#Sessions#Clipboard Gating#Only the addressee answers]]
+#[tokio::test]
+async fn a_new_typists_read_completes_the_guests_bridge_read_empty() {
+    let Adopted { fixture, mut program, mut laptop, mut owner } = adopted(allowing()).await;
+    program.write_all(READ).await.unwrap();
+    let guest = read_with_consent(&mut laptop).await;
+    owner.types(fixture.left_session).await;
+    program.write_all(READ).await.unwrap();
+    let mine = read_with_consent(&mut owner).await;
+    expect_empty_clipboard_replies(&mut program, 1).await;
+    answer_read(&owner, mine, "mine").await;
+    program_reads(&mut program, b"\x1b]52;c;bWluZQ==\x07").await;
+    answer_read(&laptop, guest, "guest").await;
+    assert!(program_hears_nothing(&mut program).await);
+}
+
+/// A client drops the oldest job from a full queue. The read it lost is
+/// answered empty ahead of the next one, and its answer is ignored if late.
+// @lat: [[server#Sessions#Clipboard Gating#Only the addressee answers]]
+#[tokio::test]
+async fn a_skipped_clipboard_read_is_answered_empty_before_the_next() {
+    let Adopted { fixture: _fixture, mut program, mut laptop, owner: _owner } =
+        adopted(allowing()).await;
+    program.write_all(b"\x1b]52;c;?\x07\x1b]52;p;?\x07").await.unwrap();
+    let first = read_with_consent(&mut laptop).await;
+    let second = read_with_consent(&mut laptop).await;
+    answer_read(&laptop, second, "b").await;
+    answer_read(&laptop, second, "duplicate").await;
+    answer_read(&laptop, first, "a").await;
+    program_reads(&mut program, b"\x1b]52;c;\x07\x1b]52;p;Yg==\x07").await;
+    assert!(program_hears_nothing(&mut program).await);
+}
+
+// @lat: [[server#Sessions#Clipboard Gating#Only the addressee answers]]
+#[tokio::test]
+async fn a_disconnect_answers_waiting_clipboard_reads_empty_in_order() {
+    let Adopted { fixture, mut program, mut laptop, owner: _owner } = adopted(allowing()).await;
+    program.write_all(b"\x1b]52;p;?\x07\x1b]52;c;?\x07").await.unwrap();
+    let _first = read_with_consent(&mut laptop).await;
+    let _second = read_with_consent(&mut laptop).await;
+    detach_client_window(laptop.window_id, &fixture.server, &laptop.writer, false).await;
+    program_reads(&mut program, b"\x1b]52;p;\x07\x1b]52;c;\x07").await;
+    assert!(program_hears_nothing(&mut program).await);
+}
+
+// @lat: [[server#Sessions#Clipboard Gating#Only the addressee answers]]
+#[tokio::test]
+async fn a_denied_read_cannot_overtake_an_earlier_clipboard_query() {
+    let Adopted { fixture, mut program, mut laptop, owner: _owner } = adopted(allowing()).await;
+    program.write_all(b"\x1b]52;p;?\x07").await.unwrap();
+    let guest = read_with_consent(&mut laptop).await;
+    reload_clipboard_policy(
+        &fixture,
+        ClipboardPolicyConfig { read_mode: ClipboardMode::Deny, ..allowing() },
+    )
+    .await;
+    // Give the reader a full chunk to consume the policy command.
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(laptop.asked().await, Asked::Write);
+    program.write_all(READ).await.unwrap();
+    program_reads(&mut program, b"\x1b]52;p;\x07\x1b]52;c;\x07").await;
+    answer_read(&laptop, guest, "late").await;
+    assert!(program_hears_nothing(&mut program).await);
+}
+
+// @lat: [[server#Sessions#Clipboard Gating#Only the addressee answers]]
+#[tokio::test]
+async fn clipboard_bridge_overflow_ends_the_backlog_empty() {
+    let Adopted { fixture, mut program, laptop: _laptop, mut owner } = adopted(allowing()).await;
+    owner.types(fixture.left_session).await;
+    program.write_all(&READ.repeat(MAX_BRIDGE_READS + 1)).await.unwrap();
+    for _ in 0..MAX_BRIDGE_READS {
+        assert_eq!(owner.asked().await, Asked::Read);
+    }
+    expect_empty_clipboard_replies(&mut program, MAX_BRIDGE_READS + 1).await;
+    assert!(program_hears_nothing(&mut program).await);
+}
+
+/// A program that floods reads past the prompt's queue gets them all answered
+/// empty, and the user's "always deny" to the dialog on screen still counts.
+// @lat: [[server#Sessions#Clipboard Gating#Only the addressee answers]]
+#[tokio::test]
+async fn a_flood_of_reads_does_not_outrun_the_answer_to_its_prompt() {
+    let Adopted { fixture: _fixture, mut program, mut laptop, owner: _owner } =
+        adopted(prompt_for_everything()).await;
+    program.write_all(&READ.repeat(MAX_BRIDGE_READS + 1)).await.unwrap();
+    expect_empty_clipboard_replies(&mut program, MAX_BRIDGE_READS + 1).await;
+    laptop.answers(ClipboardDecision::AlwaysDeny).await;
+    program.write_all(READ).await.unwrap();
+    expect_empty_clipboard_replies(&mut program, 1).await;
+    assert!(laptop.is_left_alone().await, "the denial was lost");
+}
+
 /// A guest is asked and walks away, and the program's next paste is for
 /// someone at the owning machine, whose clipboard needs no asking. The guest's
 /// question ends there: its late "allow" must not have the program told the

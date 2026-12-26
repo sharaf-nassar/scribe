@@ -7,7 +7,7 @@ const LIMIT: Duration = Duration::from_secs(3);
 
 fn remote_loop(
     fixture: &TransferFixture,
-) -> (DuplexStream, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<LoopExit>) {
+) -> (DuplexStream, remote::SeverSender, tokio::task::JoinHandle<LoopExit>) {
     let (client, mut reader) = tokio::io::duplex(64 * 1024);
     let (disconnect, signal) = tokio::sync::oneshot::channel();
     let server = fixture.server.clone();
@@ -169,7 +169,7 @@ async fn sever_finishes_only_the_started_paste_without_replaying_a_prefix() {
     expect_bytes(&mut peer, b"\x1b[200~").await;
     write_message(&mut client, &key(id, b"discard")).await.unwrap();
     probe(&mut client, &mut fixture).await;
-    sever.send(()).unwrap();
+    sever.send(scribe_remote_core::session::Refusal::Disabled).unwrap();
     assert!(matches!(timeout(LIMIT, task).await.unwrap().unwrap(), LoopExit::Severed));
     assert!(handoff.try_lock().is_err());
     // A local participant's focus report must wait for the closing marker.
@@ -221,7 +221,7 @@ async fn sever_during_dispatch_drops_uncommitted_input_before_finishing_the_requ
     let busy = fixture.server.workspace_manager.write().await;
     write_message(&mut client, &ClientMessage::ListWindows).await.unwrap();
     assert!(futures_util::poll!(&mut task).is_pending());
-    sever.send(()).unwrap();
+    sever.send(scribe_remote_core::session::Refusal::Disabled).unwrap();
     drop(held);
     assert!(futures_util::poll!(&mut task).is_pending());
     assert!(handoff.try_lock().is_ok(), "revoked input still waiting behind dispatch");

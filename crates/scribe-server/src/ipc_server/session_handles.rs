@@ -2,8 +2,8 @@
 
 use super::{
     Arc, AtomicBool, AtomicUsize, ClientWriter, Mutex, Ordering, OwnedFd, SessionCommit,
-    SessionExitGate, SessionImageState, SessionSearchCache, SharedImageSharing, SharedWriter,
-    TerminalGridObserverHandle, WriteHalf, initial_client_writer, new_session_image_sharing,
+    SessionExitGate, SessionImageState, SessionSearchCache, SharedImageSharing,
+    TerminalGridObserverHandle, WriteHalf,
 };
 use crate::session_manager::SessionDefaults;
 
@@ -80,13 +80,12 @@ impl SessionHandles {
         pty_write: WriteHalf<scribe_pty::async_fd::AsyncPtyFd>,
         resize_fd: OwnedFd,
         term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
-        (terminal_images, grid_observer): (SessionImageState, TerminalGridObserverHandle),
-        initial_writer: Option<&SharedWriter>,
+        (terminal_images, grid_observer, image_sharing): (
+            SessionImageState,
+            TerminalGridObserverHandle,
+            SharedImageSharing,
+        ),
     ) -> Self {
-        // Seed the session's attached-sink set with the initial client (if any) so
-        // the reader task keeps running detached when empty. A single sink here is
-        // byte-identical to the pre-015 `Some(writer)` slot.
-        let client_writer = initial_client_writer(initial_writer);
         Self {
             pty_write: Arc::new(Mutex::new(pty_write)),
             input_authority: Arc::default(),
@@ -96,9 +95,9 @@ impl SessionHandles {
             term_commit: Arc::default(),
             terminal_images,
             grid_observer,
-            image_sharing: new_session_image_sharing(),
+            image_sharing,
             search_cache: Arc::default(),
-            client_writer,
+            client_writer: ClientWriter::default(),
             exit_gate: Arc::new(SessionExitGate::new()),
             has_focus: Arc::new(AtomicBool::new(false)),
             preserve_ai_scrollback: Arc::default(),

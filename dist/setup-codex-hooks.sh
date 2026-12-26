@@ -138,6 +138,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 
 try:
@@ -322,14 +323,14 @@ def split_key_value(line):
     return key, body[equals + 1:]
 
 
-def split_inline_table(text):
+def split_inline_table(text, opener="{"):
     """Split `{ a = 1, b = [2, 3] } tail` into (entries, tail).
 
-    Returns None when the text does not start with an inline table that
-    closes on the same line.
+    Returns None when the text does not start with an inline table (or, for
+    opener "[", an array) that closes within it.
     """
     body = text.lstrip()
-    if not body.startswith("{"):
+    if not body.startswith(opener):
         return None
     entries = []
     depth = 0
@@ -600,7 +601,10 @@ def find_scribe_install_prefix():
 install_prefix = find_scribe_install_prefix()
 adapter = os.path.join(install_prefix, "ai-hook-codex.sh")
 
+# Every event Codex accepts (codex-rs/protocol/src/hooks.rs, HookEventsToml).
 HOOK_EVENTS = (
+    "PreModelRequest",
+    "PostModelRequest",
     "PreToolUse",
     "PermissionRequest",
     "PostToolUse",
@@ -609,9 +613,14 @@ HOOK_EVENTS = (
     "SessionStart",
     "SessionEnd",
     "UserPromptSubmit",
+    "SubagentStart",
+    "SubagentStop",
     "Stop",
+    "Interrupt",
 )
 HOOK_EVENT_LABELS = {
+    "PreModelRequest": "pre_model_request",
+    "PostModelRequest": "post_model_request",
     "PreToolUse": "pre_tool_use",
     "PermissionRequest": "permission_request",
     "PostToolUse": "post_tool_use",
@@ -620,7 +629,10 @@ HOOK_EVENT_LABELS = {
     "SessionStart": "session_start",
     "SessionEnd": "session_end",
     "UserPromptSubmit": "user_prompt_submit",
+    "SubagentStart": "subagent_start",
+    "SubagentStop": "subagent_stop",
     "Stop": "stop",
+    "Interrupt": "interrupt",
 }
 HOOK_EVENT_ORDER = {HOOK_EVENT_LABELS[event]: index for index, event in enumerate(HOOK_EVENTS)}
 MATCHER_EVENTS = {
@@ -631,19 +643,14 @@ MATCHER_EVENTS = {
     "PostCompact",
     "SessionStart",
 }
-# Strings that identify a hook entry as Scribe-owned (any version).
-# Includes legacy markers so old installs migrate cleanly.
-SCRIBE_MARKERS = (
+# Includes the pre-AI-Hook-Channel scripts so old installs migrate cleanly.
+SCRIBE_SCRIPTS = (
     "ai-hook-codex.sh",
-    # Legacy (pre-AI-Hook-Channel install) markers:
-    "Codex" "State=",
-    "Codex" "Prompt=",
-    "Codex" "TaskLabel",
-    "codex-prompt-state",
-    "detect-codex-question",
-    "codex-task-label",
-    "detect-codex-context",
-    "codex-hook-common",
+    "codex-prompt-state.sh",
+    "detect-codex-question.sh",
+    "codex-task-label.sh",
+    "detect-codex-context.sh",
+    "codex-hook-common.sh",
 )
 
 SCRIBE_HOOKS = [
@@ -672,22 +679,26 @@ SCRIBE_HOOKS = [
         {"type": "command", "command": f'"{adapter}" session_end', "timeout": 3},
     ]),
 ]
+SCRIBE_COMMANDS = {h["command"] for _, _, hooks in SCRIBE_HOOKS for h in hooks}
 
 
-def command_is_scribe(cmd):
-    return any(marker in cmd for marker in SCRIBE_MARKERS)
-
-
-def is_scribe_hook(entry):
-    for hook in entry.get("hooks", []):
-        if command_is_scribe(hook.get("command", "")):
-            return True
-    return False
-
-
-def merge_event_hooks(existing_entries, scribe_entries):
-    kept = [entry for entry in existing_entries if not is_scribe_hook(entry)]
-    return scribe_entries + kept
+def is_scribe_hook(hook):
+    cmd = hook.get("command", "")
+    if hook.get("type", "command") != "command":
+        return False
+    if cmd in SCRIBE_COMMANDS:
+        return True
+    legacy_markers = ("Codex" "State=", "Codex" "Prompt=", "Codex" "TaskLabel")
+    if "/dev/tty" in cmd and any(marker in cmd for marker in legacy_markers):
+        return True
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        return False
+    if not argv or os.path.basename(argv[0]) not in SCRIBE_SCRIPTS:
+        return False
+    # Anything but one plain event name (`stop&&notify`) is the user's edit.
+    return len(argv) == 1 or len(argv) == 2 and argv[1].replace("-", "_").isidentifier()
 
 
 scribe_by_event = {}
@@ -698,14 +709,29 @@ for event, matcher, hook_cmds in SCRIBE_HOOKS:
     scribe_by_event.setdefault(event, []).append(entry)
 
 
-def parse_hooks_json(text):
-    if text is None:
-        return {}
-    return json.loads(text)
-
-
 def inline_hooks_present(text):
-    return any(hook_table_header(line) is not None for line in toml_lines(text))
+    # Other spellings (e.g. [hooks] Stop = [...]) cannot be merged by
+    # appending array-of-table headers. Never switch them to hooks.json.
+    section = ()
+    found = False
+    for line in toml_lines(text):
+        if any_section_header(line):
+            header = section_header(line)
+            if header is None:
+                raise ConfigEditRefused("unreadable table header")
+            array, section = header
+            if section[0] == "hooks":
+                if hook_table_header(line) is not None:
+                    found = True
+                elif hook_state_key(line) is None and (
+                    array or section not in (("hooks",), ("hooks", "state"))
+                ):
+                    raise ConfigEditRefused("unsupported hook table")
+        elif section in ((), ("hooks",), ("hooks", "state")):
+            pair = split_key_value(line)
+            if pair and (section or pair[0][0] == "hooks"):
+                raise ConfigEditRefused("unsupported inline hook or state assignment")
+    return found
 
 
 def hook_table_header(line):
@@ -734,60 +760,103 @@ def hook_handler_header(line, event):
     return hook_table_header(line) == (event, True)
 
 
-def strip_scribe_inline_hooks(text):
+def inline_handlers(line):
+    """Return [(source text, handler)] for each table in a `hooks = [...]` line.
+
+    Read with the same helpers as nested handlers, so it also works on a
+    Python without tomllib, and kept handlers are written back verbatim.
+    """
+    def blank(text):
+        return not any(strip_toml_comment(part).strip() for part in text.split("\n"))
+
+    parsed = split_inline_table(line[find_unquoted(line, "=") + 1:], "[")
+    if parsed is None or not blank(parsed[1]):
+        raise ConfigEditRefused("unreadable hook handler array")
+    handlers = []
+    for entry in parsed[0]:
+        if blank(entry):  # a comment after the trailing comma
+            continue
+        start = find_unquoted(entry, "{")
+        table = split_inline_table(entry[start:]) if start != -1 else None
+        if table is None or not blank(entry[:start]) or not blank(table[1]):
+            raise ConfigEditRefused("unsupported hook handler")
+        handler = handler_identity(table[0])
+        handlers.append((entry[start:len(entry) - len(table[1])], handler))
+    return handlers
+
+
+def handler_identity(settings):
+    """The type and command of one handler, which decide who owns it."""
+    handler = {}
+    for setting in map(hook_setting, settings):
+        if setting and setting[0] in (("command",), ("type",)):
+            handler[setting[0][0]] = parse_string_value(setting[1])
+    return handler
+
+
+def strip_scribe_inline_hooks(text, filter_group):
     lines = toml_lines(text)
     output = []
+    counts = {event: 0 for event in HOOK_EVENTS}
     idx = 0
     while idx < len(lines):
         event = hook_group_header(lines[idx])
         if event is None:
+            if hook_table_header(lines[idx]) is not None:
+                raise ConfigEditRefused("hook handler outside its group")
             output.append(lines[idx])
             idx += 1
             continue
 
-        group = [lines[idx]]
+        start = idx
         idx += 1
-        while idx < len(lines):
-            if hook_group_header(lines[idx]) is not None:
-                break
-            if any_section_header(lines[idx]) and not hook_handler_header(lines[idx], event):
-                break
-            group.append(lines[idx])
-            idx += 1
-
-        if not any(command_is_scribe(line) for line in group):
-            output.extend(group)
-            continue
-
-        prefix = []
-        handler_blocks = []
-        cursor = 0
-        while cursor < len(group):
-            if hook_handler_header(group[cursor], event):
-                block = [group[cursor]]
-                cursor += 1
-                while cursor < len(group) and not hook_handler_header(group[cursor], event):
-                    block.append(group[cursor])
-                    cursor += 1
-                handler_blocks.append(block)
+        array_line = None
+        handlers = []
+        while idx < len(lines) and not any_section_header(lines[idx]):
+            pair = split_key_value(lines[idx])
+            if pair and pair[0] == ("hooks",):
+                if array_line is not None:
+                    raise ConfigEditRefused("more than one hook array in one group")
+                array_line = idx
+                sources = inline_handlers(lines[idx])
+                handlers = [handler for _, handler in sources]
             else:
-                prefix.append(group[cursor])
-                cursor += 1
+                hook_setting(lines[idx])
+            idx += 1
+        prefix_end = idx
+        blocks = []
+        while idx < len(lines) and hook_handler_header(lines[idx], event):
+            if array_line is not None:
+                raise ConfigEditRefused("both array and nested hook handlers in one group")
+            block = idx
+            idx += 1
+            while idx < len(lines) and not any_section_header(lines[idx]):
+                idx += 1
+            blocks.append(lines[block:idx])
+            handlers.append(handler_identity(lines[block + 1:idx]))
 
-        kept_blocks = [
-            block for block in handler_blocks if not any(command_is_scribe(line) for line in block)
-        ]
-        if kept_blocks:
-            output.extend(prefix)
-            for block in kept_blocks:
-                output.extend(block)
+        kept = filter_group(config_path, event, counts[event], handlers)
+        counts[event] += 1
+        if len(kept) == len(handlers):
+            output.extend(lines[start:idx])
+        elif kept:
+            if array_line is not None:
+                lines[array_line] = "hooks = [" + ", ".join(sources[i][0] for i in kept) + "]"
+            output.extend(lines[start:prefix_end])
+            if blocks:
+                for i in kept:
+                    output.extend(blocks[i])
 
     return "\n".join(output).rstrip() + "\n"
 
 
+def toml_key(key):
+    return key if BARE_KEY.fullmatch(key) else toml_value(key)
+
+
 def toml_value(value):
     if isinstance(value, str):
-        return json.dumps(value)
+        return json.dumps(value, ensure_ascii=False)
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
@@ -795,25 +864,23 @@ def toml_value(value):
     if isinstance(value, list):
         return "[" + ", ".join(toml_value(item) for item in value) + "]"
     if isinstance(value, dict):
-        return "{ " + ", ".join(f"{key} = {toml_value(val)}" for key, val in value.items()) + " }"
-    if value is None:
-        return '""'
-    return json.dumps(str(value))
+        return "{ " + ", ".join(f"{toml_key(key)} = {toml_value(val)}" for key, val in value.items()) + " }"
+    raise ConfigEditRefused("unsupported hook value in TOML migration")
 
 
 def render_inline_entry(event, entry):
     lines = [f"[[hooks.{event}]]"]
-    if entry.get("matcher") is not None:
-        lines.append(f"matcher = {toml_value(entry['matcher'])}")
-    for hook in entry.get("hooks", []):
+    # JSON null is how Codex spells an absent optional field; TOML has none.
+    for key, value in entry.items():
+        if key != "hooks" and value is not None:
+            lines.append(f"{toml_key(key)} = {toml_value(value)}")
+    for hook in entry["hooks"]:
         lines.append("")
         lines.append(f"[[hooks.{event}.hooks]]")
-        for key in ("type", "command", "timeout", "statusMessage", "async"):
-            if key in hook:
-                lines.append(f"{key} = {toml_value(hook[key])}")
         for key, value in hook.items():
-            if key not in {"type", "command", "timeout", "statusMessage", "async"}:
-                lines.append(f"{key} = {toml_value(value)}")
+            if value is None:
+                continue
+            lines.append(f"{toml_key(key)} = {toml_value(value)}")
     return "\n".join(lines)
 
 
@@ -827,82 +894,19 @@ def append_inline_entries(text, entries_by_event):
     return text.rstrip() + "\n\n" + "\n\n".join(chunks) + "\n"
 
 
-def count_inline_groups(text):
-    counts = {event: 0 for event in HOOK_EVENTS}
-    for line in toml_lines(text):
-        event = hook_group_header(line)
-        if event is not None:
-            counts[event] += 1
-    return counts
-
-
-def parse_toml_scalar(value):
-    trimmed = strip_toml_comment(value).strip()
-    if trimmed.startswith('"'):
-        return json.loads(trimmed)
-    if trimmed.startswith("'"):
-        end = trimmed.find("'", 1)
-        return trimmed[1:end] if end != -1 else trimmed[1:]
-    if trimmed == "true":
-        return True
-    if trimmed == "false":
-        return False
-    try:
-        return int(trimmed)
-    except ValueError:
-        pass
-    try:
-        return float(trimmed)
-    except ValueError:
-        return trimmed
-
-
 def strip_toml_comment(value):
     idx = find_unquoted(value, "#")
     return value if idx == -1 else value[:idx]
 
 
 def hook_setting(line):
-    # Trust migration needs the decoded scalar; never hash a partial command.
+    # Never decide ownership from a partial command.
     pair = split_key_value(line)
     if "\n" in line or (pair and pair[1].lstrip().startswith(('"' * 3, "'" * 3))):
-        refuse_config_edit("multiline hook settings cannot be migrated safely")
+        raise ConfigEditRefused("multiline hook settings cannot be migrated safely")
+    if not pair and strip_toml_comment(line).strip():
+        raise ConfigEditRefused("unreadable hook setting")
     return pair
-
-
-def parse_inline_hooks(text):
-    hooks_by_event = {event: [] for event in HOOK_EVENTS}
-    current_event = None
-    current_entry = None
-    current_hook = None
-
-    for line in toml_lines(text):
-        event = hook_group_header(line)
-        if event is not None:
-            current_event = event
-            current_entry = {"hooks": []}
-            current_hook = None
-            hooks_by_event[event].append(current_entry)
-            continue
-
-        if current_event is not None and hook_handler_header(line, current_event):
-            current_hook = {}
-            current_entry["hooks"].append(current_hook)
-            continue
-
-        if any_section_header(line):
-            current_event = None
-            current_entry = None
-            current_hook = None
-            continue
-
-        if current_entry is not None:
-            setting = hook_setting(line)
-            if setting and len(setting[0]) == 1:
-                target = current_hook if current_hook is not None else current_entry
-                target[setting[0][0]] = parse_toml_scalar(setting[1])
-
-    return hooks_by_event
 
 
 def normalized_command_hook(hook):
@@ -926,87 +930,6 @@ def command_hook_trusted_hash(event, entry, hook):
         identity["matcher"] = entry["matcher"]
     canonical = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return "sha256:" + hashlib.sha256(canonical).hexdigest()
-
-
-def scribe_trust_entries_for(source_path, hooks_by_event, base_indices=None):
-    base_indices = base_indices or {}
-    trust_entries = []
-    for event in HOOK_EVENTS:
-        groups = hooks_by_event.get(event, [])
-        if not isinstance(groups, list):
-            continue
-        for group_offset, entry in enumerate(groups):
-            if not isinstance(entry, dict):
-                continue
-            group_index = base_indices.get(event, 0) + group_offset
-            for hook_index, hook in enumerate(entry.get("hooks", [])):
-                if not isinstance(hook, dict):
-                    continue
-                if not command_is_scribe(hook.get("command", "")):
-                    continue
-                key = f"{source_path}:{HOOK_EVENT_LABELS[event]}:{group_index}:{hook_index}"
-                trust_entries.append((key, command_hook_trusted_hash(event, entry, hook)))
-    return trust_entries
-
-
-def scribe_state_keys(source_path, hooks_by_event):
-    """Hook-state keys the Scribe hooks occupied *before* this run.
-
-    Consolidating Stop/PostToolUse to one adapter each changes both the
-    registered command strings and how many groups Scribe owns per event,
-    so the trusted-hash blocks from the previous layout match neither the
-    new keys nor the new hashes and would otherwise be left behind
-    forever. They are stripped by key, which is exact regardless of how
-    the old commands were spelled.
-    """
-    keys = set()
-    if not isinstance(hooks_by_event, dict):
-        return keys
-    for event in HOOK_EVENTS:
-        groups = hooks_by_event.get(event, [])
-        if not isinstance(groups, list):
-            continue
-        for group_index, entry in enumerate(groups):
-            if not isinstance(entry, dict):
-                continue
-            for hook_index, hook in enumerate(entry.get("hooks", [])):
-                if not isinstance(hook, dict):
-                    continue
-                if not command_is_scribe(hook.get("command", "")):
-                    continue
-                keys.add(f"{source_path}:{HOOK_EVENT_LABELS[event]}:{group_index}:{hook_index}")
-    return keys
-
-
-def prior_trust_entries_for(source_path, hooks_by_event, existing_state, base_indices=None):
-    base_indices = base_indices or {}
-    trusted_by_hash = {}
-    for values in existing_state.values():
-        trusted_hash = values.get("trusted_hash")
-        if trusted_hash:
-            trusted_by_hash.setdefault(trusted_hash, values)
-
-    trust_entries = []
-    for event in HOOK_EVENTS:
-        groups = hooks_by_event.get(event, [])
-        if not isinstance(groups, list):
-            continue
-        for group_offset, entry in enumerate(groups):
-            if not isinstance(entry, dict):
-                continue
-            group_index = base_indices.get(event, 0) + group_offset
-            for hook_index, hook in enumerate(entry.get("hooks", [])):
-                if not isinstance(hook, dict) or not hook.get("command"):
-                    continue
-                if command_is_scribe(hook.get("command", "")):
-                    continue
-                trusted_hash = command_hook_trusted_hash(event, entry, hook)
-                prior_state = trusted_by_hash.get(trusted_hash)
-                if prior_state is None:
-                    continue
-                key = f"{source_path}:{HOOK_EVENT_LABELS[event]}:{group_index}:{hook_index}"
-                trust_entries.append((key, trusted_hash, prior_state.get("enabled", True)))
-    return trust_entries
 
 
 def hook_state_key(line):
@@ -1038,22 +961,15 @@ def parse_string_value(value):
     return None
 
 
-def parse_state_lines(lines):
-    values = {}
+def state_enabled(lines):
     for line in lines:
         setting = hook_setting(line)
-        if setting is None:
-            continue
-        key, value = setting
-        if key == ("enabled",):
-            enabled = parse_bool_value(value)
-            if enabled is not None:
-                values["enabled"] = enabled
-        elif key == ("trusted_hash",):
-            trusted_hash = parse_string_value(value)
-            if trusted_hash is not None:
-                values["trusted_hash"] = trusted_hash
-    return values
+        if setting and setting[0] == ("enabled",):
+            enabled = parse_bool_value(setting[1])
+            if enabled is None:
+                raise ConfigEditRefused("unsupported hook enabled flag")
+            return enabled
+    return True
 
 
 def collect_hook_state(text):
@@ -1070,62 +986,19 @@ def collect_hook_state(text):
         while idx < len(lines) and not any_section_header(lines[idx]):
             state_lines.append(lines[idx])
             idx += 1
-        states[key] = parse_state_lines(state_lines)
+        states[key] = state_lines
     return states
 
 
-def strip_hook_state_blocks(text, keys, trusted_hashes=None):
-    trusted_hashes = trusted_hashes or set()
-    if not keys and not trusted_hashes:
-        return text
-    lines = toml_lines(text)
+def strip_hook_state_blocks(text, keys):
     output = []
-    idx = 0
-    while idx < len(lines):
-        key = hook_state_key(lines[idx])
-        if key is not None:
-            header = lines[idx]
-            idx += 1
-            state_lines = []
-            while idx < len(lines) and not any_section_header(lines[idx]):
-                state_lines.append(lines[idx])
-                idx += 1
-            values = parse_state_lines(state_lines)
-            if key in keys or values.get("trusted_hash") in trusted_hashes:
-                continue
-            output.append(header)
-            output.extend(state_lines)
-            continue
-        output.append(lines[idx])
-        idx += 1
-    if not output:
-        return ""
+    skip = False
+    for line in toml_lines(text):
+        if any_section_header(line):
+            skip = hook_state_key(line) in keys
+        if not skip:
+            output.append(line)
     return "\n".join(output).rstrip() + "\n"
-
-
-def append_hook_state_entries(text, trust_entries, existing_state):
-    if not trust_entries:
-        return text
-    blocks = []
-    for entry in trust_entries:
-        if len(entry) == 3:
-            key, trusted_hash, enabled = entry
-        else:
-            key, trusted_hash = entry
-            enabled = existing_state.get(key, {}).get("enabled", True)
-        lines = [f"[hooks.state.{json.dumps(key)}]"]
-        lines.append(f"enabled = {toml_value(enabled)}")
-        lines.append(f"trusted_hash = {toml_value(trusted_hash)}")
-        blocks.append("\n".join(lines))
-    return text.rstrip() + "\n\n" + "\n\n".join(blocks) + "\n"
-
-
-def update_hook_trust_state(text, trust_entries, stale_keys=None):
-    existing_state = collect_hook_state(text)
-    keys = {entry[0] for entry in trust_entries}
-    trusted_hashes = {entry[1] for entry in trust_entries}
-    text = strip_hook_state_blocks(text, keys | set(stale_keys or ()), trusted_hashes)
-    return append_hook_state_entries(text, trust_entries, existing_state)
 
 
 def trust_entry_position(entry):
@@ -1133,44 +1006,106 @@ def trust_entry_position(entry):
     return (HOOK_EVENT_ORDER[label], int(group_index), int(hook_index))
 
 
+def merge_hooks(text, config, inline):
+    if not isinstance(config, dict) or not isinstance(config.get("hooks", {}), dict):
+        raise ConfigEditRefused("expected a hooks.json object")
+    hooks = config.setdefault("hooks", {})
+    if inline and (
+        set(config) - {"hooks", "version", "description"} or config.get("version", 1) != 1
+        or set(hooks) - set(HOOK_EVENTS)
+    ):
+        raise ConfigEditRefused("unsupported hooks.json fields or events for TOML migration")
+
+    # JSON prepends Scribe; TOML appends it after existing and migrated groups.
+    destination = config_path if inline else hooks_path
+    next_group = {event: 0 if inline else len(scribe_by_event.get(event, [])) for event in HOOK_EVENTS}
+    state = collect_hook_state(text)
+    replaced_keys = set()
+    user_state = []
+    disabled = set()
+
+    def filter_group(source, event, group_index, handlers):
+        # State follows the original handler, not a matching hash: identical
+        # commands may be independently trusted, disabled or unreviewed.
+        if not isinstance(handlers, list):
+            raise ConfigEditRefused("expected a hook handler array")
+        kept = []
+        label = HOOK_EVENT_LABELS[event]
+        for index, hook in enumerate(handlers):
+            if not isinstance(hook, dict) or not isinstance(hook.get("command", ""), str):
+                raise ConfigEditRefused("unsupported hook handler")
+            old = f"{source}:{label}:{group_index}:{index}"
+            replaced_keys.add(old)
+            if is_scribe_hook(hook):
+                if not state_enabled(state.get(old, [])):
+                    disabled.add(event)
+                continue
+            new = f"{destination}:{label}:{next_group[event]}:{len(kept)}"
+            replaced_keys.add(new)
+            if old in state:
+                user_state.append((new, state[old]))
+            kept.append(index)
+        # Codex counts a group without handlers too, so it keeps its index.
+        if kept or not handlers:
+            next_group[event] += 1
+        return kept
+
+    if inline:
+        text = strip_scribe_inline_hooks(text, filter_group)
+    for event, groups in hooks.items():
+        if event not in HOOK_EVENTS:
+            continue
+        if not isinstance(groups, list):
+            raise ConfigEditRefused("expected a list of hook groups")
+        users = []
+        for index, group in enumerate(groups):
+            if not isinstance(group, dict):
+                raise ConfigEditRefused("expected a hook group object")
+            handlers = group.get("hooks", [])
+            kept = filter_group(hooks_path, event, index, handlers)
+            if kept or not handlers:
+                users.append({**group, "hooks": [handlers[i] for i in kept]})
+        hooks[event] = users
+    if inline:
+        # hooks.json metadata with no TOML field; Codex only displays it.
+        if config.get("description"):
+            comment = "\n".join(f"# {line}" for line in str(config["description"]).splitlines())
+            text = text.rstrip() + "\n\n" + comment + "\n"
+        text = append_inline_entries(text, hooks)
+        text = append_inline_entries(text, scribe_by_event)
+    else:
+        for event, entries in scribe_by_event.items():
+            hooks[event] = entries + hooks.get(event, [])
+
+    entries = sorted(user_state, key=trust_entry_position)
+    for event in HOOK_EVENTS:
+        base = next_group[event] if inline else 0
+        for offset, group in enumerate(scribe_by_event.get(event, [])):
+            for index, hook in enumerate(group["hooks"]):
+                key = f"{destination}:{HOOK_EVENT_LABELS[event]}:{base + offset}:{index}"
+                replaced_keys.add(key)
+                entries.append((key, [
+                    f"enabled = {toml_value(event not in disabled)}",
+                    f"trusted_hash = {toml_value(command_hook_trusted_hash(event, group, hook))}",
+                ]))
+    text = strip_hook_state_blocks(text, replaced_keys)
+    blocks = [f"[hooks.state.{toml_value(key)}]\n" + "\n".join(lines).rstrip() for key, lines in entries]
+    return text.rstrip() + "\n\n" + "\n\n".join(blocks) + "\n"
+
+
 try:
     config_text, removed_codex_hooks = enable_hooks_feature(original_config_text or "")
-except ConfigEditRefused as refusal:
+    inline = inline_hooks_present(config_text)
+    config = json.loads(original_hooks_text) if original_hooks_text is not None else {}
+    config_text = merge_hooks(config_text, config, inline)
+except (ConfigEditRefused, ValueError) as refusal:
     refuse_config_edit(str(refusal))
 
-if inline_hooks_present(config_text):
-    hooks_json_config = parse_hooks_json(original_hooks_text)
-    migrated_by_event = {}
-    for event, entries in hooks_json_config.get("hooks", {}).items():
-        for entry in entries if isinstance(entries, list) else []:
-            if not is_scribe_hook(entry):
-                migrated_by_event.setdefault(event, []).append(entry)
+problem = config_edit_problem(original_config_text, config_text)
+if problem is not None:
+    refuse_config_edit(problem)
 
-    stale_scribe_keys = scribe_state_keys(config_path, parse_inline_hooks(config_text))
-    stale_scribe_keys |= scribe_state_keys(hooks_path, hooks_json_config.get("hooks", {}))
-    config_text = strip_scribe_inline_hooks(config_text)
-    existing_state = collect_hook_state(config_text)
-    existing_inline_by_event = parse_inline_hooks(config_text)
-    existing_inline_counts = count_inline_groups(config_text)
-    scribe_base_indices = count_inline_groups(config_text)
-    migrated_base_indices = dict(existing_inline_counts)
-    for event, entries in migrated_by_event.items():
-        if event in scribe_base_indices and isinstance(entries, list):
-            scribe_base_indices[event] += len(entries)
-    config_text = append_inline_entries(config_text, migrated_by_event)
-    config_text = append_inline_entries(config_text, scribe_by_event)
-    trust_entries = []
-    trust_entries.extend(prior_trust_entries_for(config_path, existing_inline_by_event, existing_state))
-    trust_entries.extend(prior_trust_entries_for(config_path, migrated_by_event, existing_state, migrated_base_indices))
-    # A hook migrated out of hooks.json lands behind the inline groups of its
-    # event. Writing the carried-over entries in the order the next run will
-    # read them back makes this run a fixpoint instead of the next one.
-    trust_entries.sort(key=trust_entry_position)
-    trust_entries.extend(scribe_trust_entries_for(config_path, scribe_by_event, scribe_base_indices))
-    config_text = update_hook_trust_state(config_text, trust_entries, stale_scribe_keys)
-    problem = config_edit_problem(original_config_text, config_text)
-    if problem is not None:
-        refuse_config_edit(problem)
+if inline:
     config_written = write_text_if_changed(config_path, config_text, original_config_text)
 
     removed_hooks_json = original_hooks_text is not None
@@ -1185,27 +1120,7 @@ if inline_hooks_present(config_text):
     report(config_path, config_written)
     print("  Scribe Codex hooks routed via scribe-hook-helper IPC (inline TOML).")
 else:
-    config = parse_hooks_json(original_hooks_text)
-    stale_scribe_keys = scribe_state_keys(hooks_path, config.get("hooks", {}))
-    hooks = config.setdefault("hooks", {})
-
-    for event, scribe_entries in scribe_by_event.items():
-        existing = hooks.get(event, [])
-        hooks[event] = merge_event_hooks(existing, scribe_entries)
-
-    config["hooks"] = hooks
     hooks_text = json.dumps(config, indent=2) + "\n"
-
-    existing_state = collect_hook_state(config_text)
-    trust_entries = []
-    trust_entries.extend(prior_trust_entries_for(hooks_path, hooks, existing_state))
-    trust_entries.extend(scribe_trust_entries_for(hooks_path, hooks))
-    config_text = update_hook_trust_state(config_text, trust_entries, stale_scribe_keys)
-    # Checked before either file is written, so a refusal leaves hooks.json
-    # and config.toml exactly as they were.
-    problem = config_edit_problem(original_config_text, config_text)
-    if problem is not None:
-        refuse_config_edit(problem)
     hooks_written = write_text_if_changed(hooks_path, hooks_text, original_hooks_text)
     config_written = write_text_if_changed(config_path, config_text, original_config_text)
 
