@@ -1,0 +1,5 @@
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = 'command'
+command = '''echo 'leave this alone'
+[features]'''

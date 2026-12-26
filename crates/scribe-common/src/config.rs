@@ -1108,7 +1108,7 @@ pub struct TerminalFocusConfig {
     pub focus_follows_mouse: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TerminalEnvPersistenceConfig {
     /// Persist exported terminal environment variables across Scribe sessions
     /// so new shells inherit them. Disabled by default (FR-009).
@@ -1144,6 +1144,12 @@ impl Default for ProgramResumeConfig {
 }
 
 impl ProgramResumeConfig {
+    /// Whether a server running as this user can issue tokens or replay commands.
+    #[must_use]
+    pub const fn enabled_for_user(&self, is_root: bool) -> bool {
+        self.enabled && (!is_root || self.allow_root)
+    }
+
     /// Whether a rule names `argv`.
     #[must_use]
     pub fn trusts(&self, argv: &[String]) -> bool {
@@ -2002,7 +2008,7 @@ impl Default for WorkspacesConfig {
 // ---------------------------------------------------------------------------
 
 /// Global opt-in for GitHub Actions status tracking.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GithubCiConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -2020,7 +2026,7 @@ pub enum UpdateChannel {
     Beta,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct UpdateConfig {
     pub enabled: bool,
@@ -2249,7 +2255,7 @@ impl<'de> Deserialize<'de> for AgentApiConfig {
 /// remote-control listener. A missing table deserializes to these defaults —
 /// the feature stays fully off — because the field carries `#[serde(default)]`
 /// on [`ScribeConfig`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RemoteConfig {
     /// Whether remote window control is enabled. Default `false`: the TCP
@@ -2337,7 +2343,7 @@ pub enum ControlAcquisition {
 /// deserializes to these defaults — the LAN transport stays fully off —
 /// because [`RemoteConfig`] fills a missing key from its own `Default`. This
 /// is a separate opt-in from the tailnet `[remote]` listener (FR-012).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct LanRemoteConfig {
     /// Whether LAN remote window control is enabled. Default `false`: a
@@ -2382,21 +2388,57 @@ pub fn load_config() -> Result<ScribeConfig, ScribeError> {
 ///
 /// Returns `ScribeConfig::default()` if the file does not exist.
 pub fn load_config_from(config_path: &Path) -> Result<ScribeConfig, ScribeError> {
-    let content = match std::fs::read_to_string(config_path) {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tracing::info!(?config_path, "no config file found, using defaults");
-            return Ok(ScribeConfig::default());
-        }
-        Err(e) => {
-            return Err(ScribeError::ConfigError {
-                reason: format!("failed to read {}: {e}", config_path.display()),
-            });
-        }
-    };
+    read_config_text(config_path)?.parse(config_path)
+}
 
-    tracing::info!(?config_path, "loading config");
-    parse_config(&content, config_path)
+/// Time given to an editor to replace an empty or removed config before applying defaults.
+pub const EMPTY_CONFIG_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// The bytes inspected for a live reload are also the ones parsed.
+pub enum ConfigText {
+    Written(String),
+    Absent,
+}
+
+impl ConfigText {
+    #[must_use]
+    pub fn blank_or_absent(&self) -> bool {
+        match self {
+            Self::Written(text) => text.trim().is_empty(),
+            Self::Absent => true,
+        }
+    }
+
+    pub fn parse(&self, path: &Path) -> Result<ScribeConfig, ScribeError> {
+        match self {
+            Self::Written(text) if !self.blank_or_absent() => parse_config(text, path),
+            Self::Written(_) | Self::Absent => Ok(ScribeConfig::default()),
+        }
+    }
+}
+
+/// A dangling symlink is an unreadable config, not a fresh install.
+pub fn read_config_text(path: &Path) -> Result<ConfigText, ScribeError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(ConfigText::Written(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ConfigText::Absent),
+                Ok(_) => Err(ScribeError::ConfigError {
+                    reason: format!(
+                        "{} is a symlink to a file that does not exist",
+                        path.display()
+                    ),
+                }),
+                Err(e) => Err(ScribeError::ConfigError {
+                    reason: format!("failed to inspect {}: {e}", path.display()),
+                }),
+            }
+        }
+        Err(error) => Err(ScribeError::ConfigError {
+            reason: format!("failed to read {}: {error}", path.display()),
+        }),
+    }
 }
 
 /// Parse the text of a config file, as [`load_config_from`] does once it has

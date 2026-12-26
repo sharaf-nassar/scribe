@@ -384,39 +384,82 @@ fn a_failed_reload_of_a_good_config_keeps_it_and_is_not_a_fallback() {
 
 // @lat: [[test#GPUI Client Headless Suites#A config that cannot be read fails closed]]
 #[test]
-fn a_reload_reads_a_truncated_file_as_one_it_could_not_read() {
-    let dir = std::env::temp_dir().join(format!("scribe-config-truncated-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    let file = dir.join("config.toml");
+fn blank_and_removed_files_keep_live_settings_until_the_second_look() {
+    use scribe_common::config::EMPTY_CONFIG_SETTLE;
+    use std::time::{Duration, Instant};
 
-    // No file at all is the fresh-install case, not a truncation.
-    assert!(!super::is_empty_file(&file));
-    std::fs::write(&file, "").expect("truncate");
-    assert!(super::is_empty_file(&file));
-    std::fs::write(&file, "[terminal]\npaste_confirmation = true\n").expect("write");
-    assert!(!super::is_empty_file(&file));
-    // A directory is not a file with nothing in it.
-    assert!(!super::is_empty_file(&dir));
-    drop(std::fs::remove_dir_all(&dir));
+    let dir = std::env::temp_dir().join(format!("scribe-config-settle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    let strict = "[terminal]\npaste_confirmation = true\n";
+    let now = Instant::now();
+    for contents in [Some(""), Some(" \t\r\n"), Some("\u{a0}"), None] {
+        std::fs::write(&path, strict).unwrap();
+        let mut runtime = ConfigRuntime::detached(ClientConfig::from_config(parse(strict)));
+        if let Some(contents) = contents {
+            std::fs::write(&path, contents).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        runtime.signal().signal();
+        let plan = runtime.poll_reload_at(now, || Some(path.clone())).unwrap();
+        assert!(plan.file_rejected() && plan.announces_to_server());
+        assert!(runtime.config().config.terminal.paste_confirmation);
+        assert!(runtime.take_notice().is_none());
+        assert!(
+            runtime
+                .poll_reload_at(now + Duration::from_millis(100), || Some(path.clone()))
+                .is_none()
+        );
+        let settled =
+            runtime.poll_reload_at(now + EMPTY_CONFIG_SETTLE, || Some(path.clone())).unwrap();
+        assert!(!settled.file_rejected() && !settled.announces_to_server());
+        assert!(!runtime.config().config.terminal.paste_confirmation);
+    }
 
-    // What the reload then does with it: the config in force stays, strict
-    // setting included, and the plan says the file was not read.
-    let strict = parse("[terminal]\npaste_confirmation = true\n");
-    let mut runtime = ConfigRuntime::detached(ClientConfig::from_config(strict));
-    let truncated = Err(scribe_common::error::ScribeError::ConfigError {
-        reason: super::EMPTY_FILE_REASON.to_owned(),
-    });
-    let plan = runtime.reload_from(truncated);
-    assert!(plan.file_rejected());
-    assert!(!plan.any_changed());
+    // A newer event at the old deadline starts its own interval; the write
+    // completing that save applies immediately and cancels the second look.
+    let mut runtime = ConfigRuntime::detached(ClientConfig::from_config(parse(strict)));
+    std::fs::write(&path, "").unwrap();
+    for time in [now, now + EMPTY_CONFIG_SETTLE] {
+        runtime.signal().signal();
+        let plan = runtime.poll_reload_at(time, || Some(path.clone())).unwrap();
+        assert!(plan.file_rejected() && plan.announces_to_server());
+        assert!(runtime.config().config.terminal.paste_confirmation);
+    }
+    std::fs::write(&path, strict).unwrap();
+    runtime.signal().signal();
+    let written = runtime.poll_reload_at(now + EMPTY_CONFIG_SETTLE, || Some(path.clone())).unwrap();
+    assert!(!written.file_rejected() && written.announces_to_server());
+    assert!(runtime.poll_reload_at(now + 2 * EMPTY_CONFIG_SETTLE, || Some(path.clone())).is_none());
+
+    std::fs::write(&path, "").unwrap();
+    runtime.signal().signal();
+    assert!(runtime.poll_reload_at(now, || Some(path.clone())).unwrap().file_rejected());
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(dir.join("missing"), &path).unwrap();
+    let broken = runtime.poll_reload_at(now + EMPTY_CONFIG_SETTLE, || Some(path.clone())).unwrap();
+    assert!(broken.file_rejected() && !broken.announces_to_server());
     assert!(runtime.config().config.terminal.paste_confirmation);
-    assert!(runtime.config().load_failure.is_none());
-    // It is the one refused reload that is not announced: the content is on
-    // its way, and a toast for every truncating save would be noise.
-    assert!(runtime.take_notice().is_none());
-    // Nor is the server told to read it: it would take the empty file as
-    // defaults. The save's second half is a reload that is announced.
-    assert!(!plan.announces_to_server());
-    let written = runtime.reload_from(Ok(ScribeConfig::default()));
-    assert!(written.announces_to_server());
+    assert!(runtime.take_notice().unwrap().contains("symlink"));
+    let startup = ClientConfig::from_load(scribe_common::config::load_config_from(&path));
+    assert!(startup.load_failure.is_some() && startup.config.terminal.paste_confirmation);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn removing_config_toml_signals_the_directory_watcher() {
+    let dir = std::env::temp_dir().join(format!("scribe-config-watcher-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(&path, "[terminal]\n").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watcher = super::start_config_watcher_at(&dir, move || {
+        tx.send(()).expect("watcher receiver is alive");
+    })
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+    rx.recv_timeout(std::time::Duration::from_secs(5)).expect("a remove wakes the foreground");
+    drop(watcher);
+    std::fs::remove_dir_all(dir).unwrap();
 }

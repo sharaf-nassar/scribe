@@ -137,8 +137,8 @@ class FakeRemote implements RemoteSession {
   /// While set, a send waits on it, as one still crossing the link does.
   Completer<void>? held;
 
-  /// Requests the computer has not answered yet, by method name: `attach`
-  /// and `sessions` wait on theirs.
+  /// Requests the computer has not answered yet, by method name. `attach`,
+  /// `releaseControl` and `sessions` wait on theirs.
   final unanswered = <String, Completer<void>>{};
 
   void _ask(String request) {
@@ -189,6 +189,7 @@ class FakeRemote implements RemoteSession {
   @override
   Future<ControlState> releaseControl() async {
     _ask('releaseControl');
+    await unanswered['releaseControl']?.future;
     return viewing;
   }
 

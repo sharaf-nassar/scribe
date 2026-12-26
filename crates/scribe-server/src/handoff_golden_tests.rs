@@ -466,11 +466,13 @@ fn golden_windows() -> Vec<HandoffWindowState> {
     vec![
         HandoffWindowState {
             window_id: winid(1),
+            recovering_orphans: false,
             session_ids: (1..=6).map(sid).collect(),
             workspace_tree: Some(golden_tree(LayoutDirection::Vertical, 0.75)),
         },
         HandoffWindowState {
             window_id: winid(2),
+            recovering_orphans: false,
             session_ids: vec![sid(7)],
             workspace_tree: Some(WorkspaceTreeNode::Leaf {
                 workspace_id: wsid(3),
@@ -479,7 +481,12 @@ fn golden_windows() -> Vec<HandoffWindowState> {
                 active_tab_index: 0,
             }),
         },
-        HandoffWindowState { window_id: winid(3), session_ids: Vec::new(), workspace_tree: None },
+        HandoffWindowState {
+            window_id: winid(3),
+            session_ids: Vec::new(),
+            workspace_tree: None,
+            recovering_orphans: false,
+        },
     ]
 }
 

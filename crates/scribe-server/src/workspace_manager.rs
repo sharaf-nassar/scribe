@@ -20,6 +20,9 @@ pub struct HandoffWindowState {
     pub window_id: WindowId,
     pub session_ids: Vec<SessionId>,
     pub workspace_tree: Option<WorkspaceTreeNode>,
+    /// The local client is still recovering tabs, not sharing them with peers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovering_orphans: bool,
 }
 
 const ACCENT_COLORS: &[&str] =
@@ -87,6 +90,8 @@ pub struct WorkspaceManager {
     window_trees: HashMap<WindowId, WorkspaceTreeNode>,
     /// Maps each session to the window that owns it.
     session_to_window: HashMap<SessionId, WindowId>,
+    /// Local listing only: the first adopter can still discover the rest of a windowless restore.
+    orphan_recovery_window: Option<WindowId>,
 }
 
 struct Workspace {
@@ -115,6 +120,7 @@ impl WorkspaceManager {
             workspace_tree: None,
             window_trees: HashMap::new(),
             session_to_window: HashMap::new(),
+            orphan_recovery_window: None,
         }
     }
 
@@ -636,6 +642,9 @@ impl WorkspaceManager {
             self.store_move_trees(source_window, source_tree, target_window, target_tree);
             self.rekey_sessions_to_window(&candidates.source_sessions, target_window);
             self.rekey_sessions_to_window(&candidates.target_sessions, source_window);
+            if candidates.source_closed {
+                self.finish_orphan_recovery_if_empty();
+            }
         }
         if tab_move {
             self.move_tab_membership(
@@ -1025,6 +1034,26 @@ impl WorkspaceManager {
         debug!(%session_id, %window_id, "assigned session to window");
     }
 
+    /// Keep offering unowned siblings to the first adopter, without assigning
+    /// them to its window (which would also make them available to peers).
+    pub(crate) fn note_orphan_adoption(&mut self, window_id: WindowId) {
+        self.orphan_recovery_window.get_or_insert(window_id);
+        self.finish_orphan_recovery_if_empty();
+    }
+
+    pub(crate) fn orphan_recovery_window(&self) -> Option<WindowId> {
+        self.orphan_recovery_window
+    }
+
+    fn finish_orphan_recovery_if_empty(&mut self) {
+        let Some(window) = self.orphan_recovery_window else { return };
+        if !self.session_to_window.values().any(|&owner| owner == window)
+            || self.session_to_workspace.keys().all(|id| self.session_to_window.contains_key(id))
+        {
+            self.orphan_recovery_window = None;
+        }
+    }
+
     /// Return all session IDs belonging to a window, in the order the window
     /// itself last reported.
     ///
@@ -1209,6 +1238,7 @@ impl WorkspaceManager {
     pub fn remove_window(&mut self, window_id: WindowId) {
         crate::state_dump::mark_dirty();
         self.session_to_window.retain(|_, wid| *wid != window_id);
+        self.finish_orphan_recovery_if_empty();
         self.window_trees.remove(&window_id);
         info!(%window_id, "removed window from registry");
     }
@@ -1218,6 +1248,7 @@ impl WorkspaceManager {
         if let Some(window_id) = self.session_to_window.remove(&session_id) {
             debug!(%session_id, %window_id, "removed session from window");
         }
+        self.finish_orphan_recovery_if_empty();
     }
 
     /// Serialise all workspaces for a hot-reload handoff.
@@ -1247,7 +1278,12 @@ impl WorkspaceManager {
             .map(|wid| {
                 let session_ids = self.sessions_for_window(wid);
                 let tree = self.window_trees.get(&wid).cloned();
-                HandoffWindowState { window_id: wid, session_ids, workspace_tree: tree }
+                HandoffWindowState {
+                    window_id: wid,
+                    session_ids,
+                    workspace_tree: tree,
+                    recovering_orphans: self.orphan_recovery_window == Some(wid),
+                }
             })
             .collect();
 
@@ -1272,17 +1308,15 @@ impl WorkspaceManager {
     ) -> Self {
         let valid_session_ids: HashSet<SessionId> =
             valid_sessions.iter().map(|(session_id, _)| *session_id).collect();
+        let admitted = |ids: &[SessionId]| {
+            ids.iter().copied().filter(|id| valid_session_ids.contains(id)).collect::<Vec<_>>()
+        };
         let mut ws_map = HashMap::new();
         let mut session_to_workspace = HashMap::new();
         let mut dropped_session_total = 0usize;
 
         for hw in workspaces {
-            let session_ids: Vec<SessionId> = hw
-                .session_ids
-                .iter()
-                .copied()
-                .filter(|session_id| valid_session_ids.contains(session_id))
-                .collect();
+            let session_ids = admitted(&hw.session_ids);
 
             for &session_id in &session_ids {
                 session_to_workspace.insert(session_id, hw.id);
@@ -1327,13 +1361,12 @@ impl WorkspaceManager {
 
         let mut session_to_window = HashMap::new();
         let mut window_trees = HashMap::new();
+        let mut orphan_recovery_window = None;
         for hw in windows {
-            let session_ids: Vec<SessionId> = hw
-                .session_ids
-                .iter()
-                .copied()
-                .filter(|session_id| valid_session_ids.contains(session_id))
-                .collect();
+            let session_ids = admitted(&hw.session_ids);
+            if hw.recovering_orphans {
+                orphan_recovery_window = Some(hw.window_id);
+            }
 
             for &session_id in &session_ids {
                 session_to_window.insert(session_id, hw.window_id);
@@ -1350,16 +1383,17 @@ impl WorkspaceManager {
         }
 
         let mut manager = Self {
-            roots,
             workspaces: ws_map,
             session_to_workspace,
-            session_projects: HashMap::new(),
             color_index: workspaces.len(),
             workspace_tree,
             window_trees,
             session_to_window,
+            orphan_recovery_window,
+            ..Self::new(roots)
         };
         manager.heal_restored_memberships(valid_sessions);
+        manager.finish_orphan_recovery_if_empty();
         manager
     }
 
@@ -1379,7 +1413,10 @@ impl WorkspaceManager {
                 self.add_session(workspace_id, session_id, None);
                 healed_workspaces += 1;
             }
-            if self.session_to_window.contains_key(&session_id) {
+            // Pending local recovery is intentional, not a lost window mapping.
+            if self.orphan_recovery_window.is_some()
+                || self.session_to_window.contains_key(&session_id)
+            {
                 continue;
             }
             match self.adoptive_window_for(session_id) {
@@ -1743,6 +1780,35 @@ mod tests {
             }
             WorkspaceTreeNode::Leaf { .. } => panic!("expected Split, got Leaf"),
         }
+    }
+
+    // @lat: [[server#Handoff#State Transfer#Membership self-healing]]
+    #[test]
+    fn a_second_handoff_keeps_unadopted_siblings_local_only() {
+        let mut mgr = manager_with_roots(vec![]);
+        let workspace = mgr.create_workspace();
+        let window = WindowId::new();
+        let [first, second] = [SessionId::new(), SessionId::new()];
+        mgr.add_session(workspace, first, None);
+        mgr.add_session(workspace, second, None);
+        mgr.assign_session_to_window(window, first);
+        mgr.note_orphan_adoption(window);
+
+        let (workspaces, tree, windows) = mgr.serialize_for_handoff();
+        let encoded = rmp_serde::to_vec_named(&windows).unwrap();
+        let decoded: Vec<super::HandoffWindowState> = rmp_serde::from_slice(&encoded).unwrap();
+        let mut restored = WorkspaceManager::restore_from_handoff(
+            vec![],
+            &workspaces,
+            tree,
+            &decoded,
+            &[(first, workspace), (second, workspace)],
+        );
+        assert_eq!(restored.window_for_session(second), None);
+        assert_eq!(restored.orphan_recovery_window(), Some(window));
+        restored.assign_session_to_window(window, second);
+        restored.note_orphan_adoption(window);
+        assert_eq!(restored.orphan_recovery_window(), None);
     }
 
     // @lat: [[server#Handoff#State Transfer#Membership self-healing]]

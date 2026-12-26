@@ -1101,10 +1101,9 @@ impl LiveReaderFixture {
 enum PeerReply {
     Ack,
     HangUp,
-    /// Say nothing and keep the socket open until the test lets go, then try
-    /// to acknowledge after all. The sender has given up and closed its end
-    /// by then, so that late ACK must be refused and the hang-up visible.
-    SilentThenLate(std::sync::mpsc::Receiver<()>),
+    /// Stop after the rename, before the ACK. The sender must restore the
+    /// socket without waiting for this receiver to run again.
+    SilentThenLate(std::sync::mpsc::Receiver<()>, std::path::PathBuf),
     /// Acknowledge before reading anything and say so on the channel, so the
     /// ACK is already queued when the sender starts. Then take the payload.
     AckFirst(std::sync::mpsc::Sender<()>),
@@ -1118,6 +1117,7 @@ fn spawn_handoff_peer(
 ) -> std::thread::JoinHandle<usize> {
     use std::io::{Read as _, Write as _};
 
+    let runtime = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
         if let PeerReply::AckFirst(queued) = &reply {
             peer.write_all(b"ACK").unwrap();
@@ -1134,18 +1134,23 @@ fn spawn_handoff_peer(
         match reply {
             PeerReply::Ack => peer.write_all(b"ACK").unwrap(),
             PeerReply::HangUp | PeerReply::AckFirst(_) => {}
-            PeerReply::SilentThenLate(release) => {
+            PeerReply::SilentThenLate(release, path) => {
                 use std::os::fd::AsRawFd as _;
 
+                let _entered = runtime.enter();
+                let _publication = crate::handoff::lock_socket_publication(&path).unwrap();
+                let mut takeover =
+                    ipc_server::SocketTakeover::preserve(&path, std::process::id()).unwrap();
+                let (_, _listener) = ipc_server::acquire_server_socket(&path, true).unwrap();
+                assert!(!crate::handoff::sender_hung_up(peer.as_raw_fd()));
+                takeover.publish().unwrap();
                 let _released = release.recv();
-                assert!(
-                    crate::handoff::sender_hung_up(peer.as_raw_fd()),
-                    "a receiver must see that the sender gave up before it takes the socket"
-                );
+                assert!(crate::handoff::sender_hung_up(peer.as_raw_fd()));
                 assert!(
                     peer.write_all(b"ACK").is_err(),
                     "an ACK sent after the sender gave up must not be accepted"
                 );
+                takeover.rollback();
             }
         }
         decoded.sessions.len()
@@ -1879,6 +1884,7 @@ fn a_state_send_to_a_receiver_that_stopped_reading_ends_at_its_deadline() {
 }
 
 // @lat: [[server#Server#Handoff#Sender Bounds]]
+// @lat: [[test#Test Harness#Server handoff#Upgrade takeover replaces a live socket]]
 #[test]
 fn a_receiver_that_never_acknowledges_times_out_and_resumes_the_readers() {
     // An unbounded ACK wait blocks in recvmsg for good, on the thread any
@@ -1890,19 +1896,27 @@ fn a_receiver_that_never_acknowledges_times_out_and_resumes_the_readers() {
         let transfers = new_transfer_gate();
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let (release, released) = std::sync::mpsc::channel();
-        let peer = spawn_handoff_peer(theirs, PeerReply::SilentThenLate(released));
+        let dir = handoff_test_dir("stall");
+        let path = dir.join("server.sock");
+        let old = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        old.set_nonblocking(true).unwrap();
+        let peer = spawn_handoff_peer(theirs, PeerReply::SilentThenLate(released, path.clone()));
         // Handed over for good: the sender closes it when it gives up, and
         // the peer checks below that it did so before returning.
         let ours = OwnedFd::from(ours);
         let timeouts = crate::handoff::HandoffTimeouts {
-            ack: std::time::Duration::from_millis(200),
+            ack: std::time::Duration::from_secs(1),
             ..TEST_TIMEOUTS
         };
 
         let started = std::time::Instant::now();
-        let done =
-            crate::handoff::hand_off_to_peer(ours, fx.sources_with(&ci, &transfers, timeouts))
-                .await;
+        let done = crate::handoff::hand_off_with_socket(
+            ours,
+            fx.sources_with(&ci, &transfers, timeouts),
+            &path,
+            std::process::id(),
+        )
+        .await;
 
         assert!(!done, "a receiver that stays silent has not taken over");
         assert!(
@@ -1913,11 +1927,67 @@ fn a_receiver_that_never_acknowledges_times_out_and_resumes_the_readers() {
             !fx.attach.exit_gate.is_pause_requested(),
             "a timed-out handoff must lift the pause"
         );
+        let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        old.accept().expect("old listener is reachable while the successor is still stopped");
+        assert!(crate::handoff::lock_socket_publication(&path).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "only socket and lock remain");
+
+        // A late rollback must not undo a subsequent legacy handoff.
+        let next_path = dir.join("next.sock");
+        let next = std::os::unix::net::UnixListener::bind(&next_path).unwrap();
+        std::fs::rename(next_path, &path).unwrap();
         release.send(()).unwrap();
         assert_eq!(peer.join().unwrap(), 1);
+        let _next_client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        next.set_nonblocking(true).unwrap();
+        next.accept().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
         fx.child_writes(b"still-here");
         fx.wait_for_commit(base + 10).await;
     });
+}
+
+// @lat: [[test#Test Harness#Server handoff#Upgrade takeover replaces a live socket]]
+#[tokio::test]
+async fn a_late_rollback_with_a_legacy_sender_leaves_the_newer_listener_alone() {
+    let dir = handoff_test_dir("legacy");
+    let path = dir.join("server.sock");
+    let _old = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    // A legacy sender never consumes the receiver's rollback link.
+    let mut late = ipc_server::SocketTakeover::preserve(&path, std::process::id()).unwrap();
+    let (_, _stalled) = ipc_server::acquire_server_socket(&path, true).unwrap();
+    late.publish().unwrap();
+
+    let next_path = dir.join("next.sock");
+    let next = std::os::unix::net::UnixListener::bind(&next_path).unwrap();
+    std::fs::rename(next_path, &path).unwrap();
+    late.rollback();
+
+    let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    next.set_nonblocking(true).unwrap();
+    next.accept().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// @lat: [[test#Test Harness#Server handoff#Upgrade takeover replaces a live socket]]
+#[test]
+fn a_failed_rollback_keeps_the_link_for_the_other_peer() {
+    let dir = handoff_test_dir("retry");
+    let path = dir.join("server.sock");
+    let old = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let sender = ipc_server::SocketTakeover::preserve(&path, 7).unwrap();
+    let receiver = ipc_server::SocketTakeover::preserve(&path, 7).unwrap();
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap(); // Force rename to fail even when running as root.
+    sender.rollback();
+    std::fs::remove_dir(&path).unwrap();
+    receiver.rollback();
+
+    let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    old.set_nonblocking(true).unwrap();
+    old.accept().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 // ── Giving up on a receiver without two owners ──────────────────

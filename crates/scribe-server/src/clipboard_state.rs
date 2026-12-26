@@ -104,8 +104,8 @@ pub struct ClipboardBurstState {
 /// is kept here instead, under the device's pinned id. It is consulted only
 /// for a request that would otherwise be put to that same device, and so it
 /// means nothing once anyone else controls the window, and comes back into
-/// force when the device does. Like the owner's, it lasts until the next
-/// config reload or the end of the session.
+/// force when the device does. A host config reload expires grants but cannot
+/// lift a device's denial. Revocation or session end forgets both.
 #[derive(Default)]
 pub struct DeviceAlways {
     read: HashMap<DeviceId, ClipboardDecision>,
@@ -135,10 +135,10 @@ impl DeviceAlways {
         self.write.remove(device);
     }
 
-    /// Forget every device's answers.
-    pub fn clear(&mut self) {
-        self.read.clear();
-        self.write.clear();
+    /// A fresh host policy may withdraw permission, but cannot grant it over a device's veto.
+    pub fn forget_grants(&mut self) {
+        self.read.retain(|_, decision| *decision == ClipboardDecision::AlwaysDeny);
+        self.write.retain(|_, decision| *decision == ClipboardDecision::AlwaysDeny);
     }
 
     fn axis_mut(&mut self, op: ClipboardOp) -> &mut HashMap<DeviceId, ClipboardDecision> {

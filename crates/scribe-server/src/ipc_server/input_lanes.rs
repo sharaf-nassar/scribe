@@ -121,6 +121,8 @@ enum Kind {
     /// it for the same session is not an interrupt whatever it is: the kernel
     /// neither signals nor flushes for it.
     LiteralNext,
+    /// Discard this input only if its literal-next key is discarded too.
+    Quoted,
     /// A key the terminal answers by flushing its input. It discards the
     /// typing queued before it and is never discarded itself: each one
     /// pressed reaches the program.
@@ -339,9 +341,10 @@ impl<'a> Pending<'a> {
     fn push(&mut self, job: Job<'a>, paste_bytes: usize) -> Result<(), Full> {
         let id = job.id;
         // The byte after a literal-next is taken as it is, whatever it is.
-        let kind = match job.kind {
-            Kind::Interrupt | Kind::LiteralNext if self.literal_next.contains(&id) => Kind::Typed,
-            kind => kind,
+        let kind = if job.kind != Kind::Focus && self.literal_next.contains(&id) {
+            Kind::Quoted
+        } else {
+            job.kind
         };
         if kind == Kind::Interrupt {
             self.discard_unstarted_typing(id);
@@ -384,10 +387,10 @@ impl<'a> Pending<'a> {
             Kind::LiteralNext => {
                 self.literal_next.insert(id);
             }
-            Kind::Typed | Kind::Interrupt => {
+            Kind::Quoted => {
                 self.literal_next.remove(&id);
             }
-            Kind::Focus => {}
+            Kind::Typed | Kind::Interrupt | Kind::Focus => {}
         }
         Ok(())
     }
@@ -399,8 +402,19 @@ impl<'a> Pending<'a> {
     fn discard_unstarted_typing(&mut self, id: SessionId) {
         let Some(lane) = self.lanes.get_mut(&id) else { return };
         let (mut frames, mut paste_bytes) = (0usize, 0usize);
+        // A quote outside the waiting queue has already started. Stripping
+        // its partner would make the terminal take the interrupt literally.
+        let mut discarded_quote = false;
         lane.waiting.retain(|queued| {
-            let discard = matches!(queued.kind, Kind::Typed | Kind::LiteralNext);
+            let discard = match queued.kind {
+                Kind::LiteralNext => {
+                    discarded_quote = true;
+                    true
+                }
+                Kind::Quoted => std::mem::take(&mut discarded_quote),
+                Kind::Typed => true,
+                Kind::Interrupt | Kind::Focus => false,
+            };
             if discard {
                 frames += 1;
                 paste_bytes += queued.paste_bytes;

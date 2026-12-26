@@ -15,9 +15,7 @@ WORK=/tmp/resume-work
 rm -f "$PI_RECORD" "$PWNED"
 mkdir -p "$WORK" "$HOME/.config/scribe"
 # The container runs the server as root, where the protocol is off unless the
-# user opts in. A spawn is held to the config the server has applied, not to
-# the file, so the server is restarted onto it the way the other functional
-# tests change a server setting.
+# user opts in. Start the server with that permission already applied.
 scribe-test daemon stop
 scribe-test server stop
 printf '[terminal.program_resume]\nallow_root = true\n' > "$HOME/.config/scribe/config.toml"
@@ -113,5 +111,14 @@ scribe-test send "$FLAGGED" 'echo "plain-shell-$((50 + 2))"\n'
 scribe-test wait-output "$FLAGGED" "plain-shell-52"
 [ -f "$PI_RECORD" ] && fail "pi was started although its command was not trusted"
 echo "PHASE 6 PASS: untrusted resume commands started a plain shell instead"
+
+# Revoke the rule without announcing a config reload or reconnecting.
+printf '[terminal.program_resume]\nallow_root = true\ntrust = []\n' > "$HOME/.config/scribe/config.toml"
+REVOKED=$(scribe-test session create --cwd "$WORK" \
+    --resume-argv pi --resume-argv --session --resume-argv 'a $(touch /tmp/resume-pwned) b')
+scribe-test send "$REVOKED" 'echo "plain-shell-$((60 + 2))"\n'
+scribe-test wait-output "$REVOKED" "plain-shell-62"
+[ ! -f "$PI_RECORD" ] || fail "a previously trusted command ran after revocation"
+echo "PHASE 7 PASS: on-disk revocation took effect before any watcher notification"
 
 echo "PASS: program resume reports are verified, tracked, and replayed only when trusted"

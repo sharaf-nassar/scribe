@@ -466,8 +466,30 @@ else
     rm -f "$CLIENT_STASH_DIR/client-binary"
 fi
 
-failing_client
+# Exercise the real preinst copy, including a short write on a full /run.
+eval "$(awk '/^stash_client\(\)/,/^}/' "$repo_root/dist/debian/preinst")"
+working_client_at "$CLIENT_BIN_PATH"
 working_client_at "$CLIENT_STASH_DIR/client-binary"
+mkdir "$probe_fixture/full"
+printf '%s\n' '#!/bin/sh' 'printf partial >"$2"; exit 1' >"$probe_fixture/full/cp"
+chmod +x "$probe_fixture/full/cp"
+PATH="$probe_fixture/full:$PATH" stash_client
+if [ -e "$CLIENT_STASH_DIR/client-binary" ]; then
+    echo "FAIL: preinst left a partial or stale backup after a failed copy"
+    failures=$((failures + 1))
+else
+    echo "PASS: preinst never publishes a failed copy"
+fi
+stash_client
+failing_client
+cp "$CLIENT_BIN_PATH" "$probe_fixture/replacement"
+PATH="$probe_fixture/full:$PATH" probe_client_vulkan >/dev/null 2>&1
+if ! cmp -s "$CLIENT_BIN_PATH" "$probe_fixture/replacement"; then
+    echo "FAIL: a failed restore corrupted the installed binary"
+    failures=$((failures + 1))
+else
+    echo "PASS: a failed restore leaves the installed binary intact"
+fi
 
 guard_output="$probe_fixture/guard-output"
 if probe_client_vulkan >"$guard_output" 2>&1; then

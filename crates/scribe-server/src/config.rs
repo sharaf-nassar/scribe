@@ -1,16 +1,17 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use tracing::{error, info, warn};
 
 use scribe_common::agent::AgentPolicyMode;
 use scribe_common::config::{
-    AgentApiConfig, ClipboardMode, ClipboardPolicyConfig, ControlAcquisition, GithubCiConfig,
-    LanRemoteConfig, MAX_SCROLLBACK_LINES, ProgramResumeConfig, RemoteConfig, SharingMode,
-    TerminalEnvPersistenceConfig, UpdateConfig,
+    AgentApiConfig, ClipboardMode, ClipboardPolicyConfig, ConfigText, ControlAcquisition,
+    GithubCiConfig, LanRemoteConfig, MAX_SCROLLBACK_LINES, ProgramResumeConfig, RemoteConfig,
+    SharingMode, TerminalEnvPersistenceConfig, UpdateConfig, read_config_text,
 };
 use scribe_common::error::ScribeError;
 
+#[derive(PartialEq, Eq)]
 pub struct AiTerminalConfig {
     pub preserve_ai_scrollback: bool,
 }
@@ -21,6 +22,7 @@ impl Default for AiTerminalConfig {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub struct ScribeConfig {
     pub workspace_roots: Vec<PathBuf>,
     pub scrollback_lines: u32,
@@ -151,6 +153,24 @@ struct Applied {
     fallback_error: Option<String>,
 }
 
+/// Whether defaults from a blank or absent file have actually been applied.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigFileState {
+    Absent,
+    Blank,
+    Other,
+}
+
+impl From<&ConfigText> for ConfigFileState {
+    fn from(text: &ConfigText) -> Self {
+        match text {
+            ConfigText::Absent => Self::Absent,
+            ConfigText::Written(_) if text.blank_or_absent() => Self::Blank,
+            ConfigText::Written(_) => Self::Other,
+        }
+    }
+}
+
 /// The config the server is running on, held in one place.
 ///
 /// Startup loads it once and every `ConfigReloaded` replaces it, but only
@@ -178,17 +198,12 @@ pub struct CurrentConfig {
     /// empty hands its number out, and [`Self::settle`] acts on it only
     /// while it is still the latest.
     attempts: std::sync::atomic::AtomicU64,
-    /// Whether the last read that was applied, or that put the server on the
-    /// fallback, found a file. A reload that finds none then has not found a
-    /// fresh install: the file has just gone, which is how some editors save
-    /// (move the original away, then create the new one).
-    file_seen: std::sync::atomic::AtomicBool,
     /// Held by [`Self::reload`] and [`Self::settle`] from the attempt number
     /// to the replacement, so the two cannot interleave: without it a second
     /// look could pass its "still the latest" check, a reload could then
     /// read and apply the repaired file, and the second look's defaults
     /// would land on top of it.
-    reading: std::sync::Mutex<()>,
+    reading: std::sync::Mutex<ConfigFileState>,
     /// Held across applying a config to the running server, one apply at a
     /// time ([`Self::applying`]).
     applying: tokio::sync::Mutex<()>,
@@ -198,64 +213,12 @@ pub struct CurrentConfig {
     source: Option<PathBuf>,
 }
 
-/// Read one config file for the server.
-///
-/// The shared loader answers a missing file with the defaults, which is right
-/// for a file that was never written. A symlink whose target is gone reads as
-/// missing too, but there the user does have a config, somewhere this process
-/// cannot reach, and it may say deny where the defaults say allow. That case
-/// is an unusable file, not an absent one.
-fn read_config_file(path: &Path) -> Result<scribe_common::config::ScribeConfig, ScribeError> {
-    match read_config_text(path)? {
-        ConfigText::Written(text) => scribe_common::config::parse_config(&text, path),
-        ConfigText::Blank | ConfigText::Absent => {
-            Ok(scribe_common::config::ScribeConfig::default())
-        }
-    }
-}
-
-/// What one read of the config file found.
-enum ConfigText {
-    /// Something to parse.
-    Written(String),
-    /// The file is there and holds nothing but whitespace.
-    Blank,
-    /// There is no file.
-    Absent,
-}
-
-/// Read the config file once and say what was there.
-///
-/// Whether the file is empty is decided from the text that will be parsed,
-/// not from a `stat` beforehand: between the two an editor could truncate the
-/// file, and the read would then parse an empty one after all.
-fn read_config_text(path: &Path) -> Result<ConfigText, ScribeError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) if text.trim().is_empty() => Ok(ConfigText::Blank),
-        Ok(text) => Ok(ConfigText::Written(text)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if std::fs::symlink_metadata(path).is_ok() {
-                return Err(ScribeError::ConfigError {
-                    reason: format!(
-                        "{} is a symlink to a file that does not exist",
-                        path.display()
-                    ),
-                });
-            }
-            Ok(ConfigText::Absent)
-        }
-        Err(error) => Err(ScribeError::ConfigError {
-            reason: format!("failed to read {}: {error}", path.display()),
-        }),
-    }
-}
-
 /// What [`CurrentConfig::reload`] did.
 pub enum Reload {
     /// The file was read and is now the applied config.
     Applied(Arc<ScribeConfig>),
-    /// This server has no file to re-read, so nothing changed.
-    NoFile,
+    /// No file to re-read, or a reconnect found the policy already applied.
+    Unchanged,
     /// The file holds nothing, or has gone where there was one. Nothing
     /// changed: the caller waits a moment and asks [`CurrentConfig::settle`]
     /// with this.
@@ -264,7 +227,16 @@ pub enum Reload {
 
 /// One reload attempt that found the file empty, for [`CurrentConfig::settle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReloadAttempt(u64);
+pub struct ReloadAttempt {
+    number: u64,
+    trigger: ReloadTrigger,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadTrigger {
+    FileChange,
+    LocalHello,
+}
 
 impl CurrentConfig {
     /// Own an already-built config. There is no file behind it, so
@@ -274,8 +246,7 @@ impl CurrentConfig {
         Self {
             applied: RwLock::new(Applied { config: Arc::new(config), fallback_error: None }),
             attempts: std::sync::atomic::AtomicU64::new(0),
-            file_seen: std::sync::atomic::AtomicBool::new(false),
-            reading: std::sync::Mutex::new(()),
+            reading: std::sync::Mutex::new(ConfigFileState::Other),
             applying: tokio::sync::Mutex::new(()),
             source: None,
         }
@@ -292,21 +263,14 @@ impl CurrentConfig {
     /// [`Self::reload`] reads again. With no file there is nothing to fail on
     /// and the defaults apply.
     pub(crate) fn load_from(source: Option<PathBuf>) -> Self {
-        let loaded = source.as_deref().map_or_else(
-            || {
-                info!("no config directory found, using defaults");
-                Ok(scribe_common::config::ScribeConfig::default())
-            },
-            read_config_file,
-        );
-        // Anything but a plain absent file counts as a file having been
-        // there, an unreadable or unparsable one included.
-        let absent = source.as_deref().is_none_or(|path| {
-            matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-        });
-        let started = Self { source, ..Self::at_startup(loaded) };
-        started.file_seen.store(!absent, std::sync::atomic::Ordering::SeqCst);
-        started
+        let Some(path) = source.as_deref() else {
+            info!("no config directory found, using defaults");
+            return Self::at_startup(Ok(scribe_common::config::ScribeConfig::default()));
+        };
+        let text = read_config_text(path);
+        let state = text.as_ref().map_or(ConfigFileState::Other, ConfigFileState::from);
+        let loaded = text.and_then(|text| text.parse(path));
+        Self { source, reading: std::sync::Mutex::new(state), ..Self::at_startup(loaded) }
     }
 
     /// [`Self::load_at_startup`] over an already-attempted load.
@@ -333,8 +297,7 @@ impl CurrentConfig {
                         fallback_error: Some(load_error.to_string()),
                     }),
                     attempts: std::sync::atomic::AtomicU64::new(0),
-                    file_seen: std::sync::atomic::AtomicBool::new(false),
-                    reading: std::sync::Mutex::new(()),
+                    reading: std::sync::Mutex::new(ConfigFileState::Other),
                     applying: tokio::sync::Mutex::new(()),
                     source: None,
                 }
@@ -346,6 +309,22 @@ impl CurrentConfig {
     #[must_use]
     pub fn get(&self) -> Arc<ScribeConfig> {
         Arc::clone(&self.applied.read().unwrap_or_else(PoisonError::into_inner).config)
+    }
+
+    /// A local replay must still be trusted on disk, even if its watcher has
+    /// not yet reported a revocation. The spawn also checks the applied policy.
+    pub(crate) fn file_allows_resume(&self, argv: &[String]) -> bool {
+        let Some(path) = &self.source else { return true };
+        let applied = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(text) = read_config_text(path) else { return false };
+        let state = ConfigFileState::from(&text);
+        if state != ConfigFileState::Other && state != *applied {
+            return false;
+        }
+        text.parse(path).is_ok_and(|config| {
+            let policy = config.terminal.program_resume;
+            policy.enabled_for_user(rustix::process::geteuid().is_root()) && policy.trusts(argv)
+        })
     }
 
     /// Why the server is running on the fail-closed fallback, if it is.
@@ -388,50 +367,41 @@ impl CurrentConfig {
     /// clipboard policy the file tightens, and put every other setting back
     /// to its default until the next reload. The caller looks again shortly
     /// through [`Self::settle`]. The client's live reload treats the same
-    /// file the same way. Where no config of the user's is in force there is
-    /// nothing to wait for ([`Self::waits_for_a_second_look`]).
-    pub fn reload(&self) -> Result<Reload, ScribeError> {
+    /// file the same way. Only an explicit local Hello can accept the reset
+    /// immediately when recovering from startup fallback.
+    pub fn reload(&self, trigger: ReloadTrigger) -> Result<Reload, ScribeError> {
         use std::sync::atomic::Ordering;
 
-        let Some(path) = self.source.as_deref() else { return Ok(Reload::NoFile) };
-        let _reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
-        let attempt = ReloadAttempt(self.attempts.fetch_add(1, Ordering::SeqCst) + 1);
+        let Some(path) = self.source.as_deref() else { return Ok(Reload::Unchanged) };
+        let mut applied = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        let attempt =
+            ReloadAttempt { number: self.attempts.fetch_add(1, Ordering::SeqCst) + 1, trigger };
         let loaded = match read_config_text(path) {
-            Ok(ConfigText::Written(text)) => {
-                self.file_seen.store(true, Ordering::SeqCst);
-                scribe_common::config::parse_config(&text, path)
-            }
-            Ok(found @ (ConfigText::Blank | ConfigText::Absent)) => {
-                let gone = matches!(found, ConfigText::Absent);
-                if self.waits_for_a_second_look(gone) {
+            Ok(text) => {
+                let state = ConfigFileState::from(&text);
+                if self.waits_for_a_second_look(*applied, state, trigger) {
                     return Ok(Reload::Unsettled(attempt));
                 }
-                self.file_seen.store(!gone, Ordering::SeqCst);
-                Ok(scribe_common::config::ScribeConfig::default())
+                text.parse(path).inspect(|_| *applied = state)
             }
             Err(error) => Err(error),
         };
-        self.replace_with(loaded).map(Reload::Applied)
+        self.replace_with(loaded, trigger)
+            .map(|changed| changed.map_or(Reload::Unchanged, Reload::Applied))
     }
 
-    /// Whether a reload that found the file empty, or `gone`, leaves the
-    /// config in force and looks again, or takes it as the defaults now.
-    ///
-    /// It waits when there is a config of the user's in force to protect
-    /// from a save caught half way. There is none in two cases, and those
-    /// are the defaults at once, as at startup: a server that never had a
-    /// file and still finds none, and a server on the fail-closed fallback.
-    /// On the fallback the user's way out of a file that would not parse may
-    /// well be to empty or delete it, and the connection that makes the
-    /// server look again is waiting for its answer: told to wait, it would
-    /// be welcomed with the fallback's notice and capabilities, and the
-    /// defaults would follow a moment later with the old reason still
-    /// stored.
-    fn waits_for_a_second_look(&self, gone: bool) -> bool {
-        if self.fallback_error().is_some() {
-            return false;
-        }
-        !gone || self.file_seen.load(std::sync::atomic::Ordering::SeqCst)
+    /// Delay a new blank or absent state, not one already applied. On the
+    /// startup fallback a user may remove the broken file to recover: the
+    /// next local Hello must be welcomed off the fallback in that case.
+    fn waits_for_a_second_look(
+        &self,
+        applied: ConfigFileState,
+        found: ConfigFileState,
+        trigger: ReloadTrigger,
+    ) -> bool {
+        found != ConfigFileState::Other
+            && found != applied
+            && !(trigger == ReloadTrigger::LocalHello && self.fallback_error().is_some())
     }
 
     /// Wait for the right to apply the config to the running server.
@@ -449,8 +419,8 @@ impl CurrentConfig {
 
     /// Finish a reload that found the file empty, a moment later.
     ///
-    /// If any reload has been attempted since `attempt`, that one has the
-    /// file now and this does nothing (`Ok(None)`): the write that followed a
+    /// If a reconnect finds unchanged settings or another reload overtook
+    /// `attempt`, this does nothing (`Ok(None)`): the write that followed a
     /// truncation is the usual case. Otherwise the file is read as startup
     /// reads it. Still empty or still gone, it means what that means at
     /// startup, the defaults: someone emptied or removed it on purpose, and
@@ -461,21 +431,15 @@ impl CurrentConfig {
         use std::sync::atomic::Ordering;
 
         let Some(path) = self.source.as_deref() else { return Ok(None) };
-        let _reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.attempts.load(Ordering::SeqCst) != attempt.0 {
+        let mut applied = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.attempts.load(Ordering::SeqCst) != attempt.number {
             return Ok(None);
         }
-        let found = read_config_text(path);
-        if let Ok(text) = &found {
-            self.file_seen.store(!matches!(text, ConfigText::Absent), Ordering::SeqCst);
-        }
-        let loaded = found.and_then(|text| match text {
-            ConfigText::Written(text) => scribe_common::config::parse_config(&text, path),
-            ConfigText::Blank | ConfigText::Absent => {
-                Ok(scribe_common::config::ScribeConfig::default())
-            }
+        let loaded = read_config_text(path).and_then(|text| {
+            let state = ConfigFileState::from(&text);
+            text.parse(path).inspect(|_| *applied = state)
         });
-        self.replace_with(loaded).map(Some)
+        self.replace_with(loaded, attempt.trigger)
     }
 
     /// [`Self::reload`] over an already-attempted load, so the keep-on-failure
@@ -483,13 +447,20 @@ impl CurrentConfig {
     fn replace_with(
         &self,
         loaded: Result<scribe_common::config::ScribeConfig, ScribeError>,
-    ) -> Result<Arc<ScribeConfig>, ScribeError> {
+        trigger: ReloadTrigger,
+    ) -> Result<Option<Arc<ScribeConfig>>, ScribeError> {
         match loaded {
             Ok(full) => {
                 let config = Arc::new(project_config(full));
-                *self.applied.write().unwrap_or_else(PoisonError::into_inner) =
-                    Applied { config: Arc::clone(&config), fallback_error: None };
-                Ok(config)
+                let mut applied = self.applied.write().unwrap_or_else(PoisonError::into_inner);
+                if trigger == ReloadTrigger::LocalHello
+                    && applied.fallback_error.is_none()
+                    && applied.config == config
+                {
+                    return Ok(None);
+                }
+                *applied = Applied { config: Arc::clone(&config), fallback_error: None };
+                Ok(Some(config))
             }
             Err(load_error) => {
                 let mut applied = self.applied.write().unwrap_or_else(PoisonError::into_inner);
@@ -566,7 +537,9 @@ pub(crate) fn project_config(full: scribe_common::config::ScribeConfig) -> Scrib
 
 #[cfg(test)]
 mod tests {
-    use super::{CurrentConfig, Reload, ReloadAttempt, ScribeConfig, project_config};
+    use super::{
+        CurrentConfig, Reload, ReloadAttempt, ReloadTrigger, ScribeConfig, project_config,
+    };
     use scribe_common::agent::AgentPolicyMode;
     use scribe_common::config::{ClipboardMode, ClipboardPolicyConfig};
     use scribe_common::error::ScribeError;
@@ -582,17 +555,24 @@ mod tests {
     fn a_failed_reload_keeps_the_last_applied_config() {
         let current = CurrentConfig::new(ScribeConfig::default());
         let applied = current
-            .replace_with(parsed("[terminal]\nscrollback_lines = 4242\n"))
-            .expect("a parsable file is applied");
+            .replace_with(
+                parsed("[terminal]\nscrollback_lines = 4242\n"),
+                ReloadTrigger::FileChange,
+            )
+            .expect("a parsable file is applied")
+            .unwrap();
         assert_eq!(applied.scrollback_lines, 4242);
         assert_eq!(current.get().scrollback_lines, 4242);
 
-        let refused = current.replace_with(parsed("[terminal]\nscrollback_lines = \"many\"\n"));
+        let refused = current.replace_with(
+            parsed("[terminal]\nscrollback_lines = \"many\"\n"),
+            ReloadTrigger::FileChange,
+        );
         assert!(matches!(refused, Err(ScribeError::ConfigError { .. })));
         assert_eq!(current.get().scrollback_lines, 4242, "the last applied config stays");
 
         current
-            .replace_with(parsed("[terminal]\nscrollback_lines = 17\n"))
+            .replace_with(parsed("[terminal]\nscrollback_lines = 17\n"), ReloadTrigger::FileChange)
             .expect("the repaired file is applied");
         assert_eq!(current.get().scrollback_lines, 17);
     }
@@ -738,13 +718,17 @@ enabled = true
         let current = CurrentConfig::at_startup(parsed("[terminal\n"));
         let first_reason = current.fallback_error().expect("on the fallback");
 
-        let still_broken = current.replace_with(parsed("[update]\nchannel = \"nightly\"\n"));
+        let still_broken = current
+            .replace_with(parsed("[update]\nchannel = \"nightly\"\n"), ReloadTrigger::FileChange);
         assert!(still_broken.is_err());
         assert_fail_closed(&current.get());
         let second_reason = current.fallback_error().expect("still on the fallback");
         assert_ne!(second_reason, first_reason, "the reason follows the file");
 
-        let applied = current.replace_with(parsed(PERMISSIVE)).expect("the repaired file loads");
+        let applied = current
+            .replace_with(parsed(PERMISSIVE), ReloadTrigger::FileChange)
+            .expect("the repaired file loads")
+            .unwrap();
         assert!(current.fallback_error().is_none());
         assert_eq!(current.restore_scrollback_lines(), 50_000);
         for cfg in [applied, current.get()] {
@@ -777,7 +761,7 @@ enabled = true
     #[test]
     fn a_failed_reload_of_a_real_config_is_not_a_fallback() {
         let current = CurrentConfig::at_startup(parsed(PERMISSIVE));
-        assert!(current.replace_with(parsed("[terminal\n")).is_err());
+        assert!(current.replace_with(parsed("[terminal\n"), ReloadTrigger::FileChange).is_err());
         assert!(current.fallback_error().is_none());
         assert!(current.get().images_enabled, "the last applied config stays");
     }
@@ -850,7 +834,10 @@ enabled = true
 
         let none = CurrentConfig::load_from(None);
         assert!(none.fallback_error().is_none(), "no config directory means the defaults");
-        assert!(matches!(none.reload(), Ok(Reload::NoFile)), "and nothing to re-read");
+        assert!(
+            matches!(none.reload(ReloadTrigger::FileChange), Ok(Reload::Unchanged)),
+            "and nothing to re-read"
+        );
     }
 
     /// A strict file loaded from a scratch directory: a depth of 4242 and
@@ -866,7 +853,7 @@ enabled = true
     }
 
     fn unsettled(current: &CurrentConfig) -> ReloadAttempt {
-        match current.reload() {
+        match current.reload(ReloadTrigger::FileChange) {
             Ok(Reload::Unsettled(attempt)) => attempt,
             Ok(_) => panic!("an empty file was applied or ignored"),
             Err(error) => panic!("an empty file was reported as a failure: {error}"),
@@ -890,7 +877,10 @@ enabled = true
         assert_eq!(current.get().clipboard_policy.write_mode, ClipboardMode::Deny);
 
         std::fs::write(dir.config_path(), "[terminal]\nscrollback_lines = 77\n").unwrap();
-        assert!(matches!(current.reload(), Ok(Reload::Applied(_))), "the write that follows loads");
+        assert!(
+            matches!(current.reload(ReloadTrigger::FileChange), Ok(Reload::Applied(_))),
+            "the write that follows loads"
+        );
         assert!(matches!(current.settle(caught), Ok(None)), "the overtaken look applied something");
         assert_eq!(current.get().scrollback_lines, 77);
     }
@@ -922,7 +912,7 @@ enabled = true
         std::fs::write(dir.config_path(), "[terminal]\nscrollback_lines = 77\n").unwrap();
         std::thread::scope(|scope| {
             let turn = current.reading.lock().unwrap();
-            let reload = scope.spawn(|| drop(current.reload()));
+            let reload = scope.spawn(|| drop(current.reload(ReloadTrigger::FileChange)));
             std::thread::sleep(a_moment);
             assert_eq!(current.get().scrollback_lines, default_depth, "the reload did not wait");
             drop(turn);
@@ -931,12 +921,10 @@ enabled = true
         assert_eq!(current.get().scrollback_lines, 77);
     }
 
-    /// On the fail-closed fallback an emptied or deleted file is the defaults
-    /// at once, with no second look: there is no config of the user's in
-    /// force to protect, and whoever made the server look again is waiting
-    /// to be told what it runs on.
+    /// A local Hello gets the defaults immediately when the user cleared a
+    /// broken file. A watcher announcement does not get that exception.
     #[test]
-    fn on_the_fallback_an_emptied_or_deleted_file_is_the_defaults_at_once() {
+    fn a_local_hello_on_the_fallback_accepts_an_emptied_or_deleted_file_at_once() {
         for emptied in [true, false] {
             let dir = ScratchDir::new();
             std::fs::write(dir.config_path(), "[terminal\nscrollback_lines = \n").unwrap();
@@ -948,7 +936,10 @@ enabled = true
             } else {
                 std::fs::remove_file(dir.config_path()).unwrap();
             }
-            assert!(matches!(current.reload(), Ok(Reload::Applied(_))), "emptied={emptied}");
+            assert!(
+                matches!(current.reload(ReloadTrigger::LocalHello), Ok(Reload::Applied(_))),
+                "emptied={emptied}"
+            );
             assert!(current.fallback_error().is_none(), "emptied={emptied}");
             assert_eq!(current.get().scrollback_lines, ScribeConfig::default().scrollback_lines);
         }
@@ -981,7 +972,7 @@ enabled = true
         assert_eq!(current.get().clipboard_policy.write_mode, ClipboardMode::Deny);
 
         std::fs::write(dir.config_path(), "[terminal]\nscrollback_lines = 77\n").unwrap();
-        assert!(matches!(current.reload(), Ok(Reload::Applied(_))));
+        assert!(matches!(current.reload(ReloadTrigger::FileChange), Ok(Reload::Applied(_))));
         assert!(matches!(current.settle(caught), Ok(None)));
         assert_eq!(current.get().scrollback_lines, 77);
     }
@@ -998,10 +989,16 @@ enabled = true
         let caught = unsettled(&current);
         assert!(matches!(current.settle(caught), Ok(Some(_))));
         assert_eq!(current.get().clipboard_policy, ClipboardPolicyConfig::default());
-        assert!(matches!(current.reload(), Ok(Reload::Applied(_))), "no file was ever there now");
+        assert!(
+            matches!(current.reload(ReloadTrigger::FileChange), Ok(Reload::Applied(_))),
+            "no file was ever there now"
+        );
 
         let never = CurrentConfig::load_from(Some(ScratchDir::new().config_path()));
-        assert!(matches!(never.reload(), Ok(Reload::Applied(_))), "an absent file was unsettled");
+        assert!(
+            matches!(never.reload(ReloadTrigger::FileChange), Ok(Reload::Applied(_))),
+            "an absent file was unsettled"
+        );
     }
 
     /// A file that is still empty when the second look comes was emptied on
@@ -1045,13 +1042,16 @@ enabled = true
 
         // The target appears: the same path now loads, and the fallback ends.
         std::fs::write(&target, "[terminal]\nscrollback_lines = 321\n").unwrap();
-        assert!(matches!(started.reload(), Ok(Reload::Applied(_))), "the link resolves");
+        assert!(
+            matches!(started.reload(ReloadTrigger::FileChange), Ok(Reload::Applied(_))),
+            "the link resolves"
+        );
         assert_eq!(started.get().scrollback_lines, 321);
         assert!(started.fallback_error().is_none());
 
         // The target goes away again: the reload fails and nothing is loosened.
         std::fs::remove_file(&target).unwrap();
-        assert!(started.reload().is_err());
+        assert!(started.reload(ReloadTrigger::FileChange).is_err());
         assert_eq!(started.get().scrollback_lines, 321, "the last applied config stays");
         assert!(started.fallback_error().is_none(), "a failed reload is not a fallback");
     }

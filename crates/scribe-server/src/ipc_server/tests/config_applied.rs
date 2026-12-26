@@ -393,6 +393,40 @@ async fn a_local_request_retries_the_file_on_the_fallback_and_a_peer_never_does(
     assert_eq!(server.config.get().scrollback_lines, 4242, "off the fallback nothing retries");
 }
 
+// @lat: [[test#Test Harness#Program Resume#Only a trusted command is resumed]]
+#[tokio::test]
+async fn the_first_local_hello_applies_program_resume_revocations_made_without_a_watcher() {
+    let _switch = crate::github_ci::SWITCH_TEST_LOCK.lock().await;
+    let file =
+        ConfigFile::new("[terminal.program_resume]\nallow_root=true\ntrust=[['nvim','-S','*']]\n");
+    let server = server_on(file.loaded(), new_window_shares());
+    server.session_manager.set_program_resume_policy(server.config.get().program_resume.clone());
+    let argv = ["nvim", "-S", "saved.vim"].map(String::from);
+    assert!(server.session_manager.program_resume_policy().trusts(&argv));
+
+    file.write("[terminal.program_resume]\ntrust=[]\n");
+    let peer = ControllerIdentity::Remote { device_name: String::from("another-desk") };
+    assert_eq!(welcome_notice_for(&server, &peer).await, None);
+    assert!(server.session_manager.program_resume_policy().trusts(&argv));
+    assert_eq!(welcome_notice_for(&server, &ControllerIdentity::Local).await, None);
+    assert!(!server.session_manager.program_resume_policy().trusts(&argv));
+}
+
+// @lat: [[server#Configuration#Current config]]
+#[tokio::test]
+async fn a_local_reconnect_with_unchanged_settings_skips_the_reload_fanout() {
+    let _switch = crate::github_ci::SWITCH_TEST_LOCK.lock().await;
+    let file = ConfigFile::new(REPAIRED);
+    let server = server_on(file.loaded(), new_window_shares());
+    let peer = ControllerIdentity::Remote { device_name: String::from("another-desk") };
+    assert_eq!(welcome_notice_for(&server, &peer).await, None);
+    // An equivalent file must not start the fanout that expires clipboard grants.
+    file.write("[terminal]\nscrollback_lines=4242 # same depth\n");
+    let epoch = server.session_manager.session_defaults_at_epoch().0;
+    assert_eq!(welcome_notice_for(&server, &ControllerIdentity::Local).await, None);
+    assert_eq!(server.session_manager.session_defaults_at_epoch().0, epoch);
+}
+
 /// After a handoff a client says `Hello`, lists and attaches; it creates
 /// nothing. So the `Hello` is where it learns the server is on the fallback,
 /// from one sanitized line on its `Welcome`. A peer is told nothing about this
@@ -579,6 +613,34 @@ async fn a_reload_that_catches_a_save_mid_write_never_runs_on_the_defaults() {
 
     tokio::time::sleep(EMPTY_CONFIG_SETTLE + PAST_SETTLE).await;
     assert_eq!(server.config.get().scrollback_lines, 77, "the overtaken second look acted");
+}
+
+// @lat: [[server#Configuration#Startup fallback]]
+#[tokio::test(start_paused = true)]
+async fn a_watchers_truncation_before_an_invalid_write_keeps_the_server_fail_closed() {
+    let _switch = crate::github_ci::SWITCH_TEST_LOCK.lock().await;
+    let file = ConfigFile::new(BROKEN);
+    let client = CreatingClient::new(file.loaded());
+    let mut ctx = ClientDispatchContext {
+        server: &client.server,
+        writer: &client.writer,
+        window_id: client.window_id,
+        is_remote: false,
+    };
+    file.write("");
+    dispatch_message(ClientMessage::ConfigReloaded, &mut ctx).await;
+    assert!(client.server.config.fallback_error().is_some());
+    file.write("[terminal]\nscrollback_lines = 'bad'\n");
+    tokio::time::sleep(EMPTY_CONFIG_SETTLE + PAST_SETTLE).await;
+    assert!(client.server.config.fallback_error().is_some());
+    assert_eq!(client.server.config.get().clipboard_policy.write_mode, ClipboardMode::Deny);
+
+    file.write("\u{a0}");
+    dispatch_message(ClientMessage::ConfigReloaded, &mut ctx).await;
+    assert!(client.server.config.fallback_error().is_some());
+    tokio::time::sleep(EMPTY_CONFIG_SETTLE + PAST_SETTLE).await;
+    assert!(client.server.config.fallback_error().is_none());
+    assert_eq!(client.server.config.get().clipboard_policy.write_mode, ClipboardMode::Allow);
 }
 
 /// A file that is still empty when the server looks again was emptied on

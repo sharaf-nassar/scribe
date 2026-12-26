@@ -403,19 +403,179 @@ void main() {
     expect(link.busy, isTrue);
     await link.backToSessions();
     expect(link.busy, isFalse);
+    expect(link.deliveryWarning, isNull);
     remote.held = null;
     crossing.complete();
     expect(await sending, isFalse);
     expect(link.busy, isFalse);
     expect(link.online, isTrue);
     expect(host.dials, 1);
+    expect(remote.sent, ['make deploy\n']);
+    expect(link.deliveryWarning, isNull);
 
-    // The text went over a link that stayed up, so leaving the computer
-    // later has nothing undelivered to warn of.
+    // Leaving the computer later still has nothing undelivered to warn of.
     await link.open(link.sessions.first);
     expect(link.frame, isNotNull);
     link.leaveHost();
     expect(link.deliveryWarning, isNull);
+    link.dispose();
+  });
+
+  testWidgets('a late unconfirmed send names the session it left without '
+      'changing the newer session', (tester) async {
+    final remote = FakeRemote(
+      rows: sampleSessions,
+      screen: _screen('ready', control: controllingState),
+    );
+    final host = FakeHost()..answers.add(remote);
+    final link = await _opened(host);
+
+    final oldReply = remote.held = Completer<void>();
+    final oldSend = link.sendText('first', submit: true);
+    await tester.pump();
+    expect(remote.asked.last, 'sendText');
+    final release = remote.unanswered['releaseControl'] = Completer<void>();
+    final leaving = link.backToSessions();
+    expect(remote.asked.last, 'releaseControl');
+    expect(link.deliveryWarning, isNull);
+
+    expect(link.busy, isTrue);
+    await link.open(sampleSessions[1]);
+    expect(link.selected, isNull);
+    release.complete();
+    await leaving;
+    expect(remote.asked, contains('detach'));
+    expect(link.busy, isFalse);
+    await link.open(sampleSessions[1]);
+    final newReply = remote.held = Completer<void>();
+    final newSend = link.sendPaste('second');
+    await tester.pump();
+    expect(remote.asked.last, 'sendPaste');
+    expect(link.busy, isTrue);
+
+    oldReply.completeError(
+      const Failure(
+        code: FailureCode.inputUncertain,
+        message: 'Delivery is uncertain.',
+      ),
+    );
+    expect(await oldSend, isFalse);
+    expect(link.deliveryWarning, contains(sampleSessions.first.title));
+    expect(link.selected, sampleSessions[1]);
+    expect(link.busy, isTrue);
+    expect(link.controlling, isTrue);
+    expect(link.error, isNull);
+    newReply.complete();
+    expect(await newSend, isTrue);
+    expect(remote.sent, ['second']);
+    expect(host.dials, 1);
+    expect(link.deliveryWarning, contains(sampleSessions.first.title));
+    link.dispose();
+  });
+
+  testWidgets('closing a link with unfinished sends warns for each session '
+      'and late results cannot repeat a checked warning', (tester) async {
+    final remote = FakeRemote(
+      rows: sampleSessions,
+      screen: _screen('ready', control: controllingState),
+    );
+    final host = FakeHost()..answers.add(remote);
+    final link = await _opened(host);
+
+    final oldReply = remote.held = Completer<void>();
+    final oldSend = link.sendText('first', submit: true);
+    await tester.pump();
+    await link.backToSessions();
+    await link.open(sampleSessions[1]);
+    final newReply = remote.held = Completer<void>();
+    final newSend = link.sendPaste('second');
+    await tester.pump();
+    link.leaveHost();
+    for (final session in sampleSessions.take(2)) {
+      expect(link.deliveryWarning, contains(session.title));
+    }
+    link.acknowledgeDelivery();
+
+    oldReply.completeError(_lost);
+    newReply.complete();
+    expect(await oldSend, isFalse);
+    expect(await newSend, isFalse);
+    expect(link.deliveryWarning, isNull);
+    link.dispose();
+  });
+
+  testWidgets('leaving after a composed paste starts skips the pending '
+      'Enter even when the paste is confirmed', (tester) async {
+    final remote = FakeRemote(
+      rows: sampleSessions,
+      screen: _screen('ready', control: controllingState),
+    );
+    final host = FakeHost()..answers.add(remote);
+    final link = await _opened(host);
+
+    final reply = remote.held = Completer<void>();
+    final sending = link.sendText('line one\nline two', submit: true);
+    await tester.pump();
+    expect(remote.asked.last, 'sendPaste');
+    await link.backToSessions();
+    await link.open(sampleSessions[1]);
+    reply.complete();
+    expect(await sending, isFalse);
+    expect(remote.sent, ['line one\nline two']);
+    expect(remote.asked, isNot(contains('sendKey')));
+    expect(link.deliveryWarning, isNull);
+    link.dispose();
+  });
+
+  testWidgets('a drain left in another session cannot send or clear newer '
+      'strokes or start a waiting explicit send', (tester) async {
+    final remote = FakeRemote(
+      rows: sampleSessions,
+      screen: _screen('ready', control: controllingState),
+    );
+    final host = FakeHost()..answers.add(remote);
+    final link = await _opened(host);
+
+    final oldReply = remote.held = Completer<void>();
+    link.type('old stroke');
+    link.type('discard this stroke');
+    final waiting = link.sendText('discard this send', submit: true);
+    await link.backToSessions();
+    await link.open(sampleSessions[1]);
+
+    final newReply = remote.held = Completer<void>();
+    link.type('new stroke');
+    link.type('new queued stroke');
+    expect(remote.asked.last, 'sendText');
+    oldReply.complete();
+    expect(await waiting, isFalse);
+    expect(remote.sent, ['old stroke']);
+    remote.held = null;
+    newReply.complete();
+    await tester.pump();
+    expect(remote.sent, ['old stroke', 'new stroke', 'new queued stroke']);
+    expect(link.deliveryWarning, isNull);
+    link.dispose();
+  });
+
+  testWidgets('explicit sends waiting on the same strokes send only once', (
+    tester,
+  ) async {
+    final remote = FakeRemote(
+      rows: sampleSessions,
+      screen: _screen('ready', control: controllingState),
+    );
+    final host = FakeHost()..answers.add(remote);
+    final link = await _opened(host);
+
+    final reply = remote.held = Completer<void>();
+    link.type('stroke');
+    final sending = link.sendText('first', submit: true);
+    final duplicate = link.sendText('first', submit: true);
+    reply.complete();
+    expect(await sending, isTrue);
+    expect(await duplicate, isFalse);
+    expect(remote.sent, ['stroke', 'first\n']);
     link.dispose();
   });
 

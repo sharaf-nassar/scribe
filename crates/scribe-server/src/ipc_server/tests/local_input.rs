@@ -415,6 +415,25 @@ async fn a_quoted_literal_next_does_not_quote_the_key_after_it() {
     typed_behind_a_blocked_write(&mut fixture, &frames, b"started;\x03;after").await;
 }
 
+/// A started Ctrl+V cannot be discarded, so the byte it quotes must reach
+/// the terminal too. Otherwise it would quote the interrupt instead.
+#[tokio::test]
+async fn an_interrupt_keeps_the_byte_quoted_by_a_started_literal_next() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let id = fixture.left_session;
+    let frames = [
+        key(id, b"\x16"),
+        ClientMessage::FocusChanged { gained: Some(id), lost: None },
+        key(id, b"x"),
+        key(id, b"gone"),
+        key(id, b"\x16"),
+        key(id, b"y"),
+        key(id, b"\x03"),
+        key(id, b"\x03"),
+    ];
+    typed_behind_a_blocked_write(&mut fixture, &frames, b"\x16x\x03\x03").await;
+}
+
 /// Without extended input processing the terminal has no literal-next key,
 /// and Ctrl+V quotes nothing.
 #[tokio::test]

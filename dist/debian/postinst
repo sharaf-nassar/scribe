@@ -758,7 +758,7 @@ client_stash_is_trusted() {
 }
 
 probe_client_vulkan() {
-    local stash_path="${CLIENT_STASH_DIR}/client-binary"
+    local stash_path="${CLIENT_STASH_DIR}/client-binary" restored=""
 
     # Packages before the root-owned stash left one in the user's state
     # directory. It is never restored from; clear it away.
@@ -774,10 +774,13 @@ probe_client_vulkan() {
     echo ""
     echo "  ⚠  ${APP_DISPLAY_NAME} client Vulkan probe failed."
     if client_stash_is_trusted "$stash_path"; then
-        if cp "$stash_path" "$CLIENT_BIN_PATH" 2>/dev/null; then
-            chmod 0755 "$CLIENT_BIN_PATH" 2>/dev/null || true
+        # A short copy must leave the installed executable intact.
+        if restored=$(mktemp "${CLIENT_BIN_PATH}.XXXXXX") &&
+            cp "$stash_path" "$restored" && chmod 0755 "$restored" &&
+            mv -T "$restored" "$CLIENT_BIN_PATH"; then
             echo "     Restored the previous client; terminal sessions remain alive."
         else
+            [ -z "$restored" ] || rm -f "$restored" || true
             echo "     Could not restore the previous client from the preinst stash."
         fi
     else

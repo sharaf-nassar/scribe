@@ -22,15 +22,18 @@
 //! [`ConfigRuntime::poll_reload`] and reapplies the returned plan.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 use scribe_common::app::current_config_dir;
-use scribe_common::config::{ScribeConfig, load_config, resolve_theme};
+use scribe_common::config::{
+    EMPTY_CONFIG_SETTLE, ScribeConfig, load_config, read_config_text, resolve_theme,
+};
 use scribe_common::theme::{ChromeColors, Theme};
 
 use crate::keybindings::Bindings;
@@ -55,7 +58,7 @@ pub fn is_relevant_config_event_path(config_dir: &Path, path: &Path) -> bool {
 ///
 /// Watches the whole config directory (not just the file) because editors often
 /// delete + recreate files on save. `on_change` is invoked once per relevant
-/// modify/create event — the GPUI caller forwards it to the UI thread to run
+/// modify/create/remove event — the GPUI caller forwards it to the UI thread to run
 /// [`ClientConfig::reload`]. The relevance filter matches the legacy client via
 /// [`is_relevant_config_event_path`].
 ///
@@ -67,11 +70,22 @@ where
     F: Fn() + Send + 'static,
 {
     let config_path = current_config_dir()?;
-    let watched_config_dir = config_path.clone();
+    start_config_watcher_at(&config_path, on_change)
+}
+
+fn start_config_watcher_at(
+    config_path: &Path,
+    on_change: impl Fn() + Send + 'static,
+) -> Option<RecommendedWatcher> {
+    let watched_config_dir = config_path.to_owned();
 
     let mut watcher = notify::recommended_watcher(move |res: Result<notify::Event, _>| {
         let Ok(event) = res else { return };
-        if !event.kind.is_modify() && !event.kind.is_create() {
+        if event.need_rescan() {
+            on_change();
+            return;
+        }
+        if !event.kind.is_modify() && !event.kind.is_create() && !event.kind.is_remove() {
             return;
         }
         let relevant =
@@ -82,7 +96,7 @@ where
     })
     .ok()?;
 
-    watcher.watch(&config_path, RecursiveMode::NonRecursive).ok()?;
+    watcher.watch(config_path, RecursiveMode::NonRecursive).ok()?;
 
     tracing::info!(?config_path, "config file watcher started");
     Some(watcher)
@@ -117,6 +131,8 @@ impl ConfigReloadPlan {
     /// The file could not be read, so the config in force was kept. Not a
     /// change: it says the other bits compare the old config with itself.
     const FILE_REJECTED: u8 = 1 << 4;
+    const FILE_UNSETTLED: u8 = 1 << 5;
+    const SERVER_ALREADY_SETTLING: u8 = 1 << 6;
 
     fn analyze(old: &ScribeConfig, new: &ScribeConfig) -> Self {
         let mut bits = 0;
@@ -174,7 +190,7 @@ impl ConfigReloadPlan {
     }
 
     /// `true` when the reload could not read `config.toml` and kept the
-    /// config already in force, as [`ClientConfig::reload_from_disk`] does for
+    /// config already in force, as [`ClientConfig::reload_from`] does for
     /// a file caught half-written or left broken.
     #[must_use]
     pub const fn file_rejected(self) -> bool {
@@ -183,19 +199,23 @@ impl ConfigReloadPlan {
 
     /// `true` when this machine's server should be told to read the file too.
     ///
-    /// Not after a rejected reload. This window kept its settings because it
-    /// could not use the file, and the server reads the same file: announcing
-    /// would have it re-read a file caught half-written, which the server
-    /// still takes as an empty one, and so as defaults.
+    /// A blank or absent file starts the server’s own settle interval. When
+    /// the client sees it still blank at the deadline, no second frame is due.
     #[must_use]
     pub const fn announces_to_server(self) -> bool {
-        !self.file_rejected()
+        self.bits & Self::FILE_UNSETTLED != 0
+            || (!self.file_rejected() && self.bits & Self::SERVER_ALREADY_SETTLING == 0)
     }
 
     /// `true` when any live surface changed and a repaint is warranted.
     #[must_use]
     pub const fn any_changed(self) -> bool {
-        self.bits & !Self::FILE_REJECTED != 0
+        self.bits
+            & (Self::THEME_CHANGED
+                | Self::FONT_CHANGED
+                | Self::OPACITY_CHANGED
+                | Self::CHROME_GEOMETRY_CHANGED)
+            != 0
     }
 }
 
@@ -358,12 +378,6 @@ impl ClientConfig {
         plan
     }
 
-    /// Reload from disk, returning the change plan.
-    #[must_use]
-    pub fn reload_from_disk(&mut self) -> ConfigReloadPlan {
-        self.reload_from(load_for_reload())
-    }
-
     /// Apply the result of a reload. A failed one keeps the config in force,
     /// whichever it is: the user's last good one, or the fail-closed one this
     /// snapshot started on, whose reason is kept with it. The first load that
@@ -379,41 +393,13 @@ impl ClientConfig {
                 // Still on the fallback: keep that, and say what is wrong with
                 // the file now rather than what was wrong when the window
                 // started.
-                let still_failing = self.load_failure.take().map(|_| failure_summary(&error));
-                let plan = self.reload(self.config.clone());
-                self.load_failure = still_failing;
-                plan.rejected()
+                if self.load_failure.is_some() {
+                    self.load_failure = Some(failure_summary(&error));
+                }
+                ConfigReloadPlan::default().rejected()
             }
         }
     }
-}
-
-/// Load `config.toml` for a live reload.
-///
-/// This differs from the load at startup in one case. A file that is there and
-/// holds nothing parses as the defaults, which is right for a window starting
-/// on a fresh install, but in a running window it is almost always an editor
-/// that truncates in place and has not written yet. Applying the defaults for
-/// that instant would switch off whatever the user's file tightens (and repaint
-/// the window in the default theme) until the next watcher event. A reload
-/// therefore treats an empty file as one it could not read: the config in
-/// force stays, and the write that follows the truncation loads normally.
-fn load_for_reload() -> Result<ScribeConfig, scribe_common::error::ScribeError> {
-    let path = current_config_dir().map(|dir| dir.join("config.toml"));
-    if path.as_deref().is_some_and(is_empty_file) {
-        return Err(scribe_common::error::ScribeError::ConfigError {
-            reason: EMPTY_FILE_REASON.to_owned(),
-        });
-    }
-    load_config()
-}
-
-/// The reason a live reload gives for refusing an empty file.
-const EMPTY_FILE_REASON: &str = "config.toml is empty";
-
-/// Whether `path` is a file with nothing in it. A missing file is not one.
-fn is_empty_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
 }
 
 /// A cross-thread "the config file changed" flag.
@@ -473,6 +459,7 @@ pub struct ConfigRuntime {
     /// Kept alive for its side effect: dropping it stops the file watcher.
     _watcher: Option<RecommendedWatcher>,
     seen: u64,
+    settle_at: Option<Instant>,
     /// Something the user should be told, once: that the window started on
     /// fail-closed settings, that a reload was refused, or that their own
     /// settings are back.
@@ -521,7 +508,7 @@ impl ConfigRuntime {
         watcher: Option<RecommendedWatcher>,
     ) -> Self {
         let notice = config.load_failure.as_deref().map(fail_closed_notice);
-        Self { config, signal, _watcher: watcher, seen: 0, notice }
+        Self { config, signal, _watcher: watcher, seen: 0, settle_at: None, notice }
     }
 
     /// Build a runtime around an already-resolved snapshot with no watcher.
@@ -579,26 +566,45 @@ impl ConfigRuntime {
         self.signal.take_change(&mut self.seen)
     }
 
-    /// Poll the watcher and, when a change is pending, reload from disk.
-    ///
-    /// Returns the [`ConfigReloadPlan`] for the reload, or `None` when nothing
-    /// changed. A failed parse keeps the current config (see
-    /// [`ClientConfig::reload_from_disk`]) and reports an empty plan, so a
-    /// half-written file mid-save never blanks the window.
-    pub fn poll_reload(&mut self) -> Option<ConfigReloadPlan> {
-        self.take_pending().then(|| self.reload_from(load_for_reload()))
+    /// When the foreground must poll again even if the watcher stays quiet.
+    pub const fn settle_at(&self) -> Option<Instant> {
+        self.settle_at
     }
 
-    /// Whether a refused reload is worth a toast. One that found the file
-    /// empty is not: that is a save caught between its truncation and its
-    /// write (`cat > config.toml`, an editor that truncates in place), the
-    /// content follows in the next watcher event, and announcing it would put
-    /// a warning on screen for every such save.
-    fn announces(error: &scribe_common::error::ScribeError) -> bool {
-        !matches!(
-            error,
-            scribe_common::error::ScribeError::ConfigError { reason } if reason == EMPTY_FILE_REASON
-        )
+    /// A newer watcher event always supersedes an outstanding second look.
+    pub fn poll_reload(&mut self) -> Option<ConfigReloadPlan> {
+        self.poll_reload_at(Instant::now(), || {
+            current_config_dir().map(|dir| dir.join("config.toml"))
+        })
+    }
+
+    fn poll_reload_at(
+        &mut self,
+        now: Instant,
+        path: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<ConfigReloadPlan> {
+        let changed = self.take_pending();
+        if !changed && self.settle_at.is_none_or(|due| now < due) {
+            return None;
+        }
+        self.settle_at = None;
+        let path = path()?;
+        let text = match read_config_text(&path) {
+            Ok(text) => text,
+            Err(e) => return Some(self.reload_from(Err(e))),
+        };
+        let blank = text.blank_or_absent();
+        if changed && blank {
+            self.settle_at = Some(now + EMPTY_CONFIG_SETTLE);
+            return Some(ConfigReloadPlan {
+                bits: ConfigReloadPlan::FILE_UNSETTLED | ConfigReloadPlan::FILE_REJECTED,
+            });
+        }
+        let mut plan = self.reload_from(text.parse(&path));
+        if !changed && blank {
+            plan.bits |= ConfigReloadPlan::SERVER_ALREADY_SETTLING;
+        }
+        Some(plan)
     }
 
     /// Apply the result of a reload, noting for the user when the file was
@@ -609,8 +615,7 @@ impl ConfigRuntime {
         loaded: Result<ScribeConfig, scribe_common::error::ScribeError>,
     ) -> ConfigReloadPlan {
         let was_fail_closed = self.config.load_failure.is_some();
-        let refused =
-            loaded.as_ref().err().filter(|error| Self::announces(error)).map(failure_summary);
+        let refused = loaded.as_ref().err().map(failure_summary);
         let rejected = loaded.is_err();
         let plan = self.config.reload_from(loaded);
         if let Some(reason) = refused {
@@ -629,6 +634,7 @@ impl ConfigRuntime {
     /// The test seam behind [`Self::poll_reload`]: it runs the same
     /// [`ClientConfig::reload`] bookkeeping without any filesystem access.
     pub fn reload(&mut self, new_config: ScribeConfig) -> ConfigReloadPlan {
+        self.settle_at = None;
         self.config.reload(new_config)
     }
 }

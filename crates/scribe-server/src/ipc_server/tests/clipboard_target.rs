@@ -134,6 +134,34 @@ async fn a_copy_goes_to_whoever_is_driving_the_session() {
     assert!(laptop.is_left_alone().await, "a copy reached two clipboards");
 }
 
+/// A guest's key is waiting on the PTY itself, after taking the writer lock.
+/// A copy made before that key starts still belongs to the previous typist.
+// @lat: [[server#Sessions#Clipboard Gating#Who a request goes to]]
+#[tokio::test]
+async fn a_copy_stays_with_the_typist_while_another_key_waits_on_the_pty() {
+    use futures_util::FutureExt as _;
+
+    let Adopted { fixture, mut program, mut laptop, mut owner } = adopted(allowing()).await;
+    let id = fixture.left_session;
+    owner.types(id).await;
+    let writer = Arc::clone(&fixture.server.live_sessions.read().await[&id].handles.pty_write);
+    let mut held = writer.lock().await;
+    let filler = vec![b'a'; 4096];
+    assert!(held.write(&filler).await.unwrap() > 0);
+    while let Some(result) = held.write(&filler).now_or_never() {
+        assert!(result.unwrap() > 0);
+    }
+    drop(held);
+
+    let mut key = Box::pin(laptop.types(id));
+    assert!(key.as_mut().now_or_never().is_none());
+    assert!(writer.try_lock().is_err(), "the key never reached the PTY writer");
+    program.write_all(WRITE).await.unwrap();
+    assert_eq!(owner.asked().await, Asked::Write);
+    drop(key);
+    assert!(laptop.is_left_alone().await, "a blocked key took the copy");
+}
+
 /// Read the program's input until it has been sent `needle`.
 pub(super) async fn program_reads(program: &mut scribe_pty::async_fd::AsyncPtyFd, needle: &[u8]) {
     use tokio::io::AsyncReadExt as _;
@@ -512,12 +540,32 @@ async fn the_owners_always_allow_does_not_lift_a_devices_always_deny() {
     owner.answers(ClipboardDecision::AlwaysAllow).await;
     assert_eq!(owner.asked().await, Asked::Read);
 
+    // The owning client persists its answer and the server reloads that file.
+    let saved =
+        ClipboardPolicyConfig { read_mode: ClipboardMode::Allow, ..prompt_for_everything() };
+    reload_clipboard_policy(&fixture, saved).await;
     // Its client leaves without having answered that read, which ends empty.
     detach_client_window(owner.window_id, &fixture.server, &owner.writer, false).await;
     expect_empty_clipboard_replies(&mut program, 1).await;
     program.write_all(READ).await.unwrap();
     expect_empty_clipboard_replies(&mut program, 1).await;
     assert!(laptop.is_left_alone().await, "the owner's \"always\" overrode the device's");
+}
+
+/// A device's refusal to accept copies survives an allowing host policy too.
+// @lat: [[server#Sessions#Clipboard Gating#Always from a remote controller]]
+#[tokio::test]
+async fn a_devices_write_denial_survives_an_allowing_host_reload() {
+    let Adopted { fixture, mut program, mut laptop, owner: _owner } =
+        adopted(prompt_for_everything()).await;
+    program.write_all(WRITE).await.unwrap();
+    laptop.answers(ClipboardDecision::AlwaysDeny).await;
+    reload_clipboard_policy(&fixture, allowing()).await;
+    program.write_all(WRITE).await.unwrap();
+    // A read still prompts: its frame proves that the reader processed the write first.
+    program.write_all(READ).await.unwrap();
+    laptop.answers(ClipboardDecision::AllowOnce).await;
+    assert_eq!(laptop.asked().await, Asked::Read);
 }
 
 /// A guest is asked and walks away, and the program's next paste is for

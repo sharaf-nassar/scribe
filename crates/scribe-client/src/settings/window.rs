@@ -99,8 +99,8 @@ use crate::settings::smart_selection_editor::{
     apply_action as apply_smart_action, apply_control_value as apply_smart_control_value,
     control_value as smart_control_value, inline_placeholder as smart_inline_placeholder,
     is_smart_control_key, matches_query as smart_selection_matches_query, precision_label,
-    preview_match, rule_enabled_key, rule_name_key, rule_precision_key, rule_regex_key,
-    rule_validation_error, selected_rule_index,
+    preview_match, rule_enabled_key, rule_index_for_control, rule_name_key, rule_precision_key,
+    rule_regex_key, rule_validation_error, selected_rule_index,
     validate_inline_value as validate_smart_inline_value,
 };
 use crate::settings::values::{current_value, keybinding_combos};
@@ -1028,7 +1028,7 @@ impl SettingsWindow {
         // editor), so that is when it reads the file again.
         let activation = cx.observe_window_activation(window, |this, activated, cx| {
             if activated.is_window_active() {
-                this.refresh_from_disk(cx);
+                this.refresh_from_disk(activated, cx);
             }
         });
         let mut settings = Self {
@@ -1241,17 +1241,36 @@ impl SettingsWindow {
         self.scroll_handle.set_offset(point(self.scroll_handle.offset().x, offset));
     }
 
-    /// Reload the config from disk after an edit so the UI reflects the saved
-    /// state (including any clamping the apply path performed).
-    fn reload(&mut self) {
-        if let Ok(config) = load_config() {
-            self.adopt_config(config);
+    /// Adopt a fresh read of the file. An indexed editor or menu cannot stay open
+    /// over a different rule, even one with the same regex or action parameter.
+    fn adopt_config(&mut self, config: ScribeConfig, saved_smart_selection: Option<&Value>) {
+        let rule_changed = |key: &str| {
+            rule_index_for_control(key).is_some_and(|index| {
+                self.config.terminal.smart_selection.rules.get(index)
+                    != config.terminal.smart_selection.rules.get(index)
+            })
+        };
+        let stale_edit = self.edit_key().is_some_and(rule_changed);
+        let stale_menu = self.choice_menu.open_key().is_some_and(rule_changed);
+        // A local save can intentionally change the open rule: disabling it, for
+        // example, keeps its invalid regex in the editor so it can be repaired.
+        if (stale_edit || stale_menu)
+            && !saved_smart_selection
+                .is_some_and(|saved| *saved == json!(config.terminal.smart_selection))
+        {
+            if stale_edit {
+                self.clear_inline_edit();
+            }
+            if stale_menu {
+                self.clear_choice_menu_state();
+            }
+            self.focus_index = 0;
+            self.status = Some(
+                "Smart Selection rule changed on disk. Reopen the rule to edit it; your pending \
+                 edit was not saved."
+                    .to_owned(),
+            );
         }
-    }
-
-    /// Make `config`, just read from the user's file, the window's copy. This
-    /// is the only way the window stops showing the fallback.
-    fn adopt_config(&mut self, config: ScribeConfig) {
         self.colors = SettingsColors::resolve(&config);
         self.theme = scribe_common::config::resolve_theme(&config);
         self.config = config;
@@ -1272,11 +1291,16 @@ impl SettingsWindow {
 
     /// Read the file again because the window came back to the front. A file
     /// that still does not load leaves the copy, and the fallback, as it is.
-    fn refresh_from_disk(&mut self, cx: &mut Context<Self>) {
-        let was_showing_fallback = self.showing_fallback();
-        self.reload();
-        if was_showing_fallback && !self.showing_fallback() {
-            self.status = Some(FALLBACK_ENDED_STATUS.to_owned());
+    fn refresh_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(config) = load_config() {
+            if self.showing_fallback() {
+                self.status = Some(FALLBACK_ENDED_STATUS.to_owned());
+            }
+            let edit_was_focused = self.edit.is_focused(window);
+            self.adopt_config(config, None);
+            if edit_was_focused && self.edit_key().is_none() {
+                window.focus(&self.focus_handle, cx);
+            }
         }
         cx.notify();
     }
@@ -1304,7 +1328,7 @@ impl SettingsWindow {
         }
         Some(match loaded() {
             Ok(config) => {
-                self.adopt_config(config);
+                self.adopt_config(config, None);
                 EDIT_AGAINST_FALLBACK_STATUS.to_owned()
             }
             Err(error) => format!(
@@ -1463,11 +1487,14 @@ impl SettingsWindow {
         let mut obj = serde_json::Map::new();
         obj.insert("key".to_owned(), Value::String(key.to_owned()));
         obj.insert("value".to_owned(), value);
-        let payload = Value::Object(obj).to_string();
-        let applied = match crate::settings::apply::apply_settings_change(&payload) {
+        let change = Value::Object(obj);
+        let applied = match crate::settings::apply::apply_settings_change(&change.to_string()) {
             Ok(()) => {
-                self.reload();
                 self.status = Some(self.commit_status(key));
+                if let Ok(config) = load_config() {
+                    let saved = change.get("value").filter(|_| key == "terminal.smart_selection");
+                    self.adopt_config(config, saved);
+                }
                 if enabling_pi_integration {
                     self.status = Some(pi_integration_enable_status(
                         crate::hook_setup::repair_pi_extension_if_enabled(),
@@ -3174,15 +3201,20 @@ impl SettingsWindow {
         }
     }
 
-    /// Install the result of a trust read. A failed read clears `loaded`:
-    /// stale addability must never leave an active Trust control.
+    /// Preserve the focused action across a worker reply. If its row disappeared,
+    /// Refresh is safe to activate. A failed read removes every stale mutation row.
     fn apply_trust(&mut self, fetched: Option<TrustState>) -> bool {
-        if let Some(trust) = fetched {
-            self.trust = trust;
-            return true;
+        let focused = (self.page == SettingsPage::Remote).then(|| self.focused_target()).flatten();
+        self.trust = fetched.unwrap_or_default();
+        if let Some(focused) = focused {
+            let targets = self.focus_targets();
+            let index =
+                |intended| targets.iter().position(|target| focus_targets_match(target, &intended));
+            self.focus_index = index(focused)
+                .or_else(|| index(SettingsFocusTarget::Action(REFRESH_TRUST_ACTION.to_owned())))
+                .unwrap_or(0);
         }
-        self.trust.loaded = false;
-        false
+        self.trust.loaded
     }
 
     /// Whether fresh server state permits adding the current network.
@@ -3210,7 +3242,7 @@ impl SettingsWindow {
                     .to_owned()
             }
             TrustMutation::Refreshed(trust) => {
-                self.trust = trust;
+                self.apply_trust(Some(trust));
                 format!("Removed trusted network {id}. {}", self.trust.summary())
             }
         }
@@ -3228,7 +3260,7 @@ impl SettingsWindow {
                     .to_owned()
             }
             TrustMutation::Refreshed(trust) => {
-                self.trust = trust;
+                self.apply_trust(Some(trust));
                 format!("Revoked device {device_id}. {}", self.trust.summary())
             }
         }
@@ -3247,7 +3279,7 @@ impl SettingsWindow {
             }
             TrustMutation::Refreshed(trust) => trust,
         };
-        self.trust = trust;
+        self.apply_trust(Some(trust));
         if self.trust.current_trusted {
             return format!("Trusted the current network. {}", self.trust.summary());
         }
@@ -9403,6 +9435,107 @@ mod tests {
                 settings.edit_control.is_some(),
             )
         )
+    }
+
+    #[gpui::test]
+    fn trust_refresh_keeps_enter_on_copy_link_and_moves_a_missing_action_to_refresh(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        settings_window(cx)
+            .update(cx, |settings, window, window_cx| {
+                settings.page = SettingsPage::Remote;
+                let copy = SettingsFocusTarget::Action(super::COPY_ANDROID_LINK_ACTION.to_owned());
+                settings.begin_pointer_interaction(&copy);
+                settings.keyboard_navigation = true;
+                let mut addable = super::TrustState { loaded: true, ..Default::default() };
+                addable.lan.current_network_addable = true;
+                settings.apply_trust(Some(addable));
+                assert!(settings.target_is_focused(&copy));
+                settings.on_key_down(
+                    &gpui::KeyDownEvent {
+                        keystroke: keystroke(Modifiers::default(), "enter"),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    window_cx,
+                );
+                assert_eq!(
+                    window_cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                    Some(super::ANDROID_APK_URL)
+                );
+
+                let trust = SettingsFocusTarget::Action(super::ADD_CURRENT_NETWORK_ACTION.into());
+                settings.begin_pointer_interaction(&trust);
+                settings.keyboard_navigation = true;
+                assert!(settings.target_is_focused(&trust));
+                settings.apply_trust(None);
+                assert!(settings.target_is_focused(&SettingsFocusTarget::Action(
+                    super::REFRESH_TRUST_ACTION.into()
+                )));
+            })
+            .expect("settings window");
+    }
+
+    #[gpui::test]
+    fn smart_draft_cannot_save_into_a_rule_moved_to_its_index(cx: &mut gpui::TestAppContext) {
+        settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                settings.page = SettingsPage::Terminal;
+                settings.config = ScribeConfig::default();
+                let regex = super::smart_text_control(super::rule_regex_key(0), "Regex");
+                settings.begin_inline_edit(&regex);
+                settings.edit.replace("unsaved");
+                let mut external = settings.config.clone();
+                external.terminal.smart_selection.rules[1]
+                    .regex
+                    .clone_from(&settings.edit_original);
+                settings.adopt_config(external.clone(), None);
+                assert_eq!(settings.edit.text(), "unsaved", "another rule changed");
+
+                // Now the index has the same saved regex but belongs to a different rule.
+                external.terminal.smart_selection.rules.swap(0, 1);
+                settings.adopt_config(external.clone(), None);
+                assert!(settings.edit_key().is_none());
+                assert!(!settings.save_inline_edit(window_cx));
+                assert_eq!(
+                    settings.config.terminal.smart_selection,
+                    external.terminal.smart_selection
+                );
+                assert!(settings.status.as_deref().unwrap_or_default().contains("changed on disk"));
+            })
+            .expect("settings window");
+    }
+
+    #[gpui::test]
+    fn smart_rule_edit_survives_its_own_save_but_not_an_external_change_in_place(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        settings_window(cx)
+            .update(cx, |settings, _window, _window_cx| {
+                settings.page = SettingsPage::Terminal;
+                settings.config = ScribeConfig::default();
+                let regex = super::smart_text_control(super::rule_regex_key(0), "Regex");
+                settings.begin_inline_edit(&regex);
+                settings.edit.replace("[");
+                let mut updated = settings.config.clone();
+                updated.terminal.smart_selection.rules[0].enabled = false;
+                let saved = json!(updated.terminal.smart_selection);
+                settings.adopt_config(updated.clone(), Some(&saved));
+                assert_eq!(settings.edit.text(), "[", "disable keeps the pending regex");
+                assert_eq!(settings.edit_key(), Some(regex.key.as_str()));
+
+                updated.terminal.smart_selection.rules[0].regex = "new on disk".into();
+                settings.adopt_config(updated.clone(), None);
+                assert!(settings.edit_key().is_none());
+                assert!(settings.edit.text().is_empty());
+
+                settings.choice_menu.open(&super::rule_precision_key(0));
+                updated.terminal.smart_selection.rules.clear();
+                settings.adopt_config(updated, None);
+                assert!(!settings.choice_menu.is_open());
+            })
+            .expect("settings window");
     }
 
     // @lat: [[test#GPUI Settings Window#An edit against the fallback is never written]]

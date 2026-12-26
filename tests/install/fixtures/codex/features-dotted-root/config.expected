@@ -1,6 +1,12 @@
 # Root-level dotted keys define the features table.
 model = "gpt-5"
 features.web_search = true
+features.examples = [
+  '''
+[features]
+hooks = false
+''',
+]
 features.hooks = true
 approval_policy = "on-request"
 

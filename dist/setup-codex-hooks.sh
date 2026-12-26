@@ -161,24 +161,78 @@ class ConfigEditRefused(Exception):
     """config.toml is spelled in a way this installer cannot edit safely."""
 
 
+def string_end(text, start):
+    """Skip one TOML string without decoding its contents (TOML 1.1, String)."""
+    quote = text[start]
+    multiline = text.startswith(quote * 3, start)
+    idx = start + (3 if multiline else 1)
+    while idx < len(text):
+        char = text[idx]
+        if char == quote:
+            if not multiline:
+                return idx + 1
+            end = idx + 1
+            while end < len(text) and text[end] == quote:
+                end += 1
+            # One or two quotes may sit immediately inside the closing delimiter.
+            if end - idx > 5:
+                raise ConfigEditRefused("ambiguous multiline string delimiter")
+            if end - idx >= 3:
+                return end
+            idx = end
+        elif char == "\\" and quote == '"':
+            if not multiline and text[idx + 1:idx + 2] == "\n":
+                break
+            idx += 2
+        elif char == "\n" and not multiline:
+            break
+        else:
+            idx += 1
+    raise ConfigEditRefused("unterminated TOML string")
+
+
 def find_unquoted(text, targets, start=0):
-    """Index of the first character of `targets` outside a TOML string, or -1."""
-    quote = None
+    """Index of the first target outside TOML strings and comment bodies, or -1."""
     idx = start
     while idx < len(text):
         char = text[idx]
-        if quote == '"' and char == "\\":
-            idx += 2
-            continue
-        if quote is not None:
-            if char == quote:
-                quote = None
-        elif char in "\"'":
-            quote = char
-        elif char in targets:
+        if char in targets:
             return idx
-        idx += 1
+        if char in "\"'":
+            idx = string_end(text, idx)
+        elif char == "#":
+            idx = text.find("\n", idx)
+            if idx == -1:
+                break
+        else:
+            idx += 1
     return -1
+
+
+def toml_lines(text):
+    """Split at TOML newlines outside strings, arrays and inline tables."""
+    lines = []
+    closers = []
+    start = cursor = 0
+    while cursor < len(text):
+        idx = find_unquoted(text, "[]{}\n", cursor)
+        if idx == -1:
+            break
+        char = text[idx]
+        if char in "[{":
+            closers.append("]" if char == "[" else "}")
+        elif char in "]}":
+            if not closers or char != closers.pop():
+                raise ConfigEditRefused("unmatched TOML bracket")
+        elif not closers:
+            lines.append(text[start:idx])
+            start = idx + 1
+        cursor = idx + 1
+    if closers:
+        raise ConfigEditRefused("unterminated TOML table or array")
+    if start < len(text):
+        lines.append(text[start:])
+    return lines
 
 
 def parse_key_path(text):
@@ -305,7 +359,7 @@ def edit_inline_features(line):
     """Apply hooks = true inside a root-level `features = { ... }` line."""
     equals = find_unquoted(line, "=")
     parsed = split_inline_table(line[equals + 1:])
-    if parsed is None:
+    if "\n" in line or parsed is None:
         raise ConfigEditRefused("`features` is not an inline table that closes on its own line")
     entries, tail = parsed
     kept = []
@@ -441,7 +495,7 @@ def enable_hooks_feature(text):
     edited where it stands; appending a `[features]` table next to one of
     the other spellings would define the table twice.
     """
-    lines = drop_appended_features_tables(text.splitlines())
+    lines = drop_appended_features_tables(toml_lines(text))
     ranges, root_end = features_tables(lines)
 
     if root_defines_features(lines[:root_end]):
@@ -515,11 +569,7 @@ def config_edit_problem(original_text, new_text):
 
 def refuse_config_edit(reason):
     print(f"  Left {config_path} untouched: {reason}.", file=sys.stderr)
-    print(
-        "  Scribe's Codex hooks were not installed. Spell the table as a plain "
-        "`[features]` section, then re-run: setup-codex-hooks.sh",
-        file=sys.stderr,
-    )
+    print("  Scribe's Codex hooks were not installed.", file=sys.stderr)
     sys.exit(1)
 
 
@@ -655,7 +705,7 @@ def parse_hooks_json(text):
 
 
 def inline_hooks_present(text):
-    return any(hook_table_header(line) is not None for line in text.splitlines())
+    return any(hook_table_header(line) is not None for line in toml_lines(text))
 
 
 def hook_table_header(line):
@@ -685,7 +735,7 @@ def hook_handler_header(line, event):
 
 
 def strip_scribe_inline_hooks(text):
-    lines = text.splitlines()
+    lines = toml_lines(text)
     output = []
     idx = 0
     while idx < len(lines):
@@ -779,7 +829,7 @@ def append_inline_entries(text, entries_by_event):
 
 def count_inline_groups(text):
     counts = {event: 0 for event in HOOK_EVENTS}
-    for line in text.splitlines():
+    for line in toml_lines(text):
         event = hook_group_header(line)
         if event is not None:
             counts[event] += 1
@@ -808,29 +858,16 @@ def parse_toml_scalar(value):
 
 
 def strip_toml_comment(value):
-    in_basic = False
-    in_literal = False
-    escaped = False
-    for idx, char in enumerate(value):
-        if in_basic:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_basic = False
-            continue
-        if in_literal:
-            if char == "'":
-                in_literal = False
-            continue
-        if char == '"':
-            in_basic = True
-        elif char == "'":
-            in_literal = True
-        elif char == "#":
-            return value[:idx]
-    return value
+    idx = find_unquoted(value, "#")
+    return value if idx == -1 else value[:idx]
+
+
+def hook_setting(line):
+    # Trust migration needs the decoded scalar; never hash a partial command.
+    pair = split_key_value(line)
+    if "\n" in line or (pair and pair[1].lstrip().startswith(('"' * 3, "'" * 3))):
+        refuse_config_edit("multiline hook settings cannot be migrated safely")
+    return pair
 
 
 def parse_inline_hooks(text):
@@ -839,7 +876,7 @@ def parse_inline_hooks(text):
     current_entry = None
     current_hook = None
 
-    for line in text.splitlines():
+    for line in toml_lines(text):
         event = hook_group_header(line)
         if event is not None:
             current_event = event
@@ -859,12 +896,11 @@ def parse_inline_hooks(text):
             current_hook = None
             continue
 
-        if current_entry is None or "=" not in line:
-            continue
-
-        key, value = line.split("=", 1)
-        target = current_hook if current_hook is not None else current_entry
-        target[key.strip()] = parse_toml_scalar(value)
+        if current_entry is not None:
+            setting = hook_setting(line)
+            if setting and len(setting[0]) == 1:
+                target = current_hook if current_hook is not None else current_entry
+                target[setting[0][0]] = parse_toml_scalar(setting[1])
 
     return hooks_by_event
 
@@ -1005,15 +1041,15 @@ def parse_string_value(value):
 def parse_state_lines(lines):
     values = {}
     for line in lines:
-        if "=" not in line:
+        setting = hook_setting(line)
+        if setting is None:
             continue
-        name, value = line.split("=", 1)
-        name = name.strip()
-        if name == "enabled":
+        key, value = setting
+        if key == ("enabled",):
             enabled = parse_bool_value(value)
             if enabled is not None:
                 values["enabled"] = enabled
-        elif name == "trusted_hash":
+        elif key == ("trusted_hash",):
             trusted_hash = parse_string_value(value)
             if trusted_hash is not None:
                 values["trusted_hash"] = trusted_hash
@@ -1022,7 +1058,7 @@ def parse_state_lines(lines):
 
 def collect_hook_state(text):
     states = {}
-    lines = text.splitlines()
+    lines = toml_lines(text)
     idx = 0
     while idx < len(lines):
         key = hook_state_key(lines[idx])
@@ -1042,7 +1078,7 @@ def strip_hook_state_blocks(text, keys, trusted_hashes=None):
     trusted_hashes = trusted_hashes or set()
     if not keys and not trusted_hashes:
         return text
-    lines = text.splitlines()
+    lines = toml_lines(text)
     output = []
     idx = 0
     while idx < len(lines):

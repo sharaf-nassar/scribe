@@ -75,9 +75,9 @@ mkdir -p "$WORK"
 #   $3 state directory         $4 lines to print after that server is gone
 #   $5 microseconds per line
 #
-# `<mode>.samples` maps the counter to wall-clock time every 128 lines, which
-# is how the oracle places the handoff (a timestamp in the server log) on the
-# counter. `<mode>.gone` is the counter when the old server was first seen
+# `<mode>.samples` records the last printed line every 128 lines. We save a
+# sample immediately before requesting the upgrade, independent of logging.
+# `<mode>.gone` is the counter when the old server was first seen
 # gone, `<mode>.last` the count of lines printed in all.
 cat >"$WORK/writer.sh" <<'WRITER'
 #!/bin/bash
@@ -97,7 +97,7 @@ while [ "$i" -ne "$stop" ] && [ "$i" -lt "$ceiling" ]; do
     printf "$fmt" "$i"
     i=$((i + 1))
     if [ $((i & 127)) -eq 0 ]; then
-        echo "$i $EPOCHREALTIME" >>"$dir/$mode.samples"
+        echo "$((i - 1))" >>"$dir/$mode.samples"
         [ -e "$dir/abort" ] && break
     fi
     if [ "$stop" -lt 0 ] && [ ! -d "/proc/$old" ]; then
@@ -125,9 +125,8 @@ cat >"$WORK/check.py" <<'CHECK'
 import json
 import re
 import sys
-from datetime import datetime, timezone
 
-snapshot_path, mode, work, server_log, rows_out, min_before = sys.argv[1:7]
+snapshot_path, mode, work, rows_out, min_before = sys.argv[1:6]
 min_before = int(min_before)
 
 with open(snapshot_path, encoding="utf-8") as handle:
@@ -211,32 +210,12 @@ for index in range(start, end + 1):
         problems.append((index, what))
     previous = value
 
-# Place the handoff on the counter. The old server logs the moment it is asked
-# to hand over; the writer's samples say which line it had reached by then.
-asked_line = None
-try:
-    stamp = None
-    with open(server_log, encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            if "received upgrade request from new server" in line:
-                match = re.search(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+)Z", line)
-                if match:
-                    stamp = datetime.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S.%f").replace(
-                        tzinfo=timezone.utc
-                    ).timestamp()
-    if stamp is not None:
-        with open(f"{work}/{mode}.samples", encoding="utf-8") as handle:
-            for line in handle:
-                count, when = line.split()
-                if float(when) <= stamp:
-                    asked_line = int(count)
-except OSError:
-    pass
+with open(f"{work}/{mode}.before", encoding="utf-8") as handle:
+    before = int(handle.read())
 
 where = (
     f"history holds {first:08d}..{final:08d} ({end - start + 1} rows); "
-    f"old server gone at line {gone:08d}"
-    + (f", asked to hand over near line {asked_line:08d}" if asked_line is not None else "")
+    f"pre-upgrade sample {before:08d}, old server gone at line {gone:08d}"
 )
 
 if problems:
@@ -252,8 +231,8 @@ if gone - first < min_before:
         f"INCONCLUSIVE: only {gone - first} line(s) printed before the old server exited are "
         f"still in the history (need {min_before}); {where}"
     )
-if asked_line is not None and first > asked_line:
-    die(f"INCONCLUSIVE: the handoff itself has scrolled out of the history; {where}")
+if not first <= before < gone:
+    die(f"INCONCLUSIVE: history does not cover the pre-upgrade sample; {where}")
 if final - gone < 1:
     die(f"INCONCLUSIVE: nothing was printed after the old server exited; {where}")
 
@@ -287,6 +266,10 @@ echo "PHASE 2 PASS: both writers are streaming"
 
 # --- Phase 3: Hot-reload the server underneath them ---
 scribe-test daemon stop
+for mode in plain sync; do
+    tail -n 1 "$WORK/$mode.samples" >"$WORK/$mode.before" || fail "no $mode sample before upgrade"
+    [ -s "$WORK/$mode.before" ] || fail "empty $mode sample before upgrade"
+done
 scribe-test server upgrade
 echo "PHASE 3 PASS: server hot-reload completed"
 
@@ -314,7 +297,7 @@ scribe-test snapshot "$SYNC" "$WORK/sync.json"
 
 VERDICT=0
 for mode in plain sync; do
-    python3 "$WORK/check.py" "$WORK/$mode.json" "$mode" "$WORK" "$SERVER_LOG" \
+    python3 "$WORK/check.py" "$WORK/$mode.json" "$mode" "$WORK" \
         "/output/upgrade-output-continuity-$mode.rows" "$MIN_LINES_BEFORE_EXIT" || VERDICT=1
 done
 [ "$VERDICT" -eq 0 ] || fail "output was not contiguous across the upgrade (rows kept in /output/upgrade-output-continuity-*.rows)"

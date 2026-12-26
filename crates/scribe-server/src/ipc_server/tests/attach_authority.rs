@@ -537,6 +537,106 @@ async fn sole_controller_of_a_new_window(
     (window_id, writer, client)
 }
 
+// @lat: [[server#Server#Sessions#Detach and Reattach#Lossless Attach]]
+#[tokio::test]
+async fn an_exit_while_attach_waits_for_authority_installs_no_sink() {
+    let (server, id, _, _slaves) = server_with_an_orphan().await;
+    let (window_id, writer, mut client) = sole_controller_of_a_new_window(&server, false).await;
+    let authority = AttachAuthority::of(&ClientDispatchContext {
+        server: &server,
+        writer: &writer,
+        window_id,
+        is_remote: false,
+    });
+    let handles = server.live_sessions.read().await[&id].exit_handles();
+    let held = server.workspace_manager.write().await;
+    let ids = [id];
+    let attach = crate::attach_flow::attach_sessions(
+        &ids,
+        &[],
+        &server.live_sessions,
+        crate::attach_flow::AttachClientContext {
+            writer: &writer,
+            authority: &authority,
+            additive: false,
+        },
+    );
+    tokio::pin!(attach);
+    assert!(futures_util::poll!(&mut attach).is_pending());
+    // The worker holds the share read guard only after both replay waits.
+    timeout(LIMIT, async {
+        while server.window_shares.try_write().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("attach never reached the workspace check");
+
+    let exit = finalize_session_exit(
+        &handles.exit_gate,
+        SessionExitContext {
+            session_id: id,
+            client_writer: &handles.client_writer,
+            live_sessions: &server.live_sessions,
+            window_shares: &server.window_shares,
+            workspace_manager: &server.workspace_manager,
+        },
+        ChildExit::UNKNOWN,
+    );
+    tokio::pin!(exit);
+    let sessions = server.live_sessions.read().await;
+    assert!(futures_util::poll!(&mut exit).is_pending());
+    assert!(handles.exit_gate.is_finalized());
+    assert!(listed_session_ids(&sessions, &held, (window_id, false)).is_empty());
+    drop(sessions);
+    // The exit has been sent before the finalizer needs the workspace guard.
+    assert!(futures_util::poll!(&mut exit).is_pending());
+    assert!(!server.live_sessions.try_read().unwrap().contains_key(&id));
+    drop(held);
+    timeout(LIMIT, exit).await.unwrap();
+    assert!(timeout(LIMIT, attach).await.unwrap().is_empty());
+    assert!(!lock_sinks(&handles.client_writer).contains(&writer));
+    send_error(&writer, "after attach").await;
+    let first = next_frame(&mut client, "the marker").await;
+    assert!(matches!(first, ServerMessage::Error { .. }), "post-exit frame: {first:?}");
+}
+
+// @lat: [[server#Server#Sessions#Detach and Reattach#Lossless Attach]]
+#[tokio::test]
+async fn the_first_local_adopter_can_still_list_unowned_siblings() {
+    let (server, id, _, _slaves) = server_with_an_orphan().await;
+    let (other, _receiver) = ci_test_writer();
+    let (sibling, more, _more_slaves) = live_session_with_sink(80, 24, &other).await;
+    server.live_sessions.write().await.extend(more.write().await.drain());
+    server.workspace_manager.write().await.add_session(WorkspaceId::new(), sibling, None);
+    let (window_id, writer, _client) = sole_controller_of_a_new_window(&server, false).await;
+    let listed = async |window, remote| {
+        let sessions = server.live_sessions.read().await;
+        let workspaces = server.workspace_manager.read().await;
+        listed_session_ids(&sessions, &workspaces, (window, remote))
+    };
+    assert_eq!(listed(window_id, false).await.len(), 2);
+    let mut context =
+        ClientDispatchContext { server: &server, writer: &writer, window_id, is_remote: false };
+    handle_attach_sessions(&[id], &[], &mut context).await;
+
+    assert_eq!(listed(window_id, false).await, vec![id, sibling]);
+    assert_eq!(listed(window_id, true).await, vec![id]);
+    assert_eq!(server.workspace_manager.read().await.window_for_session(sibling), None);
+    let next = WindowId::new();
+    assert!(listed(next, false).await.is_empty());
+
+    // Closing the adopter must leave the unclaimed sibling recoverable.
+    server.live_sessions.write().await.remove(&id);
+    {
+        let mut workspaces = server.workspace_manager.write().await;
+        workspaces.remove_session(id);
+        workspaces.remove_window(window_id);
+    }
+    assert_eq!(listed(next, false).await, vec![sibling]);
+    assert!(listed(next, true).await.is_empty());
+}
+
 /// The workspace `server` files `session` under.
 async fn filed_under(server: &IpcServerState, session: SessionId) -> Option<WorkspaceId> {
     let (workspaces, ..) = server.workspace_manager.read().await.serialize_for_handoff();

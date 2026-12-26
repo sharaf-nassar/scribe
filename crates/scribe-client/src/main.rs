@@ -4215,12 +4215,12 @@ impl TerminalView {
     ///
     /// Runs on the GPUI foreground (the watcher thread only bumps an atomic),
     /// so every surface below is touched from the thread that owns it.
-    fn reload_config(&mut self, cx: &mut Context<Self>) {
-        let Some(plan) = self.config.poll_reload() else {
-            return;
-        };
-        self.apply_config_reload(plan, cx);
-        self.show_config_notice(cx);
+    fn reload_config(&mut self, cx: &mut Context<Self>) -> Option<Instant> {
+        if let Some(plan) = self.config.poll_reload() {
+            self.apply_config_reload(plan, cx);
+            self.show_config_notice(cx);
+        }
+        self.config.settle_at()
     }
 
     /// Toast what the config runtime has for the user: that `config.toml` was
@@ -4240,6 +4240,14 @@ impl TerminalView {
     /// read them fresh on each keystroke, so a saved shortcut edit is live
     /// immediately.
     fn apply_config_reload(&mut self, plan: ConfigReloadPlan, cx: &mut Context<Self>) {
+        if plan.announces_to_server() {
+            announce_config_reload(&self.shared, &self.sink);
+        }
+        if plan.file_rejected() {
+            cx.notify();
+            return;
+        }
+        self.shared.clear_config_fallback();
         self.project_revision = None;
         self.project_badges.clear();
         // Republished unconditionally: the renderer reads this flag per frame,
@@ -4301,14 +4309,6 @@ impl TerminalView {
         let cursor_blink = self.config.config().config.appearance.cursor_blink;
         if let Some(overlay) = self.find_overlay.clone() {
             overlay.update(cx, |overlay, ctx| overlay.set_cursor_blink(cursor_blink, ctx));
-        }
-
-        // The file this window just read is the one the server could not, and
-        // the announcement makes the server read it again. A file this window
-        // refused is not announced: the server would only read it too.
-        if plan.announces_to_server() {
-            announce_config_reload(&self.shared, &self.sink);
-            self.shared.clear_config_fallback();
         }
 
         tracing::info!(
@@ -15442,16 +15442,16 @@ async fn drive_config_reloads(
     app: &mut AsyncApp,
     signal: ConfigChangeSignal,
 ) {
-    let mut seen = signal.generation();
+    // The watcher is already live: include edits made before this task started.
+    let mut seen = 0;
+    let mut settle_at = None;
     // A window that started on fail-closed settings says so once it is up.
     view.update(app, TerminalView::show_config_notice).ok();
     loop {
         app.background_executor().timer(CONFIG_POLL_INTERVAL).await;
-        if !signal.take_change(&mut seen) {
-            continue;
-        }
-        if view.update(app, TerminalView::reload_config).is_err() {
-            return;
+        if signal.take_change(&mut seen) || settle_at.is_some_and(|due| Instant::now() >= due) {
+            let Ok(next) = view.update(app, TerminalView::reload_config) else { return };
+            settle_at = next;
         }
     }
 }

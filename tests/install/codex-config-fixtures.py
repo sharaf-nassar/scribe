@@ -9,10 +9,8 @@ Each directory under tests/install/fixtures/codex/ is one starting state of
     config.expected  ~/.codex/config.toml after the run    (absent: no file)
     hooks.expected   ~/.codex/hooks.json after the run     (absent: no file)
     refused          marker file: the installer must refuse, exit non-zero
-                     and leave both files byte-for-byte as they were. A
-                     marker reading `needs-tomllib` names a refusal only the
-                     installer's parse-back guard can make, so the fixture
-                     is skipped where Python has no tomllib
+                     and leave both files untouched; optional text names
+                     the expected diagnostic
 
 The fixture files are not named *.toml / *.json on purpose: several hold
 spellings a formatter would normalise away, and those spellings are the test.
@@ -26,7 +24,8 @@ For every fixture the installer runs twice. The first run is compared with
 the expected files. Where Python has tomllib (3.11+) the result must also
 parse, keep everything outside [features] and [hooks] as it was, and name
 the right hook in every trust entry. The second run must change nothing:
-same inode and mtime for both files.
+same inode and mtime for both files. On 3.11+ repeat with tomllib hidden
+from the installer, keeping the real parser available to check its output.
 
 Usage:
     codex-config-fixtures.py <repo-root>            run every fixture
@@ -66,10 +65,6 @@ class Failure(Exception):
     pass
 
 
-class Skipped(Exception):
-    pass
-
-
 def read(path):
     if not os.path.isfile(path):
         return None
@@ -85,9 +80,11 @@ def identity(path):
     return (info.st_ino, info.st_mtime_ns, info.st_size)
 
 
-def run_installer(repo_root, home, prefix):
+def run_installer(repo_root, home, prefix, module_dir):
     env = {key: value for key, value in os.environ.items() if key != "SCRIBE_INSTALL_PREFIX"}
     env["HOME"] = home
+    if module_dir:
+        env["PYTHONPATH"] = module_dir
     return subprocess.run(
         ["bash", os.path.join(repo_root, "dist", "setup-codex-hooks.sh"), "--hook-source", prefix],
         env=env,
@@ -186,9 +183,14 @@ def check_semantics(config_in, config_out, hooks_out, home, input_hashes):
         raise Failure(f"{scribe_hooks} Scribe hooks registered, expected {REGISTERED_SCRIBE_HOOKS}")
 
 
-def run_case(repo_root, case_dir, update):
+def run_case(repo_root, case_dir, update, without_tomllib):
     scratch = tempfile.mkdtemp(prefix="scribe-codex-fixture-")
     try:
+        module_dir = None
+        if without_tomllib:
+            module_dir = scratch
+            with open(os.path.join(module_dir, "tomllib.py"), "w") as handle:
+                handle.write("raise ImportError('no tomllib in this fixture')\n")
         home = os.path.join(scratch, "home")
         prefix = os.path.join(scratch, "Contents", "Resources")
         codex = os.path.join(home, ".codex")
@@ -213,20 +215,20 @@ def run_case(repo_root, case_dir, update):
                     handle.write(inputs[target])
         input_hashes = set(HASH_RE.findall("".join(inputs.values())))
         refusal = read(os.path.join(case_dir, "refused"))
-        must_refuse = refusal is not None
-        if must_refuse and refusal.strip() == "needs-tomllib" and tomllib is None:
-            raise Skipped("the parse-back guard needs Python 3.11+")
+        before = (identity(config_path), identity(hooks_path))
 
-        first = run_installer(repo_root, home, prefix)
-        if must_refuse:
+        first = run_installer(repo_root, home, prefix, module_dir)
+        if refusal is not None:
             if first.returncode == 0:
                 raise Failure("the installer accepted a config it must refuse")
             if read(config_path) != inputs.get(config_path) or read(hooks_path) != inputs.get(
                 hooks_path
             ):
                 raise Failure("a refused run still changed ~/.codex")
-            if "config.toml" not in first.stderr:
-                raise Failure("a refused run did not say which file it left alone")
+            if (identity(config_path), identity(hooks_path)) != before:
+                raise Failure("a refused run still replaced a file")
+            if f"Left {config_path} untouched" not in first.stderr or refusal.strip() not in first.stderr:
+                raise Failure(f"missing refusal diagnostic: {first.stderr.strip()}")
             return
         if first.returncode != 0:
             raise Failure(f"installer exited {first.returncode}: {first.stderr.strip()}")
@@ -259,7 +261,7 @@ def run_case(repo_root, case_dir, update):
             check_semantics(inputs.get(config_path), config_out, hooks_out, home, input_hashes)
 
         before = (identity(config_path), identity(hooks_path))
-        second = run_installer(repo_root, home, prefix)
+        second = run_installer(repo_root, home, prefix, module_dir)
         if second.returncode != 0:
             raise Failure(f"second run exited {second.returncode}: {second.stderr.strip()}")
         if (identity(config_path), identity(hooks_path)) != before:
@@ -278,19 +280,20 @@ def main(argv):
     update = "--update" in argv[2:]
     fixtures = os.path.join(repo_root, "tests", "install", "fixtures", "codex")
     failures = 0
+    modes = (False, True) if tomllib is not None else (True,)
     for name in sorted(os.listdir(fixtures)):
         case_dir = os.path.join(fixtures, name)
         if not os.path.isdir(case_dir):
             continue
-        try:
-            run_case(repo_root, case_dir, update)
-        except Skipped as skipped:
-            print(f"SKIP: Codex installer fixture '{name}': {skipped}")
-        except Failure as failure:
-            print(f"FAIL: Codex installer fixture '{name}': {failure}")
-            failures += 1
-        else:
-            print(f"PASS: Codex installer fixture '{name}'")
+        for without_tomllib in modes:
+            mode = "without tomllib" if without_tomllib else "with tomllib"
+            try:
+                run_case(repo_root, case_dir, update and without_tomllib == modes[0], without_tomllib)
+            except Failure as failure:
+                print(f"FAIL: Codex installer fixture '{name}' ({mode}): {failure}")
+                failures += 1
+            else:
+                print(f"PASS: Codex installer fixture '{name}' ({mode})")
     return 1 if failures else 0
 
 

@@ -438,9 +438,12 @@ Auto-update package downloads are staged under the user runtime directory and Li
 
 Settings relaunches also wait for the old singleton to release its lock and socket, then escalate to SIGKILL before starting the replacement if the old process refuses to exit. `scribe-dev` additionally skips automatic Claude/Codex hook setup during install so the stable install's global hook configuration remains untouched.
 
-At the GPUI cutover, `preinst` stashes the current client before dpkg unpacks
-the replacement. `postinst` runs `scribe-client --vulkan-probe`; failure
-restores the stash, warns the user, and skips relaunch without disturbing
+Before dpkg unpacks the replacement, `preinst` clears the previous backup and
+copies the current client to a temporary file in the root-owned stash. Only a
+successful copy and permission change publish the backup by rename.
+`postinst` runs `scribe-client --vulkan-probe`; failure restores a complete
+backup by the same copy-and-rename sequence if available, warns the user,
+and skips relaunch without disturbing
 server-owned sessions. The standalone settings desktop entry and its
 maintainer-script relaunch path are retired; `scribe-client --settings` is the
 supported entry point. Users can roll back other Debian upgrade failures with

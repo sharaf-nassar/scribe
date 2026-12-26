@@ -99,6 +99,22 @@ pub(super) fn is_smart_control_key(key: &str) -> bool {
     parse_key(key).is_some()
 }
 
+/// The rule an indexed row edits; activation and the local preview have no rule.
+pub(super) fn rule_index_for_control(key: &str) -> Option<usize> {
+    match parse_key(key)? {
+        SmartControlKey::RuleEnabled(rule)
+        | SmartControlKey::RuleName(rule)
+        | SmartControlKey::RuleRegex(rule)
+        | SmartControlKey::RulePrecision(rule)
+        | SmartControlKey::ActionKind { rule, .. }
+        | SmartControlKey::ActionParameter { rule, .. }
+        | SmartControlKey::ActionMode { rule, .. } => Some(rule),
+        SmartControlKey::Activation | SmartControlKey::Preview | SmartControlKey::PreviewCursor => {
+            None
+        }
+    }
+}
+
 pub(super) fn inline_placeholder(key: &str) -> Option<&'static str> {
     match parse_key(key) {
         Some(SmartControlKey::RuleName(_)) => Some("Rule name"),
@@ -265,7 +281,7 @@ pub(super) fn preview_match(
 }
 
 pub(super) fn selected_rule_index(selected: usize, len: usize) -> Option<usize> {
-    (len > 0).then_some(selected.min(len - 1))
+    len.checked_sub(1).map(|last| selected.min(last))
 }
 
 pub(super) fn apply_action(

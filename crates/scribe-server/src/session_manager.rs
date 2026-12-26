@@ -605,8 +605,10 @@ impl SessionManager {
     pub fn program_resume_policy(&self) -> ProgramResumeConfig {
         let policy =
             self.program_resume.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        let refused_as_root = rustix::process::geteuid().is_root() && !policy.allow_root;
-        ProgramResumeConfig { enabled: policy.enabled && !refused_as_root, ..policy }
+        ProgramResumeConfig {
+            enabled: policy.enabled_for_user(rustix::process::geteuid().is_root()),
+            ..policy
+        }
     }
 
     /// Replace what the next created session starts from. Sessions that
@@ -642,6 +644,7 @@ impl SessionManager {
     pub async fn create_session(
         &self,
         request: SessionLaunchRequest,
+        config: &crate::config::CurrentConfig,
     ) -> Result<SessionId, ScribeError> {
         let request = request.normalize();
         // Reserved first and held across every fallible step below: an error
@@ -676,6 +679,7 @@ impl SessionManager {
             request,
             &shell,
             EnvLaunchContext {
+                config,
                 restore_file: restore_env_file.as_deref(),
                 persistence_enabled: env_persistence,
                 integration_enabled,
@@ -721,7 +725,8 @@ impl SessionManager {
         shell: &ResolvedShell,
         env: EnvLaunchContext<'_>,
     ) -> PreparedSessionLaunch {
-        let program_resume = new_program_resume(session_id, &request, shell, env.resume_policy);
+        let program_resume =
+            new_program_resume(session_id, &request, shell, env.resume_policy, env.config);
         let resume = program_resume.current();
         let resume_args = resume.and_then(|launched| resume_exec_args(shell.kind, launched));
         let resume_cwd = resume.and_then(|launched| launched.cwd.clone());
@@ -1082,8 +1087,9 @@ struct EnvLaunchContext<'a> {
     restore_file: Option<&'a std::path::Path>,
     persistence_enabled: bool,
     integration_enabled: bool,
-    /// `terminal.program_resume`, read once for the spawn.
+    /// Both the applied policy and the file must still allow this command.
     resume_policy: &'a ProgramResumeConfig,
+    config: &'a crate::config::CurrentConfig,
 }
 
 /// Inputs to [`build_pty_options`]. Grouped into a struct so the call site
@@ -1468,6 +1474,7 @@ fn new_program_resume(
     request: &SessionLaunchRequest,
     shell: &ResolvedShell,
     policy: &ProgramResumeConfig,
+    config: &crate::config::CurrentConfig,
 ) -> ProgramResumeState {
     // Whether the user's own shell can be handed a command as data. A pane
     // running a custom command is still resumed through that shell.
@@ -1479,7 +1486,8 @@ fn new_program_resume(
     let launched = request.resume_program.as_deref().cloned().filter(|program| {
         let runnable = supported
             && policy.trusts(&program.argv)
-            && program.cwd.as_deref().is_none_or(Path::is_dir);
+            && program.cwd.as_deref().is_none_or(Path::is_dir)
+            && config.file_allows_resume(&program.argv);
         if !runnable {
             info!(%session_id, "resume command not run; starting a plain shell");
         }
@@ -1987,6 +1995,7 @@ mod tests_session_cap {
                 kind: crate::shell_integration::ShellKind::Bash,
             },
             super::EnvLaunchContext {
+                config: &crate::config::CurrentConfig::new(crate::config::ScribeConfig::default()),
                 restore_file: None,
                 persistence_enabled: false,
                 integration_enabled: false,
@@ -2271,6 +2280,9 @@ mod tests {
                 request,
                 &shell,
                 EnvLaunchContext {
+                    config: &crate::config::CurrentConfig::new(
+                        crate::config::ScribeConfig::default(),
+                    ),
                     restore_file: None,
                     persistence_enabled: false,
                     integration_enabled: false,
@@ -2354,6 +2366,7 @@ mod tests {
                 persistence_enabled: false,
                 integration_enabled: false,
                 resume_policy: &ProgramResumeConfig::default(),
+                config: &crate::config::CurrentConfig::new(crate::config::ScribeConfig::default()),
             },
             kitty_window_id,
             resume_token: None,
@@ -2638,6 +2651,61 @@ mod tests {
 
     // @lat: [[test#Test Harness#Program Resume#Only a trusted command is resumed]]
     #[test]
+    fn launch_preparation_rechecks_trust_after_environment_restoration() {
+        let home = make_temp_home("resume-spawn");
+        let path = home.join("config.toml");
+        fs::write(&path, "[terminal.program_resume]\nallow_root=true\n").unwrap();
+        let config = crate::config::CurrentConfig::load_from(Some(path.clone()));
+        let manager = super::SessionManager::default();
+        manager.set_program_resume_policy(config.get().program_resume.clone());
+        let request = || {
+            SessionLaunchRequest {
+                workspace_id: WorkspaceId::new(),
+                window_id: WindowId::new(),
+                cwd: None,
+                size: None,
+                command: Some(vec!["/bin/cat".into()]),
+                ai_launch: None,
+                shell_tool: None,
+                env_envelope_id: Some("saved".into()),
+                resume_program: Some(Box::new(resume(&["pi", "--session", "saved"], None))),
+            }
+            .normalize()
+        };
+        let prepare = |admitted| {
+            manager.prepare_session_launch(
+                SessionId::new(),
+                admitted,
+                &super::ResolvedShell { binary: "/bin/bash".into(), kind: ShellKind::Bash },
+                EnvLaunchContext {
+                    config: &config,
+                    restore_file: None,
+                    persistence_enabled: true,
+                    integration_enabled: true,
+                    resume_policy: &manager.program_resume_policy(),
+                },
+            )
+        };
+        assert!(prepare(request()).program_resume.current().is_some());
+        for edited in
+            [Some("[terminal.program_resume]\ntrust=[]\n"), Some("[broken"), Some(" \n"), None]
+        {
+            let admitted = request();
+            // The edit lands after admission, before the restored environment is ready.
+            if let Some(text) = edited {
+                fs::write(&path, text).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            let plain = prepare(admitted);
+            assert!(plain.program_resume.current().is_none(), "{edited:?}");
+            assert_eq!(plain.ai_provider_hint, None);
+        }
+        cleanup_temp_home(&home);
+    }
+
+    // @lat: [[test#Test Harness#Program Resume#Only a trusted command is resumed]]
+    #[test]
     fn a_resume_command_runs_only_when_policy_trusts_it() {
         let manager = super::SessionManager::default();
         let bash = super::ResolvedShell { binary: "/bin/bash".into(), kind: ShellKind::Bash };
@@ -2669,6 +2737,7 @@ mod tests {
                 persistence_enabled: false,
                 integration_enabled: false,
                 resume_policy: rules,
+                config: &crate::config::CurrentConfig::new(crate::config::ScribeConfig::default()),
             };
             manager.prepare_session_launch(SessionId::new(), request, shell, env)
         };

@@ -1071,20 +1071,23 @@ async fn a_devices_always_comes_back_with_the_device_and_is_no_other_devices() {
     );
 }
 
-/// A device's "always" lasts as long as the owner's would: a config reload
-/// pushes the policy to the session again and ends it.
+/// A config reload expires grants, including any cached copy in the burst window.
 // @lat: [[server#Sessions#Clipboard Gating#Always from a remote controller]]
 #[tokio::test]
-async fn a_config_reload_ends_a_remote_controllers_always() {
+async fn a_config_reload_ends_a_remote_controllers_always_allow() {
     let (fixture, mut program) = prompting_for_everything().await;
     let mut laptop = Controller::device(&fixture, LAPTOP).await;
     program.write_all(READ).await.unwrap();
     laptop.answers(scribe_common::protocol::ClipboardDecision::AlwaysAllow).await;
     assert_eq!(laptop.asked().await, Asked::Read);
 
-    reload_clipboard_policy(&fixture, prompt_for_everything()).await;
+    let policy = scribe_common::config::ClipboardPolicyConfig {
+        burst_window_ms: 10_000,
+        ..prompt_for_everything()
+    };
+    reload_clipboard_policy(&fixture, policy).await;
     program.write_all(READ).await.unwrap();
-    assert!(matches!(laptop.asked().await, Asked::Prompt(_)), "the reload kept the \"always\"");
+    assert!(matches!(laptop.asked().await, Asked::Prompt(_)), "the reload kept the grant");
 }
 
 /// Revoking a device's trust forgets what it answered, so that the same

@@ -61,7 +61,7 @@ use scribe_common::socket::{current_uid, handoff_socket_path, server_socket_path
 
 pub use crate::workspace_manager::HandoffWindowState;
 
-use crate::ipc_server::LiveSessionRegistry;
+use crate::ipc_server::{LiveSessionRegistry, SocketTakeover};
 use crate::workspace_manager::WorkspaceManager;
 use crate::workspace_transfer::{TransferGate, TransferLedgerEntry};
 
@@ -198,10 +198,9 @@ const HANDOFF_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// listener over the live IPC socket path just before it sends the ACK. The
 /// sender closes the socket the moment it stops waiting, before it resumes
 /// its readers, and takes an ACK that had already arrived as success
-/// ([`close_peer_unless_acknowledged`]); the receiver checks for that
-/// hang-up before it renames ([`sender_hung_up`]). A receiver that stalls
-/// past this bound therefore aborts with the old server's socket untouched
-/// instead of stranding it.
+/// ([`close_peer_unless_acknowledged`]). After refusing a late ACK it
+/// cancels any pending rename and restores the original listener, even
+/// if the receiver is stopped between publication and ACK.
 const HANDOFF_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long the listener waits before retrying an `accept` that failed for a
@@ -636,16 +635,43 @@ async fn process_handoff_peer(
     path: &PathBuf,
     sources: HandoffSources<'_>,
 ) -> bool {
-    if let Err(e) = receive_upgrade_request(&peer_fd, sources.timeouts.request) {
-        warn!("handoff upgrade request failed: {e}");
-        return false;
-    }
+    let pid = match receive_upgrade_request(&peer_fd, sources.timeouts.request) {
+        Ok(pid) => pid,
+        Err(e) => {
+            warn!("handoff upgrade request failed: {e}");
+            return false;
+        }
+    };
 
-    if !hand_off_to_peer(peer_fd, sources).await {
+    if !hand_off_with_socket(peer_fd, sources, &server_socket_path(), pid).await {
         return false;
     }
 
     cleanup_handoff_socket(path);
+    true
+}
+
+/// Preserve the original listener before the receiver can publish anything.
+/// Only the sender can undo a rename by a receiver that stalls or dies.
+pub(crate) async fn hand_off_with_socket(
+    peer_fd: OwnedFd,
+    sources: HandoffSources<'_>,
+    socket_path: &Path,
+    receiver_pid: u32,
+) -> bool {
+    let takeover = match SocketTakeover::preserve(socket_path, receiver_pid) {
+        Ok(takeover) => takeover,
+        Err(error) => {
+            warn!(%error, "cannot preserve the IPC socket for handoff");
+            return false;
+        }
+    };
+    if !hand_off_to_peer(peer_fd, sources).await {
+        // Earlier receivers staged under this fixed name.
+        drop(std::fs::remove_file(socket_path.with_added_extension("upgrade")));
+        takeover.rollback();
+        return false;
+    }
     true
 }
 
@@ -897,12 +923,12 @@ fn bounded_io<T>(
     }
 }
 
-fn receive_upgrade_request(peer_fd: &OwnedFd, timeout: Duration) -> Result<(), ScribeError> {
-    verify_peer_identity(peer_fd)?;
+fn receive_upgrade_request(peer_fd: &OwnedFd, timeout: Duration) -> Result<u32, ScribeError> {
+    let peer = verify_peer_identity(peer_fd)?;
     force_blocking_peer(peer_fd)?;
     read_upgrade_request(BoundedStep::starting_now(peer_fd.as_fd(), timeout))?;
     info!("received upgrade request from new server");
-    Ok(())
+    Ok(peer.pid.map_or(0, i32::unsigned_abs))
 }
 
 async fn prepare_handoff_payload(
@@ -974,7 +1000,7 @@ fn prepare_handoff_socket(path: &PathBuf) -> Result<(), ScribeError> {
 ///
 /// Linux: `SO_PEERCRED` via `getsockopt`.
 /// macOS: `getpeereid()` plus `LOCAL_PEERPID` via nix.
-fn verify_peer_identity(fd: &OwnedFd) -> Result<(), ScribeError> {
+fn verify_peer_identity(fd: &OwnedFd) -> Result<PeerIdentity, ScribeError> {
     let peer = get_peer_identity(fd)?;
     let expected = current_uid();
     if peer.uid != expected {
@@ -986,7 +1012,7 @@ fn verify_peer_identity(fd: &OwnedFd) -> Result<(), ScribeError> {
     verify_peer_process(&peer)?;
 
     debug!(uid = expected, pid = peer.pid, "handoff peer identity verified");
-    Ok(())
+    Ok(peer)
 }
 
 /// Linux: use `SO_PEERCRED` via nix `getsockopt`.
@@ -1381,46 +1407,13 @@ pub fn receive_handoff() -> Result<ReceivedHandoff, ScribeError> {
 
     info!(count = fds.len(), "received PTY fds via SCM_RIGHTS");
 
-    // Take over the IPC socket BEFORE acknowledging, because the ACK is what
-    // tells the old server to exit. Claiming it afterwards — once the caller
-    // has rebuilt every session — leaves the path pointing at a dead server for
-    // as long as restoration takes, which is proportional to session count. The
-    // client polls its lost connection every `SERVER_RETRY_INTERVAL` (100 ms)
-    // and cold-starts a stateless server on the first refusal, so a large
-    // enough session set made that race a guaranteed loss of the whole handoff.
-    //
-    // Failing here aborts with the ACK unsent: `wait_for_successful_handoff`
-    // loops back and the old server keeps serving every session, instead of
-    // exiting into a takeover that never completed.
-    //
-    // ponytail: bind and ACK cannot be made one atomic step, so a receiver
-    // killed between them leaves the old server alive and serving its existing
-    // connections on a path that now names this dead inode. Reaching it needs
-    // abrupt receiver death inside a two-syscall window; the alternative
-    // ordering (ACK, then rename) needs only ordinary preemption to strand the
-    // path, which is the far likelier failure. Closing it outright means
-    // teaching the old server to rebind and swap the listener inside
-    // `run_server_loop`'s select — worth doing only if this is ever observed.
-    //
-    // The old server bounds its wait for the ACK. If this process stalled past
-    // that bound it has already resumed serving and hung up, and renaming over
-    // its socket now would strand it behind a path that names a listener about
-    // to die on a failed ACK. Look first and leave the socket alone. The same
-    // two-syscall window remains between this look and the ACK.
-    if sender_hung_up(fd) {
-        return Err(ScribeError::IpcError {
-            reason: "the old server gave up on this handoff before the socket takeover; \
-                     its socket is left in place"
-                .to_owned(),
-        });
-    }
-    let (_lock, listener) = crate::ipc_server::acquire_server_socket(&server_socket_path(), true)?;
-
-    // Send ACK, telling the installer on both sides of it. From the ACK on
-    // this process is the only owner of the sessions, and the lock wait below
-    // can outlast the installer's watchdog: one that saw no commit by then
-    // would stop this process.
-    acknowledge_handoff(fd, crate::updater::post_upgrade::installer_status())?;
+    // Publish before the ACK: once the old server exits, clients must be
+    // able to queue in our backlog throughout session restoration.
+    let listener = acknowledge_handoff(
+        fd,
+        crate::updater::post_upgrade::installer_status(),
+        &server_socket_path(),
+    )?;
 
     // The old process releases its advisory lock only after observing the ACK
     // and defusing the handed-off PTYs. Keep the replacement out of its accept
@@ -1456,25 +1449,70 @@ fn send_upgrade_request(fd: RawFd) -> Result<(), ScribeError> {
     Ok(())
 }
 
-/// Send the ACK magic bytes, with the installer's status file written on both
-/// sides of the send.
-///
-/// This is the only place an ACK is sent, so no receiver can acknowledge
-/// without publishing `committing` first and `committed` after. The first is
-/// what lets the installer stop a successor that never took over without ever
-/// stopping one that did: a process it finds without the marker has not sent
-/// the ACK. An ACK that fails leaves `committing` behind and this process
-/// exits on the error, which the installer reads as a dead successor.
+/// Stage the replacement listener, publish the installer's protection
+/// marker, then publish the socket and acknowledge. After a complete ACK
+/// this process owns the sessions; no later status error may stop it.
 pub(crate) fn acknowledge_handoff(
     fd: RawFd,
     status: &crate::updater::post_upgrade::InstallerStatus,
-) -> Result<(), ScribeError> {
-    status.committing();
+    socket_path: &Path,
+) -> Result<tokio::net::UnixListener, ScribeError> {
+    // A receiver stalled while reading state must not overwrite the marker
+    // of an upgrade that has since succeeded.
+    ensure_sender_waiting(fd)?;
+    // Keep this guard through committed or rollback. An older sender may
+    // already have admitted the next receiver while we were stopped.
+    let _publication = lock_socket_publication(socket_path)?;
+    let mut takeover = SocketTakeover::preserve(socket_path, std::process::id())?;
+    let (_lock, listener) = crate::ipc_server::acquire_server_socket(socket_path, true)?;
+    ensure_sender_waiting(fd)?;
+    status.committing().map_err(|e| ScribeError::IpcError {
+        reason: format!("cannot publish the pre-ACK upgrade status: {e}"),
+    })?;
+    ensure_sender_waiting(fd)?;
+    takeover.publish()?;
+    if let Err(error) = send_ack(fd) {
+        // A predecessor from before sender-side rollback needs our help.
+        takeover.rollback();
+        return Err(error);
+    }
+    status.committed();
+    Ok(listener)
+}
+
+/// Receiver-only: the sender must still be able to roll back a stopped
+/// receiver. Never unlink the lock file; all contenders must lock one inode.
+pub(crate) fn lock_socket_publication(socket_path: &Path) -> Result<std::fs::File, ScribeError> {
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(socket_path.with_added_extension("upgrade.lock"))?;
+    file.try_lock().map_err(|error| ScribeError::IpcError {
+        reason: format!("cannot lock handoff publication: {error}"),
+    })?;
+    Ok(file)
+}
+
+fn ensure_sender_waiting(fd: RawFd) -> Result<(), ScribeError> {
+    if sender_hung_up(fd) {
+        return Err(ScribeError::IpcError {
+            reason: "the old server gave up before the socket takeover".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn send_ack(fd: RawFd) -> Result<(), ScribeError> {
     let iov = [IoSlice::new(ACK)];
-    socket::sendmsg::<()>(fd, &iov, &[], MsgFlags::empty(), None).map_err(|e| {
+    let sent = socket::sendmsg::<()>(fd, &iov, &[], MsgFlags::empty(), None).map_err(|e| {
         ScribeError::IpcError { reason: format!("handoff sendmsg (ACK) failed: {e}") }
     })?;
-    status.committed();
+    if sent != ACK.len() {
+        return Err(ScribeError::IpcError {
+            reason: format!("handoff sendmsg (ACK) sent {sent} of {} bytes", ACK.len()),
+        });
+    }
     Ok(())
 }
 

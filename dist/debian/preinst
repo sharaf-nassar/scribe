@@ -42,6 +42,22 @@ as_user() {
     fi
 }
 
+# Publish only a complete copy. A full /run can leave a partial file even
+# though cp failed, and postinst would restore it over the installed client.
+stash_client() {
+    local path="${CLIENT_STASH_DIR}/client-binary" tmp
+    [ ! -L "$CLIENT_STASH_DIR" ] || return 1
+    rm -f "$path" || return 1
+    [ -x "$CLIENT_BIN_PATH" ] || return 0
+    mkdir -p "$CLIENT_STASH_DIR" && chmod 0700 "$CLIENT_STASH_DIR" || return 1
+    tmp=$(mktemp "$path.XXXXXX") || return 1
+    if cp "$CLIENT_BIN_PATH" "$tmp" && chmod 0700 "$tmp" && mv -T "$tmp" "$path"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
 case "$1" in
     upgrade|install)
         TARGET_UID="${PRIVILEGED_USER_UID:-$(id -u)}"
@@ -77,14 +93,8 @@ case "$1" in
         # two scripts and have root install the swap for every user of the
         # machine. /run is root's, so nothing can be planted at this name.
         CLIENT_STASH_DIR="/run/${APP_SLUG}-upgrade"
-        CLIENT_STASH_PATH="${CLIENT_STASH_DIR}/client-binary"
-        rm -f "${CLIENT_STASH_PATH}" 2>/dev/null || true
         rm -f "${STATE_DIR}/upgrade-client-binary" "${STATE_DIR}/upgrade-client-stashed" 2>/dev/null || true
-        if [ -x "${CLIENT_BIN_PATH}" ] && mkdir -p "${CLIENT_STASH_DIR}" 2>/dev/null && \
-            [ ! -L "${CLIENT_STASH_DIR}" ] && chmod 0700 "${CLIENT_STASH_DIR}" 2>/dev/null; then
-            cp "${CLIENT_BIN_PATH}" "${CLIENT_STASH_PATH}" 2>/dev/null || true
-            chmod 0700 "${CLIENT_STASH_PATH}" 2>/dev/null || true
-        fi
+        stash_client 2>/dev/null || echo "Warning: could not save the previous client for Vulkan rollback." >&2
         ;;
 esac
 

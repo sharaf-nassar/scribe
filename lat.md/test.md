@@ -393,11 +393,16 @@ one that has just ended; when the link itself proves gone it is replaced.
 the code crosses the real bridge. An error that is no `Failure`, met while
 reading a screen, the session list or a project, or while opening a
 session, must end the link with a message, be reported, and redial nothing.
-Leaving a session while it is still being opened, or while text is still
-crossing the link, must leave the link free to open another and warn of
-nothing later; leaving while a redial has its link but not its list must
-dial again and watch that link's list. In Rust, a computer that ends the
-connection must be told apart from a refusal and count as a lost link.
+Leaving during an open or a send must block the next open until the old
+attachment is released, then leave the link free to open another session.
+Acknowledged input stays quiet, and unconfirmed input warns for the
+session it was sent to, including when the link closes before the reply.
+A late reply cannot change a newer session or restore a checked warning.
+Queued input and the Enter after a composed paste cannot cross into the next
+session, and competing explicit sends behind queued strokes send once.
+Leaving while a redial has its link but not its list must dial again and
+watch that link's list. In Rust, a computer that ends the connection must be
+told apart from a refusal and count as a lost link.
 
 The driver passes `--no-uninstall` to `flutter test` and `--keep-app-running`
 to `flutter drive`, because both otherwise uninstall the app when they finish
@@ -2401,7 +2406,10 @@ signal and forwards none that would be dangerous), that the list is read as
 numbers from a regular file only, the order of `cold_restart_server`'s
 steps against stubbed `systemctl`, `pkill` and `pgrep`, and the Vulkan-less upgrade guard, which must ignore a client copy left in the user's state directory or reached through a symlink and restore only from the root-owned stash: a failed probe
 restores the preinst stash, leaves a running session alive, emits a warning,
-and disables relaunch. A stubborn predecessor fixture records the real PID,
+and disables relaunch. A simulated short copy in `preinst` must leave neither
+an incomplete stash nor a previous upgrade's backup available for restore.
+A short copy during restore must leave the installed executable intact.
+A stubborn predecessor fixture records the real PID,
 start time, and executable hash, then requires the bounded retirement helper to
 escalate and remove that exact process without treating its survival as a
 successful handoff; a mismatched executable hash must remain unsignalled. The
@@ -2429,9 +2437,11 @@ then runs the Codex installer over every directory in
 the pair it must leave behind, covering a fresh directory, a trusted third-party
 hook in each config shape, both pre-consolidation layouts, each legal spelling
 of the features table, a commented header after it, the duplicate table older
-installers appended, and two inputs the installer must refuse untouched. Each
-fixture runs twice; the second run must keep both files' inode and mtime, and
-where Python has `tomllib` the result must parse, keep everything outside
+installers appended, and multiline basic and literal strings containing mock
+feature, hook and trust entries. Unsafe edits must leave both files untouched.
+The second install must keep both files' inode and mtime. On Python 3.11+ the
+harness repeats the fixtures with `tomllib` hidden from the installer; it uses
+the real parser to check that both modes produce valid TOML, keep everything outside
 `[features]` and `[hooks]`, and point every trust entry at the hook it names.
 Beads diagnostics run with a sanitized PATH,
 proving lookup finds the target user's executable `~/.local/bin/bd` without
@@ -2649,6 +2659,8 @@ The shape test fixes the text per shell, checks that zsh and fish keep the resto
 
 A replayed command runs when a trust rule names it and starts a plain shell in every other case, never the AI launch sent beside it.
 
+The first local Hello picks up a revocation made without a watcher; a remote Hello does not. A local reconnect with equivalent settings leaves the session defaults epoch unchanged: it does not run the fanout that expires clipboard grants. A replay admitted under the old policy starts a plain shell if the file is revoked, malformed, newly blank or removed by the time the environment is ready and the launch is prepared.
+
 The default policy trusts what a plain Pi reports and gives the launch a provider hint and the reported directory. An extra flag, another program, a vanished directory, a disabled policy, and a shell that cannot take data each leave no record, no provider hint, and no AI origin. A pane gets a 64-character token only where a report could later be honoured and an empty one otherwise, never the same twice. Config parsing keeps defaults for keys a table does not mention, a user list replaces the default rule, and `*` covers exactly one argument.
 
 ### Only capable clients are told
@@ -2681,7 +2693,7 @@ On the wire the state is one more named key: a session record from a sender that
 
 `just e2e-func func/program-resume.sh` drives the protocol against a real server, and the visual restore test proves the whole cold-restart loop.
 
-Both run as root in the container, so both turn `allow_root` on before the server that spawns their panes starts: the functional script restarts the server onto the file it writes, and the visual one seeds it through its `# e2e-config:` header. A spawn is held to the config the server applied, so writing the file under a running server would change nothing.
+Both run as root in the container, so both turn `allow_root` on before the server that spawns their panes starts: the functional script restarts the server onto the file it writes, and the visual one seeds it through its `# e2e-config:` header. Disk edits alone cannot grant permission. The functional test also revokes trust on disk without notifying the server and requires the previously accepted command to open a plain shell instead.
 
 `tests/e2e/bin/osc7577-report` reports a command with the pane's token the way a real program does and stays alive as its owner. The functional script requires a distinct 64-character token per pane, a verified report to reach the client with a space-bearing and an empty argument intact and the reporter's directory as `cwd`, the record to disappear after the reporter is interrupted, and a report signed with another token to change nothing. It then replays a trusted command and requires the `pi` stub to receive an argument holding `$(...)` as one untouched argument, and replays two untrusted ones and requires a plain shell with nothing run. `scribe-test session resume-program <id>` prints the command the server last reported; `session create --resume-argv <arg>` (repeatable) sends the replay.
 
@@ -3644,7 +3656,7 @@ In every script the `scribe-test` daemon is the client stand-in: `daemon stop` i
 
 `tests/e2e/func/handoff-truecolor.sh` covers the same `--upgrade` with a screen the replay decoder used to choke on. It paints 60 rows of per-cell 24-bit fg/bg — every cell forcing its own SGR run — and asserts the truecolor cell count is unchanged across the handoff, so a decode that failed and left [[server#Server#Handoff#Session Replay Encoding|restore_from_handoff]] with no legacy snapshot to fall back on shows up as a blank grid rather than passing quietly. The regression proof lives in the Rust round-trip tests, which size the fixture against the retired bound directly; this script is the end-to-end confirmation on a disposable server.
 
-`tests/e2e/func/upgrade-output-continuity.sh` upgrades under output that never goes quiet: two writers print a numbered line every 100 microseconds, one of them wrapping each line in its own DEC 2026 begin/end pair, and the new server's screen and history for each session must hold every number once, in order, with no row that is the tail of an escape sequence drawn as text. It is the end-to-end proof that the old server's readers stop before the snapshot and stop between sequences ([[server#Server#Handoff#Reader Pause]]).
+`tests/e2e/func/upgrade-output-continuity.sh` upgrades under output that never goes quiet: two writers print a numbered line every 100 microseconds, one of them wrapping each line in its own DEC 2026 begin/end pair, and the new server's screen and history for each session must hold every number once, in order, with no row that is the tail of an escape sequence drawn as text. The script records a printed line from each writer before requesting the upgrade. Each history must contain that line and continue past the old server's exit, even with logging disabled. This checks that the old server's readers stop before the snapshot and stop between sequences ([[server#Server#Handoff#Reader Pause]]).
 
 `tests/e2e/func/cold-restart.sh` covers the **server** half of cold-restart recovery: every session, its scrollback, its terminal geometry, and its background jobs survive the client going away entirely. It opens three sessions with distinct markers, resizes one to 132x50, starts a background job, then disconnects the client (`daemon stop`) while the server keeps the sessions. A fresh `daemon start` must re-attach all three; the script asserts each replayed and accepts input, the resized session still reports 132 cols, and the background job survived.
 
@@ -4357,7 +4369,7 @@ Desktop transport regressions run without a live peer. [[crates/scribe-server/sr
 
 [[crates/scribe-server/src/ipc_server/tests/remote_pty.rs]] stalls one input writer while another pane and a window-list probe advance. The tests check paste ordering, displacement, generation invalidation, cancellation and the connection limit on queued input. The overflow test for [[crates/scribe-server/src/ipc_server.rs#repair_session]] holds the terminal lock, injects a final echo before snapshot capture and checks that the stalled viewer receives the replacement followed by the echo. The healthy viewer of the same session gets only the echo.
 
-[[crates/scribe-server/src/ipc_server/tests/local_input.rs]] runs the same loop as a local window. A pane whose program never reads its input is pasted more than its PTY holds, and the same connection must still type into another pane, resize the stuck one and close it, discarding its queued input. The other tests pin the local rules: a full lane loses the excess without a disconnect, a client that hangs up is still heard without waiting on a stuck pane, and an interrupt discards the typing queued behind a blocked write only when the terminal's own modes would flush for it: in the default mode it does, keeping a queued focus report and any earlier interrupt; in raw mode or with `NOFLSH` nothing is discarded; a rebound interrupt character is the one honoured; the key after a literal-next (Ctrl+V) is not an interrupt, though the one after a quoted Ctrl+V is, and Ctrl+V quotes nothing without `IEXTEN`; and a lane that is refusing input still takes an interrupt. Two more hold a lock a lane job is in line for and require that the connection still ends when its output fails mid-request, and that admitting the next input does not wait behind a job nobody is running.
+[[crates/scribe-server/src/ipc_server/tests/local_input.rs]] runs the same loop as a local window. A pane whose program never reads its input is pasted more than its PTY holds, and the same connection must still type into another pane, resize the stuck one and close it, discarding its queued input. The other tests pin the local rules: a full lane loses the excess without a disconnect, a client that hangs up is still heard without waiting on a stuck pane, and an interrupt discards the typing queued behind a blocked write only when the terminal's own modes would flush for it: in the default mode it does, keeping a queued focus report and any earlier interrupt; in raw mode or with `NOFLSH` nothing is discarded; a rebound interrupt character is the one honoured; the key after a literal-next (Ctrl+V) is not an interrupt, though the one after a quoted Ctrl+V is, and Ctrl+V quotes nothing without `IEXTEN`; a later interrupt preserves the partner of a started Ctrl+V but discards a pair still waiting together; and a lane that is refusing input still takes an interrupt. Two more hold a lock a lane job is in line for and require that the connection still ends when its output fails mid-request, and that admitting the next input does not wait behind a job nobody is running.
 
 [[crates/scribe-server/src/ipc_server/tests/reader_replies.rs]] holds a session's PTY writer the way a parked paste does, has the program ask for device attributes and keep printing, and requires that the later output still reaches the window and that the answer is delivered once the writer is free. Three more park a reader that owes an answer: it acknowledges without waiting on the program and without keeping a place in line for the PTY writer, writes nothing while parked, delivers the answer after a failed handoff and never after a committed one, a reader the handoff gave up on queues its answer without writing it, and one given up on in the middle of its settle, with the clock frozen to hold it there, does not write an answer the PTY would take at that instant. The queue's own tests in [[crates/scribe-server/src/ipc_server/pty_replies.rs]] cover ordering, the drop of the newest answers when full, an OSC 52 answer emptied by a control change while it queued, and a held answer of either kind giving up the PTY writer and being decided again on the retry.
 
@@ -4463,7 +4475,7 @@ Phase 3 minimizes both windows so nothing of Scribe's is active, then names the 
 
 `tests/e2e/visual/remote-window-clipboard.sh` proves a program's copy lands on the clipboard of the machine the person typing is at. `just e2e-visual-remote-window-clipboard` runs it.
 
-The rig is a real second desktop ([[tests/e2e/visual/remote-desktop-common.bash]]): another `scribe-client` with a home and an X display of its own, so its clipboard, windows and keyboard are its own. It dials the owning machine's LAN listener over the synthetic LAN the entrypoint seeds, goes through mutual TLS and is approved in the owning machine's prompt, and creates the window. The owning machine's client then opens that window by itself, from a real `WindowList`. The one thing the second desktop borrows is its device identity, which it asks "its own" local server for, and in one container that is the same server.
+The rig is a real second desktop (`tests/e2e/visual/remote-desktop-common.bash`): another `scribe-client` with a home and an X display of its own, so its clipboard, windows and keyboard are its own. It dials the owning machine's LAN listener over the synthetic LAN the entrypoint seeds, goes through mutual TLS and is approved in the owning machine's prompt, and creates the window. The owning machine's client then opens that window by itself, from a real `WindowList`. The one thing the second desktop borrows is its device identity, which it asks "its own" local server for, and in one container that is the same server.
 
 Phase 1 types an OSC 52 `printf` at the remote desktop: its clipboard gets the text, the owning machine's keeps what was seeded, and the wire tap, which records the owning machine's client only, holds no `ClipboardBridgeWrite` or prompt. Phase 2 clicks and types in the owning machine's view and requires the reverse, with exactly one recorded frame. Phase 3 goes back. Before the change to [[server#Sessions#Clipboard Gating#Who a request goes to]] phase 1 failed with the copy on the owning machine's clipboard.
 
@@ -5487,9 +5499,11 @@ Unit coverage for the socket takeover an upgrade receiver performs against the s
 
 ### Upgrade takeover replaces a live socket
 
-Upgrade mode clears stale staging, replaces a live socket without a singleton lock, leaves no staging file, and routes new connections only to the successor via [[crates/scribe-server/src/ipc_server.rs#acquire_server_socket]].
+Upgrade mode clears stale staging, stages without a singleton lock via [[crates/scribe-server/src/ipc_server.rs#acquire_server_socket]], then atomically publishes the new listener. New connections reach only the successor and no staging socket remains.
 
-The test proves the takeover mechanism, not the absence of a gap: the rename is atomic by construction, so no observer inside one process can catch the path missing. What it locks in is that the receiver never has to unbind the old server first, which is what made the old `remove_file` + `bind` pair look acceptable.
+The sender timeout test in [[crates/scribe-server/src/handoff_tests.rs]] stops a peer after publication and before the ACK. The original listener must accept a fresh connection and its PTY reader resume before the peer is released. A late ACK must fail and late cleanup must leave the next successful publication alone.
+
+With a legacy sender, the receiver still has its rollback link when another listener replaces it. Its late rollback must leave the newer listener accepting connections. A separate test forces the sender’s rollback rename to fail, clears the obstruction, and verifies the receiver can still restore the original listener.
 
 ### Environment identity survives handoff
 
@@ -5659,11 +5673,13 @@ An [[crates/scribe-server/src/updater/post_upgrade.rs#InstallerStatus]] on a scr
 
 [[crates/scribe-server/src/handoff.rs#acknowledge_handoff]] over a socket pair: a peer that reads the ACK and then the status file finds `committing` or `committed`, never nothing, and the file reads `committed` once the call returns.
 
-This is the pin for the half of the installer contract that lives in Rust. Without it, deleting the commit record made `postinst` fall back to the log grep and nothing failed.
+Making the status destination a directory forces the marker rename to fail. The sender must see EOF without a single ACK byte, and the original listener must still accept new connections.
+
+A competing receiver is refused while the publication lock is held. Once the lock is released, a receiver whose sender has disconnected must still leave the newer PID’s `committed` marker and listener intact.
 
 ### A failed ACK never reads as committed
 
-With the peer gone the ACK fails, the file stays at `committing`, and a later readiness report writes nothing: nothing may retire an old server that never received an ACK.
+With the receiver’s write half shut down the final peek succeeds, but the ACK fails after publication. The original listener accepts a new connection without sender help, and even a later readiness report leaves `committing` in place.
 
 ### A status update leaves nothing but the status file
 
@@ -5671,7 +5687,7 @@ A leftover from a previous upgrade is replaced, the temp file is renamed away, a
 
 ### An unwritable runtime dir is an error, not a panic
 
-The write returns the I/O error so the caller can log it and carry on: the status only informs the installer and must never fail the handoff it describes.
+The write returns the I/O error. The receiver must abort on a failed `committing` write; only the status updates after the ACK are best-effort.
 
 ## GPUI OSC 52 Clipboard Bridge
 
@@ -6836,7 +6852,7 @@ A client given a load error starts on its fail-closed settings, says so once, an
 
 Paste confirmation and the clipboard focus gate are on, both clipboard modes deny, every Smart Selection rule is kept with no action, and appearance and keybindings are the defaults. The recorded reason is the error's first line with nothing the file quoted. A missing file is not a failure and keeps the permissive defaults. A further failed reload changes no setting, updates the recorded reason to the current error and is announced; a failed reload of a good config keeps that config, is not a fallback, and is announced each time it happens.
 
-A reload treats a file that exists with nothing in it as one it could not read (a missing file and a directory are not that), keeps the config in force with its strict settings, and marks the plan as rejected.
+A real directory watcher signals removal. A clock-driven reload keeps paste confirmation enabled through truncation, whitespace, and removal, notifies the server at the first observation, and applies defaults only at the second look. A newer save supersedes the timer. A dangling link at the deadline keeps strict settings; at startup it selects the fallback. A watcher frame received on fallback also keeps the server fail-closed through a truncation followed by invalid TOML. Whitespace alone, including a nonbreaking space, settles to defaults in both processes.
 
 ### Config live reload
 

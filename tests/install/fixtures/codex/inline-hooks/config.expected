@@ -1,6 +1,13 @@
 model = "gpt-5"
 
 [features]
+notes = '''
+Don't interpret these examples (backslashes are literal: \).
+[features]
+hooks = true
+[tui]
+hooks = false
+Two final apostrophes.'''''
 hooks = true  # I turned this on myself
 
 # Say something when a turn ends.

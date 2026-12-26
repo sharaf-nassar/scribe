@@ -168,8 +168,8 @@ impl InstallerStatus {
     /// the process without having stopped the owner of the sessions. A failed
     /// ACK after the marker ends in this process exiting, which the installer
     /// reads as a dead successor.
-    pub fn committing(&self) {
-        self.publish(UpgradePhase::Committing);
+    pub fn committing(&self) -> std::io::Result<()> {
+        write_upgrade_status(&self.runtime_dir, UpgradePhase::Committing, self.pid)
     }
 
     /// Publishes that this process acknowledged the handoff and owns its
@@ -192,8 +192,8 @@ impl InstallerStatus {
         }
     }
 
-    /// Best-effort: the status only informs the installer, so failing to
-    /// write it must never fail the handoff it describes.
+    /// After the ACK we own the sessions and must keep serving even if the
+    /// installer can only see the earlier `committing` marker.
     fn publish(&self, phase: UpgradePhase) {
         if let Err(error) = write_upgrade_status(&self.runtime_dir, phase, self.pid) {
             tracing::warn!(%error, phase = phase.word(), "could not publish the upgrade status file");
@@ -370,7 +370,7 @@ mod tests {
             "a server that acknowledged no handoff says nothing"
         );
 
-        status.committing();
+        status.committing().unwrap();
         assert_eq!(dir.status(), "committing 4242\n", "before the ACK: do not signal me");
         status.committed();
         assert_eq!(dir.status(), "committed 4242\n", "after the ACK: the old server may go");
@@ -379,12 +379,14 @@ mod tests {
     }
 
     // @lat: [[test#Test Harness#Post-upgrade announcement#An ACK is never on the wire without its marker]]
-    #[test]
-    fn an_ack_is_never_on_the_wire_without_its_marker() {
+    #[tokio::test]
+    async fn an_ack_is_never_on_the_wire_without_its_marker() {
         use std::io::Read as _;
         use std::os::fd::AsRawFd as _;
 
         let dir = RuntimeDir::new("ack");
+        let path = dir.0.join("server.sock");
+        let _old = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let status = InstallerStatus::new(dir.0.clone(), 4242);
         let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
         let status_path = dir.0.join(UPGRADE_STATUS_FILE);
@@ -395,7 +397,8 @@ mod tests {
             theirs.read_exact(&mut ack).unwrap();
             (ack, std::fs::read_to_string(status_path).unwrap_or_default())
         });
-        crate::handoff::acknowledge_handoff(ours.as_raw_fd(), &status).unwrap();
+        let successor =
+            crate::handoff::acknowledge_handoff(ours.as_raw_fd(), &status, &path).unwrap();
         let (ack, seen_with_ack) = old_server.join().unwrap();
 
         assert_eq!(&ack, b"ACK");
@@ -404,19 +407,82 @@ mod tests {
             "the ACK was readable while the status file said {seen_with_ack:?}"
         );
         assert_eq!(dir.status(), "committed 4242\n", "the commit is recorded once the ACK is sent");
+        let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        successor.into_std().unwrap().accept().unwrap();
+    }
+
+    // @lat: [[test#Test Harness#Post-upgrade announcement#An ACK is never on the wire without its marker]]
+    #[tokio::test]
+    async fn an_unpublishable_marker_aborts_before_socket_takeover_or_ack() {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
+
+        let dir = RuntimeDir::new("fail");
+        let path = dir.0.join("server.sock");
+        let old = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let status = InstallerStatus::new(dir.0.clone(), 4242);
+        std::fs::create_dir(dir.0.join(UPGRADE_STATUS_FILE)).unwrap();
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+
+        let error =
+            crate::handoff::acknowledge_handoff(ours.as_raw_fd(), &status, &path).unwrap_err();
+        assert!(error.to_string().contains("pre-ACK"));
+        drop(ours);
+        assert_eq!(theirs.read(&mut [0; 3]).unwrap(), 0, "no ACK without a marker");
+        let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        old.set_nonblocking(true).unwrap();
+        old.accept().unwrap();
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 3, "only the lock also remains");
+    }
+
+    // @lat: [[test#Test Harness#Post-upgrade announcement#An ACK is never on the wire without its marker]]
+    #[tokio::test]
+    async fn a_competing_or_late_receiver_cannot_replace_the_installers_marker() {
+        use std::os::fd::AsRawFd as _;
+
+        let dir = RuntimeDir::new("late");
+        let path = dir.0.join("server.sock");
+        let current = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let publication = crate::handoff::lock_socket_publication(&path).unwrap();
+        write_upgrade_status(&dir.0, UpgradePhase::Committed, 42).unwrap();
+        let late = InstallerStatus::new(dir.0.clone(), 7);
+        let (ours, sender) = std::os::unix::net::UnixStream::pair().unwrap();
+
+        let error =
+            crate::handoff::acknowledge_handoff(ours.as_raw_fd(), &late, &path).unwrap_err();
+        assert!(error.to_string().contains("lock handoff publication"));
+        assert_eq!(dir.status(), "committed 42\n");
+
+        drop(sender);
+        drop(publication);
+        let disconnected =
+            crate::handoff::acknowledge_handoff(ours.as_raw_fd(), &late, &path).unwrap_err();
+        assert!(disconnected.to_string().contains("old server gave up"));
+        assert_eq!(dir.status(), "committed 42\n");
+        let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        current.set_nonblocking(true).unwrap();
+        current.accept().unwrap();
     }
 
     // @lat: [[test#Test Harness#Post-upgrade announcement#A failed ACK never reads as committed]]
-    #[test]
-    fn a_failed_ack_never_reads_as_committed() {
+    #[tokio::test]
+    async fn a_failed_ack_never_reads_as_committed() {
         use std::os::fd::AsRawFd as _;
 
         let dir = RuntimeDir::new("no-ack");
+        let path = dir.0.join("server.sock");
+        let old = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let status = InstallerStatus::new(dir.0.clone(), 4242);
-        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-        drop(theirs);
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Leave the sender visible to the final peek, but fail the actual ACK.
+        ours.shutdown(std::net::Shutdown::Write).unwrap();
 
-        assert!(crate::handoff::acknowledge_handoff(ours.as_raw_fd(), &status).is_err());
+        let error =
+            crate::handoff::acknowledge_handoff(ours.as_raw_fd(), &status, &path).unwrap_err();
+        assert!(error.to_string().contains("sendmsg (ACK)"));
+        let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        old.set_nonblocking(true).unwrap();
+        old.accept().unwrap();
         assert_eq!(
             dir.status(),
             "committing 4242\n",
@@ -455,7 +521,7 @@ mod tests {
 
         assert!(
             write_upgrade_status(&dir.0.join("gone"), UpgradePhase::Ready, 7).is_err(),
-            "the caller logs this and carries on with the handoff"
+            "the caller must be able to distinguish a failed write"
         );
     }
 }

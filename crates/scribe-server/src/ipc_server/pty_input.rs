@@ -15,9 +15,9 @@
 //!    permit and the session's input authority at the generation the input
 //!    was admitted under. Input that waited through a control change is
 //!    dropped whole.
-//!    A key or a paste then marks its sender as the one driving the session,
-//!    before the bytes go out: the program may copy the moment it reads them,
-//!    and that copy is the sender's (`clipboard_target`). A focus report is
+//!    A key or paste marks its sender as driving when the PTY accepts the first
+//!    byte. Clipboard routing takes the same lock, so an immediate copy goes to
+//!    the sender and a write still waiting changes nothing. A focus report is
 //!    not typing and marks nobody, and neither is the pointer passing over a
 //!    window whose program tracks all motion ([`is_pointer_motion`]).
 //! 4. **Commit.** Once a byte is out, the rest is written by a task of its
@@ -221,15 +221,19 @@ async fn transact<P>(
     let typing = !focus && !moving;
     // Ask again even after EAGAIN. The permit is held only for the
     // nonblocking poll, never while waiting for the PTY to become writable.
-    let started = std::future::poll_fn(|cx| {
+    let started = std::future::poll_fn(|cx| -> Poll<io::Result<Option<usize>>> {
         let Some(_held) = ready!(permit(cx)) else { return Poll::Ready(Ok(None)) };
         if !crate::session_control::permits_legacy_at(&handles.authority, handles.generation) {
             return Poll::Ready(Ok(None));
         }
-        if typing {
-            super::lock_sinks(&handles.sinks).note_typed(&handles.sender);
+        let sinks = typing.then(|| super::lock_sinks(&handles.sinks));
+        let written = ready!(std::pin::Pin::new(&mut *writer).poll_write(cx, first))?;
+        if written > 0
+            && let Some(mut sinks) = sinks
+        {
+            sinks.note_typed(&handles.sender);
         }
-        std::pin::Pin::new(&mut *writer).poll_write(cx, first).map_ok(Some)
+        Poll::Ready(Ok(Some(written)))
     })
     .await?;
     let Some(written) = started else { return Ok(()) };

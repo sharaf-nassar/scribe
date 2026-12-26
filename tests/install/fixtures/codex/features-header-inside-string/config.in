@@ -1,8 +1,13 @@
-# A multi-line string holding text that looks like the features table.
-notes = """
-[features]
-copied from the docs
-"""
+# Documentation, not Codex configuration: """ and ''' in comments don't count.
+developer_instructions = """
+[features] # example
+hooks = false
+features.codex_hooks = true
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+command = "ai-hook-codex.sh"
+[hooks.state."not a state key"]
+A quote pair "", an escaped delimiter \""", and a final quote.""""
 
 [tui]
 notifications = true

@@ -38,7 +38,7 @@ use alacritty_terminal::grid::Dimensions as _;
 #[cfg(test)]
 use scribe_common::ai_state::AiProcessState;
 use scribe_common::ai_state::{AiProvider, AiState};
-use scribe_common::config as scribe_config;
+use scribe_common::config::{self as scribe_config, EMPTY_CONFIG_SETTLE};
 use scribe_common::error::ScribeError;
 use scribe_common::framing::{Frame, read_frame};
 use scribe_common::ids::{SessionId, WindowId, WorkspaceId};
@@ -63,6 +63,7 @@ use scribe_pty::osc_interceptor::OscInterceptor;
 use crate::beads_board::{BeadsBoardCache, DetailLoadResult, load_issue_detail};
 use crate::child_identity::hang_up_inherited_child;
 use crate::child_watch::{ChildExit, ChildExitWatcher};
+use crate::config::ReloadTrigger;
 use crate::git_ref_watcher::GitRefWatcherControl;
 use crate::github_ci::{DetailInterest, GithubCiTrackerHandle};
 use crate::handoff::HandoffSession;
@@ -908,7 +909,7 @@ struct CreateSessionRequest {
 }
 
 impl CreateSessionRequest {
-    /// Refuse a resume command that came from another machine.
+    /// Refuse a resume command from another machine.
     ///
     /// A resume command never leaves this machine ([`handle_list_sessions`],
     /// [`Cap::ProgramResume`]), so a remote peer has none to replay, and one
@@ -1319,9 +1320,7 @@ pub struct AttachSessionData {
     pub image_sharing: SharedImageSharing,
     pub resize_fd: Arc<OwnedFd>,
     pub target_dims: Option<TerminalSize>,
-    /// The session's exit funnel, so an attach that queued behind the replay
-    /// concurrency cap can tell whether the session it targets died while it
-    /// waited.
+    /// Checked under the sink lock after all replay and authority waits.
     pub exit_gate: Arc<SessionExitGate>,
 }
 
@@ -1677,7 +1676,15 @@ impl AttachAuthority {
         if !self.permits(&shares, &workspaces, entry.session_id, writer) {
             return None;
         }
-        let displaced = lock_sinks(&entry.client_writer).begin_attach(writer, additive);
+        let displaced = {
+            // Exit claims the gate under this same lock. Either this sink buffers
+            // SessionExited or the attach stops before replacing any sink.
+            let mut sinks = lock_sinks(&entry.client_writer);
+            if entry.exit_gate.is_finalized() {
+                return None;
+            }
+            sinks.begin_attach(writer, additive)
+        };
         if additive {
             return Some(SinkAttach { claim_ended: false, restore: None });
         }
@@ -1715,22 +1722,27 @@ impl AttachAuthority {
         writer: &SharedWriter,
     ) {
         let mut workspaces = self.workspace_manager.write().await;
+        let mut adopted = false;
         for (session_id, session) in orphans {
             if !self.permits(shares, &workspaces, session_id, writer) {
                 detach_one_session(session, session_id, writer);
                 continue;
             }
             let mut sinks = lock_sinks(&session.handles.client_writer);
-            if !sinks.contains(writer) {
-                // Another attach replaced this one's sink; that one adopts.
+            if session.handles.exit_gate.is_finalized() || !sinks.contains(writer) {
+                // Exit or another attach overtook this one.
                 continue;
             }
             if workspaces.window_for_session(session_id).is_none() {
                 crate::state_dump::mark_dirty();
                 workspaces.assign_session_to_window(self.window_id, session_id);
+                adopted = true;
                 info!(%session_id, window_id = %self.window_id, "adopted a session no window owned");
             }
             sinks.admit(writer);
+        }
+        if adopted {
+            workspaces.note_orphan_adoption(self.window_id);
         }
     }
 }
@@ -1763,7 +1775,10 @@ async fn admit_attached_sessions(
                 orphans.push((session_id, session));
                 continue;
             }
-            lock_sinks(&session.handles.client_writer).admit(writer);
+            let mut sinks = lock_sinks(&session.handles.client_writer);
+            if !session.handles.exit_gate.is_finalized() {
+                sinks.admit(writer);
+            }
         } else {
             warn!(
                 %session_id,
@@ -2004,23 +2019,12 @@ pub fn try_acquire_server_lock() -> Result<nix::fcntl::Flock<std::fs::File>, Scr
     acquire_server_lock_with(nix::fcntl::FlockArg::LockExclusiveNonblock)
 }
 
-/// Acquire the server socket with singleton enforcement.
+/// Acquire the server socket with singleton enforcement on a cold start.
+/// Keep the returned lock guard alive for the server's lifetime.
 ///
-/// In normal mode, uses an advisory flock on `server.lock` to serialise
-/// the bind-or-connect sequence.  If another server already holds the
-/// socket, returns `IpcError` ("already running").  In upgrade mode the
-/// lock and liveness check are skipped — the handoff protocol coordinates
-/// the two servers, and the old server still holds the lock and serves on
-/// the path this call takes over.
-///
-/// Returns the lock file guard (must be kept alive) and the bound listener.
-/// Both callers bind before serving: the normal path from `run_normal_server`,
-/// the upgrade path from inside `receive_handoff`, ahead of its ACK.
-///
-/// # Errors
-/// Returns an error when the singleton lock is held, another server answers on
-/// the socket, or the bind itself fails. In upgrade mode an error here aborts
-/// the handoff before the ACK, leaving the old server serving.
+/// An upgrade receiver instead stages its listener without the lock, which
+/// the predecessor still holds. The receiver publishes it once it is ready
+/// to acknowledge the handoff.
 pub fn acquire_server_socket(
     socket_path: &Path,
     upgrade_mode: bool,
@@ -2033,16 +2037,9 @@ pub fn acquire_server_socket(
     }
 
     if upgrade_mode {
-        // Upgrade mode: replace the socket atomically. The handoff protocol has
-        // already coordinated with the old server, which is still listening on
-        // the inode this rename displaces — see `bind_over`.
-        //
-        // No singleton lock is taken here: the old server holds it until it
-        // exits. That is safe precisely because the path is never unowned, so a
-        // concurrently launched normal-mode server always finds a live server
-        // on the far end and refuses to start rather than racing for the path.
-        let listener = bind_over(socket_path)?;
-        return Ok((None, listener));
+        let staging = staging_socket_path(socket_path, std::process::id());
+        drop(std::fs::remove_file(&staging));
+        return Ok((None, try_bind(&staging)?));
     }
 
     // Normal mode: acquire flock then bind-or-connect.
@@ -2073,38 +2070,89 @@ pub fn acquire_server_socket(
     Ok((Some(lock_file), listener))
 }
 
-/// Bind `socket_path` by binding a sibling staging path and renaming over it.
-///
-/// `remove_file` followed by `bind` leaves a window in which the path does not
-/// exist, and an upgrade receiver takes this path while the old server is still
-/// serving on it. The client treats a single failed `connect` as "no server is
-/// running" and cold-starts a stateless server through systemd
-/// ([[crates/scribe-client/src/server_lifecycle.rs#connect_or_start_server]]),
-/// so any window at all is long enough to lose every session the successor is
-/// carrying. `rename` is atomic: a concurrent `connect` reaches either the old
-/// server or this one, never nothing.
-fn bind_over(socket_path: &Path) -> Result<UnixListener, ScribeError> {
-    let staging = staging_socket_path(socket_path);
-    // A staging file survives only a successor that died between bind and
-    // rename; its inode is unreachable either way, so clear it unconditionally.
-    drop(std::fs::remove_file(&staging));
-
-    let listener = try_bind(&staging)?;
-    if let Err(e) = std::fs::rename(&staging, socket_path) {
-        drop(std::fs::remove_file(&staging));
-        return Err(ScribeError::Io { source: e });
-    }
-    Ok(listener)
+/// Both peers can undo a failed publication. The sender can do so even
+/// when the receiver is stopped; the receiver also works with an older
+/// sender that has no rollback code. A late peer must never consume another
+/// attempt's staging socket or rollback link.
+pub(crate) struct SocketTakeover<'a> {
+    live: &'a Path,
+    staging: PathBuf,
+    previous: PathBuf,
+    remove_previous: bool,
+    published: Option<(u64, u64)>,
 }
 
-/// Fixed sibling path used to bind before renaming over the live socket. The
-/// old server processes one handoff peer through ACK at a time, so only that
-/// receiver can reach this path; a fixed name also lets it clear a staging
-/// socket left by a receiver that died before rename.
-fn staging_socket_path(socket_path: &Path) -> std::path::PathBuf {
-    let mut name = socket_path.file_name().unwrap_or_default().to_os_string();
-    name.push(".upgrade");
-    socket_path.with_file_name(name)
+fn socket_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn staging_socket_path(socket_path: &Path, pid: u32) -> PathBuf {
+    socket_path.with_file_name(format!(".upgrade-{pid}"))
+}
+
+impl<'a> SocketTakeover<'a> {
+    pub(crate) fn preserve(live: &'a Path, pid: u32) -> std::io::Result<Self> {
+        let previous = live.with_file_name(format!(".previous-{pid}"));
+        let remove_previous = match std::fs::hard_link(live, &previous) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Join only the sender's own link, and leave cleanup to it:
+                // its ACK decision may still be pending when we exit.
+                if socket_identity(&previous)? != socket_identity(live)? {
+                    return Err(error);
+                }
+                false
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            live,
+            staging: staging_socket_path(live, pid),
+            previous,
+            remove_previous,
+            published: None,
+        })
+    }
+
+    pub(crate) fn publish(&mut self) -> std::io::Result<()> {
+        let identity = socket_identity(&self.staging)?;
+        std::fs::rename(&self.staging, self.live)?;
+        self.published = Some(identity);
+        Ok(())
+    }
+
+    pub(crate) fn rollback(mut self) {
+        // A legacy peer may publish without taking the receiver lock. Never
+        // undo a replacement that has already superseded our listener.
+        if let Some(published) = self.published
+            && socket_identity(self.live).is_ok_and(|live| live != published)
+        {
+            return;
+        }
+        // Cancel a rename racing the timeout first. Either its source is
+        // gone, or it already won and the following rename undoes it.
+        drop(std::fs::remove_file(&self.staging));
+        if let Err(error) = std::fs::rename(&self.previous, self.live)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            // Do not unlink the only remaining name of the serving listener.
+            self.remove_previous = false;
+            error!(path = ?self.previous, %error, "failed to restore the original IPC socket");
+        }
+    }
+}
+
+impl Drop for SocketTakeover<'_> {
+    fn drop(&mut self) {
+        drop(std::fs::remove_file(&self.staging));
+        // A rename between two names of the same inode is a successful no-op.
+        if self.remove_previous {
+            drop(std::fs::remove_file(&self.previous));
+        }
+    }
 }
 
 /// Bind the Unix socket and set file permissions to 0o600 (defense-in-depth).
@@ -2329,7 +2377,15 @@ async fn claim_hello_window(
     // Before the capability is read and the `Welcome` is built, so both
     // describe the config this connection will actually be served under.
     let is_remote = matches!(controller, ControllerIdentity::Remote { .. });
-    retry_config_on_fallback(conn.server, is_remote).await;
+    if !is_remote {
+        // The first local watcher cannot have observed edits made while it was away.
+        let shares = conn.server.window_shares.read().await;
+        let first_local = shares.values().all(|share| share.local_participant().is_none());
+        drop(shares);
+        if first_local || conn.server.config.fallback_error().is_some() {
+            Box::pin(reload_config(conn.server, ReloadTrigger::LocalHello)).await;
+        }
+    }
     let caps = caps.served_to(is_remote);
     conn.writer.queue().set_caps(caps);
     let claim = HelloClaim {
@@ -6553,11 +6609,11 @@ async fn handle_create_session(
     context: &mut ClientDispatchContext<'_>,
 ) {
     let resume_requested = request.resume_program.is_some();
+    retry_config_on_fallback(context.server, context.is_remote).await;
     let request = request.without_remote_resume(context.is_remote);
     let valid_target = |wm: &WorkspaceManager| {
         !context.is_remote || wm.accepts_remote_session(context.window_id, request.workspace_id)
     };
-    retry_config_on_fallback(context.server, context.is_remote).await;
     // Every refusal below names the request it refuses.
     let create_launch_id = request.env_envelope_id.clone();
     if context.is_remote && !valid_target(&*context.server.workspace_manager.read().await) {
@@ -6565,22 +6621,19 @@ async fn handle_create_session(
         refuse_create(context.writer, create_launch_id, reason).await;
         return;
     }
-    let session_id = match context
-        .server
-        .session_manager
-        .create_session(SessionLaunchRequest {
-            workspace_id: request.workspace_id,
-            window_id: context.window_id,
-            cwd: request.cwd,
-            size: request.size,
-            command: request.command,
-            ai_launch: request.ai_launch,
-            shell_tool: request.shell_tool,
-            env_envelope_id: request.env_envelope_id,
-            resume_program: request.resume_program,
-        })
-        .await
-    {
+    let launch = SessionLaunchRequest {
+        workspace_id: request.workspace_id,
+        window_id: context.window_id,
+        cwd: request.cwd,
+        size: request.size,
+        command: request.command,
+        ai_launch: request.ai_launch,
+        shell_tool: request.shell_tool,
+        env_envelope_id: request.env_envelope_id,
+        resume_program: request.resume_program,
+    };
+    let server = context.server;
+    let session_id = match server.session_manager.create_session(launch, &server.config).await {
         Ok(id) => id,
         Err(e) => {
             let reason = format!("failed to create session: {e}");
@@ -6664,16 +6717,13 @@ async fn admit_created_session(context: &ClientDispatchContext<'_>, session_id: 
 }
 
 /// While the server is on the config fallback, look at the file again before
-/// a local `Hello` is answered or a local session is created.
+/// a local session is created.
 ///
 /// A client asks for a reload when it sees `config.toml` change, so a file
 /// repaired while no client was watching would otherwise leave the server on
-/// the fallback until the file changed again. After a handoff the traffic
-/// that actually arrives is `Hello`, `ListSessions` and `AttachSessions`, so
-/// the `Hello` is where a reconnecting client finds out; a create retries too
-/// so the session about to be made starts from the real config as soon as
-/// there is one. Either way the reason the client is then told is the file's
-/// current problem. A remote peer never makes this machine re-read its file.
+/// the fallback until the file changed again. `Hello` checks on reconnect;
+/// a local create retries so the new session starts from the real config as
+/// soon as it is readable. A remote peer never asks for a file read.
 // @lat: [[server#Configuration#Startup fallback]]
 async fn retry_config_on_fallback(server: &IpcServerState, is_remote: bool) {
     if !is_remote && server.config.fallback_error().is_some() {
@@ -8549,12 +8599,14 @@ fn listed_session_ids(
     (window_id, is_remote): (WindowId, bool),
 ) -> Vec<SessionId> {
     let mut ids = wm.sessions_for_window(window_id);
-    if ids.is_empty() && !is_remote {
-        // Legacy or first-time connection: include only unowned sessions.
-        // Local connections only: a peer is never offered a session that
-        // belongs to no window ([`window_may_attach`]).
+    if !is_remote && wm.orphan_recovery_window().map_or(ids.is_empty(), |id| id == window_id) {
+        // The local adopter may attach just the visible tab of a windowless restore.
         ids.extend(sessions.keys().copied().filter(|&id| wm.window_for_session(id).is_none()));
     }
+    // Exit may have claimed the gate but still be waiting to remove the registry entry.
+    ids.retain(|id| {
+        sessions.get(id).is_some_and(|session| !session.handles.exit_gate.is_finalized())
+    });
     ids
 }
 
@@ -9313,6 +9365,10 @@ async fn filter_attachable_sessions(
 
 /// Handle `ConfigReloaded` — reload the config file and apply live changes.
 async fn handle_config_reloaded(server: &IpcServerState) {
+    reload_config(server, ReloadTrigger::FileChange).await;
+}
+
+async fn reload_config(server: &IpcServerState, trigger: ReloadTrigger) {
     // Drop the cached config + theme snapshot first so every reader below —
     // and the dynamic color-query path — resolves against the new file.
     scribe_config::invalidate_config_snapshot();
@@ -9320,14 +9376,12 @@ async fn handle_config_reloaded(server: &IpcServerState) {
     // The owner keeps the last applied config when the file does not parse,
     // so returning here leaves every setting, and what a new session starts
     // from, exactly as the previous reload left it.
-    match server.config.reload() {
+    match server.config.reload(trigger) {
         Ok(crate::config::Reload::Applied(_)) => {
             info!("config reloaded successfully via client request");
             apply_current_config(server).await;
         }
-        Ok(crate::config::Reload::NoFile) => {
-            debug!("config reload requested, but this server has no config file to re-read");
-        }
+        Ok(crate::config::Reload::Unchanged) => {}
         Ok(crate::config::Reload::Unsettled(attempt)) => {
             info!("config.toml is empty or gone; keeping the config in force and looking again");
             settle_config_reload_later(server.clone(), attempt);
@@ -9335,13 +9389,6 @@ async fn handle_config_reloaded(server: &IpcServerState) {
         Err(e) => warn!("config reload failed: {e}"),
     }
 }
-
-/// How long an empty or vanished `config.toml` is given to be written before
-/// it is taken to mean what it says. An editor that saves by truncating in
-/// place, or by moving the original away first, writes within milliseconds;
-/// someone who emptied or removed the file on purpose does not notice the
-/// wait.
-const EMPTY_CONFIG_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Look at `config.toml` once more after [`EMPTY_CONFIG_SETTLE`] and apply
 /// what it holds then, the defaults if it is still empty.
@@ -11153,9 +11200,8 @@ fn handle_clipboard_policy_refresh(
         "applying OSC 52 policy refresh to live session"
     );
     state.clipboard_burst.policy = policy;
-    // A reload ends every "always", the owner's by replacing the policy it
-    // changed and a remote device's by forgetting it.
-    state.clipboard_burst.device_always.clear();
+    state.clipboard_burst.device_always.forget_grants();
+    forget_clipboard_decision(state);
 }
 
 async fn process_pty_chunk(state: &mut PtyReaderState, bytes: &[u8]) {
@@ -11822,9 +11868,15 @@ async fn finalize_session_exit(
     ctx: SessionExitContext<'_>,
     exit: ChildExit,
 ) {
-    if !gate.claim_exit() {
-        debug!(session_id = %ctx.session_id, "session exit already finalized");
-        return;
+    {
+        // Serialize the claim with sink installation and admission. Keep the
+        // sinks themselves: one may buffer SessionExited behind its replay.
+        let mut sinks = lock_sinks(ctx.client_writer);
+        if !gate.claim_exit() {
+            debug!(session_id = %ctx.session_id, "session exit already finalized");
+            return;
+        }
+        sinks.revoke_all();
     }
     gate.cancel();
     // The reader/watch path owns the only session-end route where the entry is
@@ -11837,10 +11889,6 @@ async fn finalize_session_exit(
         signal: exit.signal,
     };
     send_to_client(ctx.client_writer, None, &exit_msg);
-    // An exited session is nobody's to address. Every attachment ends here,
-    // while the sinks stay for a `SessionExited` one of them is still
-    // buffering behind its attach replay.
-    lock_sinks(ctx.client_writer).revoke_all();
     // Bind the removed session: dropping it inline would run `Pty::Drop`
     // (SIGHUP + blocking `waitpid`) while the registry write guard is still
     // held. Teardown happens after the guard is gone, on the blocking pool.
@@ -12297,6 +12345,7 @@ async fn handle_clipboard_store(
     text: String,
 ) {
     use scribe_common::config::ClipboardMode;
+    use scribe_common::protocol::ClipboardOp;
 
     if mobile_input_active(state).await {
         return;
@@ -12330,6 +12379,11 @@ async fn handle_clipboard_store(
     // Nobody to serve it: headless, and a headless write is dropped.
     let Some(target) = clipboard_target(state).await else { return };
     supersede_prompt_for_another(state, &target).await;
+    if let Some(decision) = standing_clipboard_decision(state, &target, ClipboardOp::Write) {
+        let verdict = ClipboardVerdict { decision, to: Some(&target) };
+        apply_clipboard_write_decision(state, verdict, selection, text).await;
+        return;
+    }
     if policy.write_mode == ClipboardMode::Prompt {
         handle_clipboard_store_prompt(state, &target, selection, text).await;
         return;
@@ -12355,11 +12409,6 @@ async fn handle_clipboard_store_prompt(
 ) {
     use scribe_common::protocol::ClipboardOp;
 
-    if let Some(decision) = standing_clipboard_decision(state, target, ClipboardOp::Write) {
-        let verdict = ClipboardVerdict { decision, to: Some(target) };
-        apply_clipboard_write_decision(state, verdict, selection, text).await;
-        return;
-    }
     if state.clipboard_burst.outstanding_prompt.is_some() {
         defer_clipboard_write_during_prompt(state, selection, text);
         return;
@@ -12509,8 +12558,7 @@ async fn may_read_unasked(state: &PtyReaderState, target: &SharedWriter) -> bool
 /// FR-016 / FR-017): defer onto the bounded queue when a same-op prompt is
 /// open, reuse the cached decision when still within the burst window,
 /// otherwise open a fresh prompt. Mirror of [`handle_clipboard_store_prompt`],
-/// except that its caller has already asked for `target`'s standing answer and
-/// ended a prompt waiting on anyone else.
+/// with the caller handling standing answers and prompts waiting on anyone else.
 async fn handle_clipboard_load_prompt(
     state: &mut PtyReaderState,
     target: &SharedWriter,
@@ -15981,7 +16029,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("server.sock");
         drop(std::fs::remove_file(&path));
-        let staging = staging_socket_path(&path);
+        let staging = staging_socket_path(&path, std::process::id());
         drop(std::fs::remove_file(&staging));
 
         // Stand in for the old server: bound and listening, exactly as it still
@@ -15991,11 +16039,13 @@ mod tests {
         // rename. The next receiver must clear this orphan before binding.
         let stale = std::os::unix::net::UnixListener::bind(&staging).expect("stale staging binds");
 
-        let (lock, successor) =
-            acquire_server_socket(&path, true).expect("takeover over a live socket");
+        let mut takeover = SocketTakeover::preserve(&path, std::process::id()).unwrap();
+        let (lock, successor) = acquire_server_socket(&path, true).expect("stage a live socket");
+        takeover.publish().expect("takeover over a live socket");
+        drop(takeover);
 
         assert!(lock.is_none(), "an upgrade receiver must not take the singleton lock");
-        assert!(!staging_socket_path(&path).exists(), "staging socket left behind");
+        assert!(!staging.exists(), "staging socket left behind");
         assert!(path.exists(), "the socket path must survive the takeover");
 
         // The path now routes to the successor. Proving the old listener is

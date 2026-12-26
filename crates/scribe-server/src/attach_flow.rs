@@ -166,13 +166,13 @@ async fn attach_prepared_entries(
 /// would keep accumulating frames it must eventually shed, and a shed backlog
 /// costs a full resync replay — the cap would feed the work it exists to bound.
 /// Waiting first is free instead, because the snapshot taken after the wait
-/// already contains everything emitted during it — with the one exception the
-/// exit-gate check below covers.
+/// already contains everything emitted during it except `SessionExited`.
 ///
 /// The wait is also long enough for the connection to lose the window, or the
 /// window the session, after the request was authorized. So the sink goes in
 /// through [`AttachAuthority::begin_sink_attach`], which asks again and
-/// installs nothing for a connection that may no longer attach.
+/// installs nothing for a connection that may no longer attach or a session
+/// that has already exited.
 ///
 /// Returns whether the session's sink was installed and released. The
 /// connection is attached once its handler admits the batch
@@ -189,15 +189,6 @@ async fn attach_one_session(
         warn!(session_id = %entry.session_id, "replay build admission closed; attach abandoned");
         return false;
     };
-    // The wait above is the one place an attach can sit while its target dies.
-    // `finalize_session_exit` claims this gate, then fans `SessionExited` out
-    // with a `None` commit — a frame no replay snapshot reproduces — and then
-    // drops the registry entry. Attaching afterwards would hand the client a
-    // pane it can never retire, so a claimed gate ends the attach instead.
-    if entry.exit_gate.is_finalized() {
-        info!(session_id = %entry.session_id, "session exited while attach queued; not attaching");
-        return false;
-    }
     let Some(began) = authority.begin_sink_attach(entry, writer, additive).await else {
         info!(
             session_id = %entry.session_id,
@@ -602,8 +593,8 @@ mod tests {
         assert_eq!(attached, HashSet::from([session_id]));
     }
 
-    /// Queueing behind the cap is the one window in which an attach's target can
-    /// exit under it. `SessionExited` fans out with a `None` commit, so no
+    /// An attach's target can exit while it queues behind the cap.
+    /// `SessionExited` fans out with a `None` commit, so no
     /// replay snapshot reproduces it; attaching anyway would install a sink on
     /// a dead session and leave the client a pane it can never retire.
     #[tokio::test]
