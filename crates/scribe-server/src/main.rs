@@ -492,6 +492,9 @@ async fn run_server_loop(
     // snapshot everything else at startup was built from, as the reload
     // transition's value does.
     env_store.seed_last_enabled(cfg.env_persistence.enabled);
+    if config.fallback_error().is_some() {
+        env_store.note_fallback_start();
+    }
 
     // Sweep env envelopes no window snapshot still names. Spawned rather than
     // awaited: it walks the state tree and talks to the OS keystore, and a slow

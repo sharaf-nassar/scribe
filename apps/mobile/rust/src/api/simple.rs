@@ -1135,6 +1135,8 @@ impl RemoteSession {
         operation: impl std::future::Future<Output = Result<T, ClientError>>,
     ) -> Result<T, Failure> {
         let mut cancellation = self.cancellation()?;
+        // An answer that is already here stands, whatever closes after it: a
+        // write reported as closed would look unsent.
         let result = tokio::select! {
             biased;
             _ = cancellation.changed() => Err(ClientError::Closed),
@@ -1142,7 +1144,6 @@ impl RemoteSession {
         };
         if *cancellation.borrow() {
             self.observer.lock().await.disconnect();
-            return Err(Failure::from(ClientError::Closed));
         }
         result.map_err(Failure::from)
     }
@@ -1608,6 +1609,19 @@ mod tests {
             assert_eq!(error.input_uncertain, sent);
         };
         tokio::join!(phone, host);
+    }
+
+    // @lat: [[test#Test Harness#Mobile Session Observer]]
+    #[tokio::test]
+    async fn an_answer_that_beat_the_close_is_not_reported_as_closed() {
+        let remote = RemoteSession::over(crate::demo::connect().await.unwrap());
+        let written = remote.request(async {
+            remote.close();
+            Ok("written")
+        });
+        assert_eq!(written.await.ok(), Some("written"));
+        let later = remote.request(async { Ok(()) }).await.unwrap_err();
+        assert_eq!(later.code, FailureCode::Closed);
     }
 
     #[test]

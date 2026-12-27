@@ -888,17 +888,21 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       // Typed text is one line without tabs; anything else is a paste.
       if (text.contains(RegExp(r'[\t\n\r]'))) {
         final generation = _generation;
-        await _sendInput(() => remote.sendPaste(text: text));
+        await _sendInput(() => remote.sendPaste(text: text), composed: true);
         if (submit && generation == _generation) {
           await _sendInput(
             () => remote.sendKey(
               key: TerminalKey.enter,
               held: const Held(shift: false, alt: false, control: false),
             ),
+            composed: true,
           );
         }
       } else {
-        await _sendInput(() => remote.sendText(text: text, submit: submit));
+        await _sendInput(
+          () => remote.sendText(text: text, submit: submit),
+          composed: true,
+        );
       }
       return null;
     }, sendsInput: true);
@@ -907,18 +911,24 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   Future<bool> sendPaste(String text) async {
     if (!_types(control)) return false;
     return _operate((remote) async {
-      await _sendInput(() => remote.sendPaste(text: text));
+      await _sendInput(() => remote.sendPaste(text: text), composed: true);
       return null;
     }, sendsInput: true);
   }
 
-  Future<void> _sendInput(Future<void> Function() send) async {
+  /// [composed] text is reported unsent when its link closes under it, and is
+  /// still there to send again.
+  Future<void> _sendInput(
+    Future<void> Function() send, {
+    bool composed = false,
+  }) async {
     final request = Object();
     _pendingInput[request] = selected!;
     bool? inputUncertain;
     try {
       await send();
-      inputUncertain = false;
+      // Confirmed too late: a second copy would be a second delivery.
+      inputUncertain = composed && _interruptedInput.containsKey(request);
     } on Failure catch (failure) {
       inputUncertain = failure.inputUncertain;
       rethrow;

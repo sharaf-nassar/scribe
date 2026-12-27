@@ -43,6 +43,9 @@ pub struct SessionChrome {
     /// Stable local launch/environment-envelope identity, from `SessionList`
     /// or from the `SessionCreated` that names the create it answers.
     pub launch_id: Option<String>,
+    /// `launch_id` is the oldest unanswered create's, because the answer named
+    /// none. After a refusal that named none either it can be the wrong one.
+    pub is_launch_guessed: bool,
     /// Launch-only tool identity retained for warm restore reconstruction.
     pub shell_tool: Option<ShellTool>,
     /// The server's word on the command that brings the pane's program back.
@@ -164,14 +167,25 @@ impl ChromeMetadata {
     /// (`SessionCreated.create_launch_id`), ahead of the `SessionList` that
     /// would report the same id later.
     pub fn set_launch_id(&mut self, session_id: SessionId, launch_id: String) {
-        self.sessions.entry(session_id).or_default().launch_id = Some(launch_id);
+        let session = self.sessions.entry(session_id).or_default();
+        session.launch_id = Some(launch_id);
+        session.is_launch_guessed = false;
     }
 
-    /// The session the server reported for `launch_id`, if it has.
+    /// Record the launch a session answers by arrival order alone.
+    pub fn guess_launch_id(&mut self, session_id: SessionId, launch_id: String) {
+        let session = self.sessions.entry(session_id).or_default();
+        session.launch_id = Some(launch_id);
+        session.is_launch_guessed = true;
+    }
+
+    /// The session the server itself reported for `launch_id`, if it has. A
+    /// guess does not count: the caller closes the session.
     #[must_use]
     pub fn session_for_launch(&self, launch_id: &str) -> Option<SessionId> {
         self.sessions.iter().find_map(|(session_id, session)| {
-            (session.launch_id.as_deref() == Some(launch_id)).then_some(*session_id)
+            (!session.is_launch_guessed && session.launch_id.as_deref() == Some(launch_id))
+                .then_some(*session_id)
         })
     }
 
@@ -231,6 +245,7 @@ impl ChromeMetadata {
             let entry = self.sessions.entry(info.session_id).or_default();
             if let Some(launch_id) = info.launch_id.clone() {
                 entry.launch_id = Some(launch_id);
+                entry.is_launch_guessed = false;
             }
             entry.shell_tool = info.shell_tool;
             entry.resume_program = ResumeWord::Said(info.resume_program.clone());

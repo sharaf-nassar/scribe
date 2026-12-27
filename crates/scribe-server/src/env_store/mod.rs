@@ -88,6 +88,9 @@ pub struct EnvStoreState {
     inner: Mutex<EnvStoreInner>,
     status_tx: broadcast::Sender<(SessionId, EnvStatusState)>,
     last_enabled: AtomicBool,
+    /// The server started on the fail-closed fallback, where `last_enabled` is
+    /// not what the user's file said last: a disable may have gone unseen.
+    started_on_fallback: AtomicBool,
     /// Excludes persist tasks and replacement scheduler creation during a disable sweep.
     persistence: RwLock<()>,
     /// Disables the queued or running sweep still answers for. It goes round
@@ -261,6 +264,7 @@ impl EnvStoreState {
             inner: Mutex::default(),
             status_tx,
             last_enabled: AtomicBool::new(false),
+            started_on_fallback: AtomicBool::new(false),
             persistence: RwLock::default(),
             unswept_disables: AtomicU64::new(0),
             envelopes,
@@ -593,6 +597,17 @@ impl EnvStoreState {
     /// baseline for the transition compare.
     pub fn seed_last_enabled(&self, enabled: bool) {
         self.last_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// The seed comes from the startup fallback and not from the user's file.
+    pub fn note_fallback_start(&self) {
+        self.started_on_fallback.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the config being applied is the first one the user's file has
+    /// stated since a start on the fallback. Asked once per such config.
+    pub(crate) fn take_fallback_start(&self) -> bool {
+        self.started_on_fallback.swap(false, Ordering::Relaxed)
     }
 
     /// Atomically swap the cached `enabled` value and return the previous

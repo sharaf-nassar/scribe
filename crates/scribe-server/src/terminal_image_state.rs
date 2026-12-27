@@ -2711,11 +2711,16 @@ impl SessionTerminal {
     /// spell `q=`, `i=` or `p=` inherits what its transfer's first chunk set —
     /// the same adoption a completed boundary performs through
     /// [`scribe_pty::graphics_framing::KittyCommand::adopt_transfer_controls`].
+    /// A command that names another image is no chunk of that transfer, and is
+    /// answered as what it says itself.
     fn reply_address(&self, command: &KittyCommand) -> ReplyAddress {
         let own = ReplyAddress::of(command);
         let Some(first) = self.pending_kitty_decode.as_ref().map(|pending| pending.controls) else {
             return own;
         };
+        if own.image_id.is_some() && own.image_id != first.image_id {
+            return own;
+        }
         ReplyAddress {
             image_id: own.image_id.or(first.image_id),
             placement_id: own.placement_id.or(first.placement_id),
@@ -4888,6 +4893,20 @@ mod policy_gate_tests {
             assert_eq!(replies(&images.process_bytes(bad.as_bytes()).unwrap()), [reply]);
             assert!(!images.holds_image_resources());
             assert_eq!(replies(&images.process_bytes(KITTY).unwrap()), ["\x1b_Gi=7;OK\x1b\\"]);
+        }
+    }
+
+    /// A well-formed command for another image ends the transfer too. Its reply
+    /// takes nothing from the transfer it is not part of.
+    #[test]
+    fn a_command_for_another_image_is_answered_as_its_own() {
+        for opening in ["i=7,p=3", "i=7,p=3,q=2", "p=3,q=2"] {
+            let mut images = PtyTerminalImageState::new(private_policy());
+            let opening = format!("\x1b_Ga=T,f=24,s=2,v=1,{opening},m=1;AQID\x1b\\");
+            drop(images.process_bytes(opening.as_bytes()).unwrap());
+            let other = images.process_bytes(b"\x1b_Ga=T,f=24,s=1,v=1,i=8;BAUG\x1b\\").unwrap();
+            assert_eq!(replies(&other), ["\x1b_Gi=8;EINVAL\x1b\\"], "{opening:?}");
+            assert!(!images.holds_image_resources());
         }
     }
 

@@ -54,6 +54,13 @@ def check_repair(home, prefix):
     install("codex", home, prefix, path, config)
     assert disabled in config.read_text()
 
+    # Codex can record a decision without a hash, which proves no older layout.
+    config.write_text("".join(
+        line for line in config.read_text().splitlines(keepends=True) if "trusted_hash" not in line
+    ))
+    install("codex", home, prefix, path, config)
+    assert disabled in config.read_text()
+
     # A user can add another handler alongside an already-trusted adapter.
     hooks = json.loads(path.read_text())
     hooks["hooks"]["Stop"][0]["hooks"].append(USER)

@@ -866,7 +866,10 @@ failure. A terminated payload that exceeds 4,096 bytes keeps its header in
 the existing bounded prefix, so a named transfer can be answered `ENOSPC`
 without buffering the excess. A rejected command retires the pending transfer
 immediately, as a valid one that cannot continue it does. Unless it names
-another image, it is answered with the opening `i`, `p`, and `q`. A string that
+another image, it is answered with the opening `i`, `p`, and `q`. If it does,
+[[crates/scribe-server/src/terminal_image_state.rs#SessionTerminal#reply_address]]
+answers with its own and takes nothing from the transfer it ended
+(`a_command_for_another_image_is_answered_as_its_own`). A string that
 never framed to its terminator names nothing and is therefore not answered.
 That includes a string another escape sequence interrupted, even after its
 payload overflowed: when a program is killed inside an image, the `ESC \` that

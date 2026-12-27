@@ -1507,10 +1507,17 @@ struct PendingCreates {
 }
 
 impl PendingCreates {
-    fn is_cancelled(&self, launch_id: &str) -> bool {
+    /// Whether a session this window asked for, and still wants, may be on its
+    /// way. An error that names no request may have refused any that was
+    /// unanswered then, so none of those is waited for.
+    fn is_awaited(&self) -> bool {
         self.requests
             .iter()
-            .any(|request| request.waiter == Waiter::Closed && request.launch_id == launch_id)
+            .any(|request| !request.is_cancelled && request.standing != Standing::Doubtful)
+    }
+
+    fn is_cancelled(&self, launch_id: &str) -> bool {
+        self.requests.iter().any(|request| request.is_cancelled && request.launch_id == launch_id)
     }
 }
 
@@ -1523,21 +1530,36 @@ struct PendingRequest {
     create: PendingCreate,
     /// Typed launch intent, recorded before the request leaves this client.
     ai_origin: bool,
-    /// Written on a connection that has ended; see
-    /// [`IpcSink::mark_earlier_creates`].
-    earlier: bool,
-    waiter: Waiter,
+    /// The user closed the pane or tab it was made for; see
+    /// [`IpcSink::cancel_create`].
+    is_cancelled: bool,
+    standing: Standing,
 }
 
-/// What became of the pane or tab one unanswered create was made for.
+/// What this client can say of the answer to one unanswered create, cancelled
+/// or not: the unnamed answer that claims a cancelled one may be the next one's.
 #[derive(Debug, PartialEq, Eq)]
-enum Waiter {
+enum Standing {
     Open,
-    /// Still there, but an error that names no request has arrived since and
-    /// may have refused this one.
+    /// An error that names no request has arrived since it was sent, and may
+    /// have refused it.
     Doubtful,
-    /// The user closed it; see [`IpcSink::cancel_create`].
-    Closed,
+    /// Written on a connection that has ended; see
+    /// [`IpcSink::mark_earlier_creates`].
+    Earlier,
+}
+
+/// The launch ids of the creates still in the outbound queue. No server has
+/// seen these, so nothing received so far can be about one of them.
+fn unsent_creates(state: &OutboundState) -> HashSet<&str> {
+    state
+        .frames
+        .iter()
+        .filter_map(|message| match message {
+            ClientMessage::CreateSession { env_envelope_id, .. } => env_envelope_id.as_deref(),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Remove the oldest request that carried `launch_id`.
@@ -1842,8 +1864,8 @@ impl IpcSink {
             launch_id: launch.launch_id.clone(),
             create: pending_create,
             ai_origin: launch.ai_launch.is_some() || launch.shell_tool == Some(ShellTool::Pi),
-            earlier: false,
-            waiter: Waiter::Open,
+            is_cancelled: false,
+            standing: Standing::Open,
         });
         let result = self.enqueue(ClientMessage::CreateSession {
             workspace_id: launch.workspace_id,
@@ -1882,11 +1904,12 @@ impl IpcSink {
         let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
         let request = pending.requests.pop_front()?;
         // If it was refused after all, this answer was the next one's.
-        if request.waiter == Waiter::Doubtful
+        if request.standing == Standing::Doubtful
             && let Some(next) = pending.requests.front_mut()
-            && next.waiter == Waiter::Open
+            && next.standing == Standing::Open
+            && !unsent_creates(&lock_outbound(&self.tx.shared)).contains(next.launch_id.as_str())
         {
-            next.waiter = Waiter::Doubtful;
+            next.standing = Standing::Doubtful;
         }
         Some((request.create, (!pending.origin_uncertain).then_some(request.ai_origin)))
     }
@@ -1897,12 +1920,13 @@ impl IpcSink {
         pending.requests.front().map(|request| request.launch_id.clone())
     }
 
-    /// Whether a session this window asked for, and still wants, may be on its
-    /// way. An error that names no request may have refused any that was
-    /// unanswered then, so none of those is waited for.
-    pub fn awaits_create(&self) -> bool {
+    /// Run `close` unless a session this window asked for may be on its way.
+    ///
+    /// No create is admitted and no answer claimed until `close` returns, so a
+    /// `CloseWindow` it queues never ends up behind a create it did not see.
+    pub fn unless_awaiting_create<R>(&self, close: impl FnOnce() -> R) -> Option<R> {
         let pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
-        pending.requests.iter().any(|request| request.waiter == Waiter::Open)
+        (!pending.is_awaited()).then(close)
     }
 
     /// Claim the unanswered create that carried `launch_id`, wherever it sits.
@@ -1933,7 +1957,7 @@ impl IpcSink {
     pub fn cancel_create(&self, launch_id: &str) -> Option<PendingCreate> {
         let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
         let request = pending.requests.iter_mut().find(|request| request.launch_id == launch_id)?;
-        request.waiter = Waiter::Closed;
+        request.is_cancelled = true;
         let left = match request.create {
             PendingCreate::Tab(_) => PendingCreate::Tab(None),
             PendingCreate::Pane(_) => PendingCreate::Pane(None),
@@ -1983,8 +2007,14 @@ impl IpcSink {
     pub fn invalidate_pending_create_origin(&self) {
         let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
         pending.origin_uncertain = true;
-        let open = pending.requests.iter_mut().filter(|request| request.waiter == Waiter::Open);
-        open.for_each(|request| request.waiter = Waiter::Doubtful);
+        // Locked in the order create admission takes them.
+        let state = lock_outbound(&self.tx.shared);
+        let unsent = unsent_creates(&state);
+        for request in &mut pending.requests {
+            if request.standing == Standing::Open && !unsent.contains(request.launch_id.as_str()) {
+                request.standing = Standing::Doubtful;
+            }
+        }
     }
 
     /// A new connection is about to say Hello: mark every unanswered create
@@ -1998,21 +2028,15 @@ impl IpcSink {
         // Locked in the order create admission takes them.
         let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
         let state = lock_outbound(&self.tx.shared);
-        let queued: HashSet<&str> = state
-            .frames
-            .iter()
-            .filter_map(|message| match message {
-                ClientMessage::CreateSession { env_envelope_id, .. } => env_envelope_id.as_deref(),
-                _ => None,
-            })
-            .collect();
+        let unsent = unsent_creates(&state);
         for request in &mut pending.requests {
-            request.earlier = !queued.contains(request.launch_id.as_str());
             // The first list settles the earlier ones, and no server has seen
             // the others.
-            if request.waiter == Waiter::Doubtful {
-                request.waiter = Waiter::Open;
-            }
+            request.standing = if unsent.contains(request.launch_id.as_str()) {
+                Standing::Open
+            } else {
+                Standing::Earlier
+            };
         }
         pending.origin_uncertain = false;
     }
@@ -2021,7 +2045,8 @@ impl IpcSink {
     /// claim or refuse each by name once the server has listed its sessions.
     pub fn earlier_creates(&self) -> Vec<String> {
         let pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
-        let earlier = pending.requests.iter().filter(|request| request.earlier);
+        let earlier =
+            pending.requests.iter().filter(|request| request.standing == Standing::Earlier);
         earlier.map(|request| request.launch_id.clone()).collect()
     }
 

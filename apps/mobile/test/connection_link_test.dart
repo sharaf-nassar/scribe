@@ -803,6 +803,39 @@ void main() {
     link.dispose();
   });
 
+  // @lat: [[test#Test Harness#Mobile Session Observer]]
+  testWidgets('composed text confirmed after its link closed still warns, '
+      'and a typed key does not', (tester) async {
+    for (final composed in [true, false]) {
+      final remote = FakeRemote(
+        rows: sampleSessions,
+        screen: _screen('ready', control: controllingState),
+      );
+      final host = FakeHost()..answers.add(remote);
+      final link = await _opened(host);
+
+      remote.held = Completer<void>();
+      Future<bool>? sending;
+      if (composed) {
+        sending = link.sendText('make deploy', submit: true);
+      } else {
+        link.type('x');
+      }
+      await tester.pump();
+      link.didChangeAppLifecycleState(AppLifecycleState.paused);
+      expect(link.deliveryWarning, contains(sampleSessions.first.title));
+      remote.held!.complete();
+      await tester.pump();
+      // The sheet is told it was not sent and keeps the text.
+      if (composed) expect(await sending, isFalse);
+      expect(remote.sent, hasLength(1));
+      expect(link.deliveryWarning, composed ? isNotNull : isNull);
+      link.acknowledgeDelivery();
+      expect(link.deliveryWarning, isNull);
+      link.dispose();
+    }
+  });
+
   testWidgets('access the computer ended is dialled again only by the user, '
       'wherever the app learns of it', (tester) async {
     for (final request in ['frame', 'sessions', 'project', 'sendText']) {

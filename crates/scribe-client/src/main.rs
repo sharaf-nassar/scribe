@@ -1040,10 +1040,15 @@ struct Shared {
     /// opens it. At most one is outstanding — the server parks the rest behind
     /// the same prompt id.
     agent_prompt: Arc<Mutex<AgentPromptSlot>>,
-    /// The window's last shell has ended; see [`close_emptied_window`]. Never
+    /// The window's last shell has ended and none has started since; see
+    /// [`close_emptied_window`]. Only the reader writes it. Never
     /// set for a window whose first shell did not start, which stays open to
     /// show why.
     emptied: Arc<AtomicBool>,
+    /// The shells this window showed were gone from the first list of a new
+    /// connection, as after a server crash, and none has started since. Their
+    /// saved layout is kept; see [`TerminalView::flush_snapshot_now`].
+    shells_lost: Arc<AtomicBool>,
     /// Feature-013 tailnet state. The IPC reader folds the peer-list,
     /// environment, dial-outcome, displacement and severance answers into it and
     /// queues inbound automation actions here; the view renders the displaced
@@ -7947,7 +7952,8 @@ impl TerminalView {
     ///
     /// A window with nothing replayable in it is *removed* from the store
     /// instead: leaving a blank entry in the index would have the next cold
-    /// start claim it and replay an empty window forever.
+    /// start claim it and replay an empty window forever. Unless a crashed
+    /// server took its shells: the last layout is then what brings them back.
     fn flush_snapshot_now(&mut self, cx: &mut Context<Self>) {
         self.restore.layout_dirty_since = None;
         let Some(window_id) = self.restore.window_id.filter(|_| !self.restore.cleared) else {
@@ -7970,7 +7976,9 @@ impl TerminalView {
         let wait =
             if self.process_shutdown_finished { IndexWait::Patient } else { IndexWait::Brief };
         if !snapshot.is_replayable() {
-            self.forget_restore_entry(window_id, wait);
+            if !self.shared.shells_lost.load(Ordering::Acquire) {
+                self.forget_restore_entry(window_id, wait);
+            }
             return;
         }
         // The per-window file is written before the index entry, so a failed
@@ -8747,7 +8755,9 @@ impl TerminalView {
     /// Only this decision, recorded by launch id, ever closes a session that
     /// has no pane. The reader acts on it when the answer names the launch
     /// ([`close_cancelled_create`]). An answer it has already taken, which no
-    /// reconcile pass has placed yet, is closed here.
+    /// reconcile pass has placed yet, is closed here. One that named nothing
+    /// may be another request's, so its session is left for the pass to turn
+    /// into a tab ([`Self::place_answers`]).
     fn cancel_creates(&mut self, launches: impl IntoIterator<Item = String>) {
         for launch_id in launches {
             if let Some(create) = self.sink.cancel_create(&launch_id) {
@@ -17704,6 +17714,7 @@ fn prepare_window_backend(
         clipboard: Arc::new(Mutex::new(ClipboardBridge::default())),
         agent_prompt: Arc::new(Mutex::new(AgentPromptSlot::default())),
         emptied: Arc::default(),
+        shells_lost: Arc::default(),
         remote: Arc::new(Mutex::new(RemoteChrome::new())),
         beads_boards: Arc::new(Mutex::new(BeadsBoards::default())),
         beads_panels: Arc::new(Mutex::new(BeadsPanels::default())),
@@ -17722,6 +17733,7 @@ fn prepare_window_backend(
         claim,
         join_intent,
         fan_out,
+        reclaiming: false,
     };
 
     PreparedWindowBackend { shared, sink, ipc }
@@ -18826,6 +18838,9 @@ struct IpcThread {
     /// the same list while those windows' own processes are reconnecting too,
     /// and reopening one would race its real client for the claim.
     fan_out: bool,
+    /// The dial now running was made to take a displaced window back and has
+    /// not reached its handshake; see [`redial_for_reclaim`].
+    reclaiming: bool,
 }
 
 impl IpcThread {
@@ -18898,8 +18913,6 @@ async fn supervise_connection(mut ctx: IpcThread) {
     const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
-    // Whether the dial now running was made to take a displaced window back.
-    let mut reclaiming = false;
     let Some(in_rx) = ctx.in_rx.take() else {
         tracing::error!("IPC inbound receiver was already consumed");
         log_window_status(&ctx.shared.generation, "IPC inbound receiver unavailable");
@@ -18917,8 +18930,7 @@ async fn supervise_connection(mut ctx: IpcThread) {
     }
     loop {
         let result = run_local_connection(&mut ctx).await;
-        let reclaim = || redial_for_reclaim(&ctx.shared.reclaim, &mut reclaiming);
-        let step = local_step(&result, reclaim);
+        let step = local_step(&result, || redial_for_reclaim(&mut ctx));
         // A killed window's backend is done: its sessions are destroyed and its
         // window is gone from the workspace manager, so a redial would claim
         // (see [`IpcThread::window_claim`]) a window id the server no longer
@@ -18996,16 +19008,18 @@ fn local_step(result: &Result<LinkEnd, String>, reclaim: impl FnOnce() -> bool) 
 /// Whether the stream that just ended was dropped to take a displaced
 /// window back, and so is owed one dial at once on any transport.
 ///
-/// `reclaiming` remembers that the dial was made. If it never reached its
-/// handshake the request is still set when it ends: it is dropped then, and
-/// that outage is handled like any other.
-fn redial_for_reclaim(reclaim: &AtomicBool, reclaiming: &mut bool) -> bool {
-    if reclaim.load(Ordering::Acquire) && !std::mem::replace(reclaiming, true) {
+/// [`IpcThread::reclaiming`] remembers that the dial was made, until its
+/// handshake spends the request. If the dial never got that far the request is
+/// still set when it ends: it is dropped then, and that outage is handled like
+/// any other.
+fn redial_for_reclaim(ctx: &mut IpcThread) -> bool {
+    let is_asked = ctx.shared.reclaim.load(Ordering::Acquire);
+    if is_asked && !std::mem::replace(&mut ctx.reclaiming, true) {
         tracing::info!("redialling to take the window back");
         return true;
     }
-    if std::mem::take(reclaiming) {
-        reclaim.store(false, Ordering::Release);
+    if std::mem::take(&mut ctx.reclaiming) {
+        ctx.shared.reclaim.store(false, Ordering::Release);
     }
     false
 }
@@ -19233,6 +19247,7 @@ where
     // A reclaim is this one handshake's to make; a later redial claims the
     // window back plainly and never displaces whoever holds it by then.
     let reclaim = ctx.shared.reclaim.swap(false, Ordering::AcqRel);
+    ctx.reclaiming = false;
     let (claim_window, takeover) = (
         if reclaim { ctx.window_claim().or(claim_window) } else { claim_window },
         takeover || reclaim,
@@ -20271,20 +20286,28 @@ fn request_permanent_window_close(lifecycle: &Mutex<WindowLifecycle>, sink: &Ipc
 
 /// Close a window whose last shell has ended, unless a shell it asked for is
 /// still on its way: the server would end that one with the window. Runs again
-/// when such a create is refused or cancelled.
+/// when such a create is refused or cancelled. Reports whether it closes.
+///
+/// The creates are asked first, and none is admitted or claimed until the
+/// window's close is queued. The reader clears `emptied` before it claims an
+/// answered create, so a view that finds none waiting also finds that the
+/// window is no longer empty, though the strip does not list the shell yet.
 // @lat: [[client#Client#Dialogs#Close Dialog#A shell on its way keeps the window]]
-fn close_emptied_window(shared: &Shared, sink: &IpcSink) {
-    let is_empty = shared.emptied.load(Ordering::Acquire)
-        && shared.tabs.lock().is_ok_and(|tabs| tabs.is_empty());
-    if !is_empty || sink.awaits_create() {
-        return;
+fn close_emptied_window(shared: &Shared, sink: &IpcSink) -> bool {
+    let is_closing = sink.unless_awaiting_create(|| {
+        let is_empty = shared.emptied.load(Ordering::Acquire)
+            && shared.tabs.lock().is_ok_and(|tabs| tabs.is_empty());
+        if is_empty && shared.remote_target.is_none() {
+            request_permanent_window_close(&shared.lifecycle, sink);
+        } else if is_empty && let Ok(mut lifecycle) = shared.lifecycle.lock() {
+            lifecycle.on_quit_requested();
+        }
+        is_empty
+    });
+    if is_closing == Some(true) {
+        shared.generation.bump();
     }
-    if shared.remote_target.is_none() {
-        request_permanent_window_close(&shared.lifecycle, sink);
-    } else if let Ok(mut lifecycle) = shared.lifecycle.lock() {
-        lifecycle.on_quit_requested();
-    }
-    shared.generation.bump();
+    is_closing == Some(true)
 }
 
 /// Apply `mutate` to the shared feature-014 LAN chrome and request a repaint.
@@ -21801,6 +21824,12 @@ fn on_session_list(
         }
         metadata.seed_from_session_list(sessions, workspaces);
     });
+    if !sessions.is_empty() {
+        ctx.shared.emptied.store(false, Ordering::Release);
+        ctx.shared.shells_lost.store(false, Ordering::Release);
+    } else if first_on_connection && ctx.shared.tabs.lock().is_ok_and(|tabs| !tabs.is_empty()) {
+        ctx.shared.shells_lost.store(true, Ordering::Release);
+    }
     if first_on_connection {
         settle_earlier_creates(ctx, sessions)?;
         seed_ai_chrome_from_session_list(ctx, sessions);
@@ -21809,7 +21838,10 @@ fn on_session_list(
     let attached = ctx.shared.focus.current();
     sync_tab_strip(ctx, sessions, attached)?;
     // Only now does the strip have the shells that started before a redial.
-    close_emptied_window(&ctx.shared, &ctx.sink);
+    // A window that closes must not ask for a first shell on its way out.
+    if close_emptied_window(&ctx.shared, &ctx.sink) {
+        return Ok(());
+    }
     request_initial_session(ctx, sessions.len(), first_on_connection)
 }
 
@@ -23237,17 +23269,19 @@ fn open_created_tab(
     let answers_oldest = create_launch_id.is_none()
         && !ctx.shared.names_answers()
         && ctx.shared.tabs.lock().is_ok_and(|tabs| tabs.workspace_of(session_id).is_none());
-    let launch = create_launch_id
-        .map(str::to_owned)
-        .or_else(|| answers_oldest.then(|| ctx.sink.oldest_create()).flatten());
+    let guessed = if answers_oldest { ctx.sink.oldest_create() } else { None };
+    // Ahead of the claim below; see [`close_emptied_window`].
+    let was_emptied = ctx.shared.emptied.swap(false, Ordering::AcqRel);
     // The tab's label tracks the OSC 0/2 title once one arrives, so the shell a
     // pane actually runs is recorded separately — that, not the label, is what a
     // dropped file path has to be quoted for. The launch is what picks the
     // session's pane and its launch binding.
     update_chrome_metadata(ctx, |metadata| {
         metadata.set_shell_name(session_id, shell_name.clone());
-        if let Some(launch) = launch {
-            metadata.set_launch_id(session_id, launch);
+        if let Some(launch) = create_launch_id {
+            metadata.set_launch_id(session_id, launch.to_owned());
+        } else if let Some(launch) = guessed {
+            metadata.guess_launch_id(session_id, launch);
         }
     });
     let pending = match create_launch_id {
@@ -23256,7 +23290,11 @@ fn open_created_tab(
         Some(launch_id) => {
             ctx.shared.note_named_answer();
             let claimed = ctx.sink.claim_named_create(launch_id);
-            if claimed.is_none() && close_cancelled_create(ctx, launch_id, session_id)? {
+            if claimed.is_none() && ctx.sink.is_cancelled(launch_id) {
+                // The window gets nothing from this one.
+                ctx.shared.emptied.store(was_emptied, Ordering::Release);
+                close_cancelled_create(ctx, launch_id, session_id)?;
+                close_emptied_window(&ctx.shared, &ctx.sink);
                 return Ok(());
             }
             claimed
@@ -23264,6 +23302,7 @@ fn open_created_tab(
         None if answers_oldest => ctx.sink.claim_pending_create(),
         None => None,
     };
+    ctx.shared.shells_lost.store(false, Ordering::Release);
     if let Some(origin) =
         ai_launch_origin.or_else(|| pending.as_ref().and_then(|(_, origin)| *origin))
         && let Ok(mut origins) = ctx.shared.ai_launch_origin.lock()
@@ -25954,6 +25993,23 @@ mod tests {
         assert!(!replaying, "the replay never finished");
     }
 
+    /// The user closes a restored tab's root pane before its shell has started.
+    // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
+    #[gpui::test]
+    fn a_closed_replay_root_hands_its_tab_to_the_surviving_split(cx: &mut gpui::TestAppContext) {
+        let mut rig = ReplayRig::replaying(cx, &[&["root", "split"], &["other"]]);
+        with_view(rig.window, cx, TerminalView::close_pane);
+        rig.answer("root");
+        let [split, other] = ["split", "other"].map(|launch| rig.answer(launch));
+        let (tabs, waiting, replaying) = rig.settled(cx, |view, cx| {
+            let tabs = [split, other].map(|tab| view.shell.close_tab_sessions(tab, cx));
+            (tabs, view.shell.has_pending(), view.restore.replaying)
+        });
+        assert_eq!(tabs, [vec![split], vec![other]]);
+        assert!(rig.exchange.is_strip_tab(split), "the shell runs in a tree no strip tab reaches");
+        assert!(!waiting && !replaying);
+    }
+
     // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
     #[gpui::test]
     fn a_refused_replay_root_hands_its_tab_to_the_surviving_split(cx: &mut gpui::TestAppContext) {
@@ -26532,10 +26588,259 @@ mod tests {
             rig.exit(first);
             let child = SessionId::new();
             let listed = [(child, Some(&started))];
+            // A remote window's first shell is armed again for an empty list.
+            rig.exchange.ctx.shared.initial_session.armed.store(true, Ordering::Release);
             rig.reconnect(if has_started { &listed } else { &[] });
-            assert_eq!(rig.closes_window(), !has_started);
+            let sent = drain_outbound(&mut rig.exchange.backend);
+            let closes =
+                |message: &ClientMessage| matches!(message, ClientMessage::CloseWindow { .. });
+            let creates =
+                |message: &ClientMessage| matches!(message, ClientMessage::CreateSession { .. });
+            assert_eq!(sent.iter().any(closes), !has_started);
+            assert!(!sent.iter().any(creates), "a closing window asked for a shell");
             rig.focus(cx);
             assert_eq!(rig.focus(cx).0, has_started.then_some(child));
+        }
+    }
+
+    /// The window outlived its last shell because another was on its way. Much
+    /// later the server crashes and comes back with no sessions. The window
+    /// stays, like any other: closing it would delete its saved layout.
+    // @lat: [[client#Client#Dialogs#Close Dialog#A shell on its way keeps the window]]
+    #[gpui::test]
+    fn a_window_that_once_waited_for_a_shell_survives_a_server_crash(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for is_answered in [true, false] {
+            let mut rig = TwoTabs::new(cx, true);
+            let first = rig.focus(cx).0.unwrap();
+            rig.exchange.ctx.shared.lifecycle.lock().unwrap().adopt_window(WindowId::new());
+            let launch = rig.open_tab(cx);
+            rig.exit(rig.second);
+            rig.exit(first);
+            if is_answered {
+                rig.answer(Some(&launch));
+            } else {
+                rig.reconnect(&[(SessionId::new(), Some(&launch))]);
+            }
+            rig.focus(cx);
+            rig.reconnect(&[]);
+            assert!(!rig.closes_window(), "answered: {is_answered}");
+        }
+    }
+
+    /// The view asks whether the emptied window can close while the reader is
+    /// filing the shell it waited for: once from before the claim until after
+    /// it, and once between the claim and the strip entry.
+    // @lat: [[client#Client#Dialogs#Close Dialog#A shell on its way keeps the window]]
+    #[test]
+    fn a_window_does_not_close_over_a_shell_that_is_being_filed() {
+        let mut exchange = CreateExchange::new();
+        let (shared, sink) = (exchange.ctx.shared.clone(), exchange.ctx.sink.clone());
+        sink.create_session(exchange.launch("tab")).unwrap();
+        shared.emptied.store(true, Ordering::Release);
+        // The reader records the origin after the claim and before the strip.
+        let origins = Arc::clone(&shared.ai_launch_origin);
+        let filing = origins.lock().unwrap();
+        // Holds up a check that reads the flag before it asks for the creates.
+        let tabs = Arc::clone(&shared.tabs);
+        let strip = tabs.lock().unwrap();
+        let view = {
+            let (shared, sink) = (shared.clone(), sink.clone());
+            std::thread::spawn(move || close_emptied_window(&shared, &sink))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        let reader = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(exchange.answer(Some("tab")));
+        });
+        while sink.unless_awaiting_create(|| ()).is_none() {
+            std::thread::yield_now();
+        }
+        drop(strip);
+        assert!(!view.join().unwrap(), "the check straddled the claim");
+        assert!(!close_emptied_window(&shared, &sink));
+        drop(filing);
+        reader.join().unwrap();
+    }
+
+    /// The user asks for a tab while the reader decides to close the emptied
+    /// window. The server ends every shell of a window it closes, so the create
+    /// must not be ahead of the close, where it would be started first.
+    // @lat: [[client#Client#Dialogs#Close Dialog#A shell on its way keeps the window]]
+    #[test]
+    fn no_create_slips_in_ahead_of_an_emptied_windows_close() {
+        let mut exchange = CreateExchange::new();
+        let (shared, sink) = (exchange.ctx.shared.clone(), exchange.ctx.sink.clone());
+        shared.lifecycle.lock().unwrap().adopt_window(WindowId::new());
+        shared.emptied.store(true, Ordering::Release);
+        let tabs = Arc::clone(&shared.tabs);
+        let strip = tabs.lock().unwrap();
+        let decision = {
+            let sink = sink.clone();
+            std::thread::spawn(move || close_emptied_window(&shared, &sink))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        let launch = exchange.launch("late");
+        let user = std::thread::spawn(move || sink.create_session(launch));
+        std::thread::sleep(Duration::from_millis(50));
+        drop(strip);
+        assert!(decision.join().unwrap());
+        user.join().unwrap().unwrap();
+        let sent = drain_outbound(&mut exchange.backend);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [ClientMessage::CloseWindow { .. }, ClientMessage::CreateSession { .. }]
+            ),
+            "{sent:?}"
+        );
+    }
+
+    /// A window waits for two shells, and the first to start answers a split the
+    /// user has closed. That one is no sign of life: the window closes as soon
+    /// as the other is refused.
+    // @lat: [[client#Client#Dialogs#Close Dialog#A shell on its way keeps the window]]
+    #[gpui::test]
+    fn a_cancelled_shell_does_not_keep_an_emptied_window(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoTabs::new(cx, true);
+        let first = rig.focus(cx).0.unwrap();
+        rig.exchange.ctx.shared.lifecycle.lock().unwrap().adopt_window(WindowId::new());
+        let split = rig.split(cx);
+        with_view(rig.window, cx, TerminalView::close_pane);
+        let tab = rig.open_tab(cx);
+        rig.exit(rig.second);
+        rig.exit(first);
+        rig.answer(Some(&split));
+        assert!(!rig.closes_window(), "the window closed over the tab on its way");
+        rig.runtime.block_on(rig.exchange.refuse(Some(&tab)));
+        assert!(rig.closes_window());
+    }
+
+    /// An error that names nothing is received while one create is unanswered
+    /// and another has not been sent. No server has seen that one, so neither
+    /// the error nor the next answer can have been about it.
+    // @lat: [[client#Client#Dialogs#Close Dialog#A shell on its way keeps the window]]
+    #[gpui::test]
+    fn a_create_that_was_not_sent_yet_is_waited_for(cx: &mut gpui::TestAppContext) {
+        for is_queued_before_the_error in [true, false] {
+            let mut rig = TwoTabs::new(cx, true);
+            let first = rig.focus(cx).0.unwrap();
+            rig.exchange.ctx.shared.lifecycle.lock().unwrap().adopt_window(WindowId::new());
+            rig.split(cx);
+            if !is_queued_before_the_error {
+                rig.runtime.block_on(rig.exchange.refuse(None));
+            }
+            let region = rig.exchange.workspace;
+            with_view(rig.window, cx, |view, _| {
+                assert!(view.create_tab(Some(region), SessionLaunchValues::default(), None, None));
+            });
+            if is_queued_before_the_error {
+                rig.runtime.block_on(rig.exchange.refuse(None));
+            }
+            let child = rig.answer(None);
+            for ended in [rig.second, first, child] {
+                rig.exit(ended);
+            }
+            assert!(!rig.closes_window(), "queued first: {is_queued_before_the_error}");
+        }
+    }
+
+    /// The saved layout is what brings the shells back after a crash. It goes
+    /// when they ended or moved to another window, which saves its own.
+    // @lat: [[client#GPUI Client Spike#Cold Restart Restore]]
+    #[gpui::test]
+    fn a_crashed_server_leaves_the_saved_layout(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoTabs::new(cx, true);
+        let first = rig.focus(cx).0.unwrap();
+        let window_id = WindowId::new();
+        let root = std::env::temp_dir().join(format!("scribe-layout-{window_id}"));
+        let saved = root.join("windows").join(format!("{}.toml", window_id.to_full_string()));
+        let window = rig.window;
+        let flush = |app: &mut gpui::TestAppContext| {
+            with_view(window, app, |view, view_cx| {
+                view.restore.store = RestoreStore::at(root.clone());
+                view.restore.window_id = Some(window_id);
+                view.reconcile_panes(view_cx);
+                view.sync_launch_bindings();
+                view.flush_snapshot_now(view_cx);
+            });
+            std::fs::read_to_string(&saved).ok()
+        };
+        let layout = flush(cx);
+        assert!(layout.is_some());
+
+        // The second redial still finds nothing.
+        for _ in 0..2 {
+            rig.reconnect(&[]);
+            assert_eq!(flush(cx), layout, "the crash took the layout");
+        }
+
+        // The server has the shells after all, and then they go one way or
+        // the other.
+        let listed = [(first, None), (rig.second, None)];
+        rig.reconnect(&listed);
+        assert!(flush(cx).is_some());
+        let moved = ServerMessage::SessionList {
+            sessions: vec![],
+            workspaces: vec![],
+            workspace_tree: None,
+        };
+        rig.runtime.block_on(rig.exchange.dispatch(moved));
+        assert_eq!(flush(cx), None, "shells that moved away are restored here too");
+        rig.reconnect(&listed);
+        assert!(flush(cx).is_some());
+        rig.exit(rig.second);
+        rig.exit(first);
+        assert_eq!(flush(cx), None, "a window with no shell left is restored");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Split A is refused and tab B answered by a server that names neither, so
+    /// B's shell is taken for A's. Closing A's empty pane must not end it.
+    // @lat: [[test#GPUI IPC Bridge#A create cancelled by its closed pane closes its session]]
+    #[gpui::test]
+    fn closing_a_refused_split_spares_the_next_shell(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoTabs::new(cx, true);
+        rig.split(cx);
+        rig.runtime.block_on(rig.exchange.refuse(None));
+        rig.open_tab(cx);
+        let next = rig.answer(None);
+        with_view(rig.window, cx, TerminalView::close_pane);
+        rig.focus(cx);
+        let (closed, _) = closes_and_outcomes(&mut rig.exchange.backend);
+        assert!(closed.is_empty(), "closing the split ended another request's shell");
+        assert!(rig.exchange.is_strip_tab(next), "its shell runs where nobody sees it");
+    }
+
+    /// The first create is refused without a name and cancelled, in either
+    /// order. The next answer still claims it, so the create behind it is no
+    /// sign of a shell.
+    // @lat: [[client#Client#Dialogs#Close Dialog#A shell on its way keeps the window]]
+    #[gpui::test]
+    fn a_cancelled_create_that_was_refused_does_not_keep_the_window(cx: &mut gpui::TestAppContext) {
+        for is_cancelled_first in [false, true] {
+            let mut rig = TwoTabs::new(cx, true);
+            let first = rig.focus(cx).0.unwrap();
+            rig.exchange.ctx.shared.lifecycle.lock().unwrap().adopt_window(WindowId::new());
+            rig.split(cx);
+            if is_cancelled_first {
+                with_view(rig.window, cx, TerminalView::close_pane);
+            }
+            rig.runtime.block_on(rig.exchange.refuse(None));
+            if !is_cancelled_first {
+                with_view(rig.window, cx, TerminalView::close_pane);
+            }
+            rig.open_tab(cx);
+            let child = rig.answer(None);
+            rig.focus(cx);
+            for ended in [rig.second, first, child] {
+                assert!(!rig.closes_window());
+                rig.exit(ended);
+            }
+            assert!(rig.closes_window(), "cancelled first: {is_cancelled_first}");
         }
     }
 
@@ -27904,18 +28209,20 @@ mod tests {
         // An ordinary dial claims its window and displaces no one.
         assert_eq!(runtime.block_on(handshake_of(&mut backend.ipc)), (window, false));
         // A reclaim ends the stream on purpose and is owed one dial at once.
-        let mut dialling = false;
-        assert!(!redial_for_reclaim(&backend.ipc.shared.reclaim, &mut dialling));
-        backend.ipc.shared.reclaim.store(true, Ordering::Release);
-        assert!(redial_for_reclaim(&backend.ipc.shared.reclaim, &mut dialling));
-        // That dial's handshake takes the window, and only that one does.
-        assert_eq!(runtime.block_on(handshake_of(&mut backend.ipc)), (window, true));
+        assert!(!redial_for_reclaim(&mut backend.ipc));
+        // That dial's handshake takes the window, and only that one does. The
+        // window can be lost and taken back again with no outage in between.
+        for _ in 0..2 {
+            backend.ipc.shared.reclaim.store(true, Ordering::Release);
+            assert!(redial_for_reclaim(&mut backend.ipc));
+            assert_eq!(runtime.block_on(handshake_of(&mut backend.ipc)), (window, true));
+        }
         assert_eq!(runtime.block_on(handshake_of(&mut backend.ipc)), (window, false));
-        assert!(!redial_for_reclaim(&backend.ipc.shared.reclaim, &mut dialling));
+        assert!(!redial_for_reclaim(&mut backend.ipc));
         // A reclaim whose dial never reached a handshake is dropped, not spun.
         backend.ipc.shared.reclaim.store(true, Ordering::Release);
-        assert!(redial_for_reclaim(&backend.ipc.shared.reclaim, &mut dialling));
-        assert!(!redial_for_reclaim(&backend.ipc.shared.reclaim, &mut dialling));
+        assert!(redial_for_reclaim(&mut backend.ipc));
+        assert!(!redial_for_reclaim(&mut backend.ipc));
         assert!(!backend.ipc.shared.reclaim.load(Ordering::Acquire));
     }
 

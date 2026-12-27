@@ -1287,6 +1287,13 @@ impl PaneShell {
         let next = tree.read(cx).next_pane(focused);
         tree.update(cx, |panes, ctx| panes.close(focused, ctx));
         self.focus_tab_pane(tab, next);
+        // A restored tab waits for its root under the root's launch. With that
+        // pane gone, the first of the others to get its session takes over.
+        let root = self.tab_root_names.get(&tab);
+        if root.is_some() && root == self.pending_names.get(&focused) {
+            self.forget_restored_root(tab);
+            self.orphaned_tab_roots.insert(tab);
+        }
         ClosedPane::Removed {
             sessions: self.sessions.remove(&focused).into_iter().collect(),
             waiting: self.pending_names.get(&focused).cloned(),

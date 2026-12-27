@@ -349,6 +349,12 @@ impl RestoreStore {
         Self { root: current_state_dir().map(|dir| dir.join("restore")) }
     }
 
+    /// A store rooted at `root`, for a test that must not touch the user's own.
+    #[must_use]
+    pub const fn at(root: PathBuf) -> Self {
+        Self { root: Some(root) }
+    }
+
     fn index_path(&self) -> Option<PathBuf> {
         self.root.as_ref().map(|root| root.join("index.toml"))
     }
@@ -924,7 +930,7 @@ mod tests {
     static NEXT_SCRATCH_ROOT: AtomicU64 = AtomicU64::new(0);
 
     fn store_at(root: &Path) -> RestoreStore {
-        RestoreStore { root: Some(root.join("restore")) }
+        RestoreStore::at(root.join("restore"))
     }
 
     fn leaf_snapshot(window_id: WindowId, workspace_id: WorkspaceId) -> WindowRestoreState {

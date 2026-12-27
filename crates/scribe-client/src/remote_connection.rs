@@ -251,7 +251,6 @@ pub async fn supervise<S: AsyncRead + AsyncWrite + Unpin>(
     dial: impl AsyncFn(&Shared, &RemoteTarget) -> Result<S, Failure>,
 ) {
     let mut established = false;
-    let mut reclaiming = false;
     let mut number = 0;
     let mut first = true;
     loop {
@@ -266,7 +265,7 @@ pub async fn supervise<S: AsyncRead + AsyncWrite + Unpin>(
         if let Ok(mut remote) = ctx.shared.remote.lock() {
             remote.retire_actions();
         }
-        let reclaim = || redial_for_reclaim(&ctx.shared.reclaim, &mut reclaiming);
+        let reclaim = || redial_for_reclaim(ctx);
         let overlay = match next_step(target, &result, reclaim, established, number) {
             Step::Stop => return,
             Step::Reclaim => {

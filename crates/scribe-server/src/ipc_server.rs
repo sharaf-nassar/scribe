@@ -7673,8 +7673,9 @@ struct ClosedSessions {
 /// A takeover or transfer can win while dispatch is waiting. Authorize and
 /// remove under the same guards, in the order used by workspace moves. What
 /// entitles a close is control of the window and the window's ownership of the
-/// session. An attachment is not asked for: a client attaches only the tabs it
-/// shows, and whoever controls the window may attach any of its sessions.
+/// session ([`window_may_close`]). An attachment is not asked for: a client
+/// attaches only the tabs it shows, and whoever controls the window may attach
+/// any of its sessions.
 async fn take_for_close(
     context: &ClientDispatchContext<'_>,
     one: Option<SessionId>,
@@ -7684,9 +7685,10 @@ async fn take_for_close(
     let mut shares = server.window_shares.write().await;
     let share = shares.get_mut(&window)?;
     let mut wm = server.workspace_manager.write().await;
+    let is_orphan = one.is_some_and(|session_id| wm.window_for_session(session_id).is_none());
     let ids = if let Some(session_id) = one {
         if !share_connection_may_type(share, writer, &ClientMessage::CloseSession { session_id })
-            || wm.window_for_session(session_id) != Some(window)
+            || !window_may_close(&wm, session_id, window, context.is_remote)
             || !sessions.contains_key(&session_id)
         {
             return None;
@@ -7714,9 +7716,8 @@ async fn take_for_close(
             let mut sinks = lock_sinks(&session.handles.client_writer);
             sinks.revoke_all();
             if one.is_some() {
-                let owed =
-                    share.participants.values().filter(|p| p.welcomed || sinks.contains(&p.writer));
-                session.handles.exit_gate.note_owed_exit(window, owed.map(|p| p.id).collect());
+                let owed = owed_exit(share, &sinks, is_orphan);
+                session.handles.exit_gate.note_owed_exit(window, owed);
             }
             drop(sinks);
             closed.sessions.push((id, session));
@@ -7724,7 +7725,7 @@ async fn take_for_close(
     }
     if one.is_none() {
         wm.remove_window(window);
-    } else if !wm.sessions_for_window(window).is_empty() {
+    } else if is_orphan || !wm.sessions_for_window(window).is_empty() {
         return Some(closed);
     }
     // The last close tells guests why they lost the window instead of sending
@@ -7759,6 +7760,28 @@ async fn take_for_close(
     let reason = scribe_common::protocol::ShareEndReason::WindowClosed;
     end_share_for(server, &out, (window, reason), &ControllerIdentity::Local).await;
     Some(closed)
+}
+
+/// Whether `window` may close this session: its own, or for a local client one
+/// that no window owns and that is listed to it. Closing the window itself
+/// leaves those it never adopted for the next window.
+fn window_may_close(
+    wm: &WorkspaceManager,
+    session_id: SessionId,
+    window: WindowId,
+    is_remote: bool,
+) -> bool {
+    wm.window_for_session(session_id)
+        .map_or_else(|| !is_remote && wm.recovers_orphans(window), |owner| owner == window)
+}
+
+/// Who is told that a session of this window was closed: those attached to it
+/// and those it was listed to, which for one no window owns is no peer.
+fn owed_exit(share: &WindowShare, sinks: &AttachedSinks, is_orphan: bool) -> Vec<ParticipantId> {
+    let lists =
+        |p: &Participant| p.welcomed && (!is_orphan || p.transport == ParticipantTransport::Local);
+    let owed = share.participants.values().filter(|p| lists(p) || sinks.contains(&p.writer));
+    owed.map(|p| p.id).collect()
 }
 
 /// Close a window: destroy every session it owns and remove the window from
@@ -8567,7 +8590,7 @@ fn listed_session_ids(
     (window_id, is_remote): (WindowId, bool),
 ) -> Vec<SessionId> {
     let mut ids = wm.sessions_for_window(window_id);
-    if !is_remote && wm.orphan_recovery_window().map_or(ids.is_empty(), |id| id == window_id) {
+    if !is_remote && wm.recovers_orphans(window_id) {
         // The local adopter may attach just the visible tab of a windowless restore.
         ids.extend(sessions.keys().copied().filter(|&id| wm.window_for_session(id).is_none()));
     }
@@ -9404,8 +9427,14 @@ async fn apply_current_config(server: &IpcServerState) {
     server.remote_control.request_reload();
 
     let _applying = server.config.applying().await;
-    let cfg = server.config.get();
+    let (cfg, is_stated) = server.config.get_stated();
     apply_reloaded_config(server, &cfg).await;
+
+    // On the fallback the server did not see what the file said, so a disable
+    // made then has swept nothing yet. Only a file that says so counts.
+    if is_stated && server.env_store.take_fallback_start() && !cfg.env_persistence.enabled {
+        queue_disable_sweep(&server.env_store).await;
+    }
 }
 
 /// One pass of [`apply_current_config`]: the agent policy, the updater,
@@ -9619,6 +9648,11 @@ async fn apply_env_persistence_transition(
         return;
     }
 
+    queue_disable_sweep(env_store).await;
+}
+
+/// Delete everything saved, behind the saves already at work.
+async fn queue_disable_sweep(env_store: &Arc<crate::env_store::EnvStoreState>) {
     if !env_store.claim_disable_sweep() {
         return;
     }
@@ -11869,11 +11903,25 @@ async fn finalize_session_exit(
         pty.teardown();
     }
     drop(removed);
+    let shares = ctx.window_shares.read().await;
     let mut workspace_manager = ctx.workspace_manager.write().await;
     let window = workspace_manager.window_for_session(ctx.session_id);
+    // An unowned session is a tab of every local client it was listed to.
+    let is_orphan = workspace_manager.is_orphan(ctx.session_id);
+    let listed_to: Vec<(WindowId, Vec<ParticipantId>)> = shares
+        .iter()
+        .filter(|(id, _)| is_orphan && workspace_manager.recovers_orphans(**id))
+        .map(|(id, share)| {
+            let locals = share.participants.values().filter(|participant| {
+                participant.welcomed && participant.transport == ParticipantTransport::Local
+            });
+            (*id, locals.map(|participant| participant.id).collect())
+        })
+        .collect();
     let renamed = workspace_manager.remove_session(ctx.session_id);
     workspace_manager.remove_session_from_window(ctx.session_id);
     drop(workspace_manager);
+    drop(shares);
     // Read again: a close can take the session out of its window between the
     // claim and the removal above, and then only it knows who is owed.
     if let Some((closed_from, participants)) = gate.owed_exit() {
@@ -11881,6 +11929,9 @@ async fn finalize_session_exit(
         publish_exit_to_window(&ctx, *closed_from, owed, !closed_first, &exit_msg).await;
     } else if let Some(window) = window {
         publish_exit_to_window(&ctx, window, None, true, &exit_msg).await;
+    }
+    for (listing, locals) in listed_to {
+        publish_exit_to_window(&ctx, listing, Some(&locals), true, &exit_msg).await;
     }
     if let Some(window) = window {
         if let Some(message) = renamed {

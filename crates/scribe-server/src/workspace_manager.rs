@@ -1041,8 +1041,20 @@ impl WorkspaceManager {
         self.finish_orphan_recovery_if_empty();
     }
 
-    pub(crate) fn orphan_recovery_window(&self) -> Option<WindowId> {
-        self.orphan_recovery_window
+    /// Whether the sessions no window owns are listed to `window`'s local
+    /// clients: to the first adopter's, and before there is one to those of
+    /// every window without a session of its own.
+    pub(crate) fn recovers_orphans(&self, window: WindowId) -> bool {
+        self.orphan_recovery_window.map_or_else(
+            || !self.session_to_window.values().any(|&owner| owner == window),
+            |adopter| adopter == window,
+        )
+    }
+
+    /// Whether `session_id` is filed here and belongs to no window.
+    pub(crate) fn is_orphan(&self, session_id: SessionId) -> bool {
+        self.session_to_workspace.contains_key(&session_id)
+            && !self.session_to_window.contains_key(&session_id)
     }
 
     fn finish_orphan_recovery_if_empty(&mut self) {
@@ -1805,10 +1817,10 @@ mod tests {
             &[(first, workspace), (second, workspace)],
         );
         assert_eq!(restored.window_for_session(second), None);
-        assert_eq!(restored.orphan_recovery_window(), Some(window));
+        assert_eq!(restored.orphan_recovery_window, Some(window));
         restored.assign_session_to_window(window, second);
         restored.note_orphan_adoption(window);
-        assert_eq!(restored.orphan_recovery_window(), None);
+        assert_eq!(restored.orphan_recovery_window, None);
     }
 
     // @lat: [[server#Handoff#State Transfer#Membership self-healing]]

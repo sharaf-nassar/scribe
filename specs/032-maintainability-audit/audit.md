@@ -23,8 +23,8 @@ boundaries; those are fixed here too and listed
 
 | | At the base | On this branch |
 |---|---|---|
-| Automated tests (`#[test]` and friends) | 1,936 | about 2,770 |
-| `cargo test --workspace` | 1 failure in this container | 2,739 passed, 0 failed |
+| Automated tests (`#[test]` and friends) | 1,936 | about 2,780 |
+| `cargo test --workspace` | 1 failure in this container | 2,751 passed, 0 failed |
 | Installer regression cases | 24, run in no pipeline | 96, run in CI |
 | `lat check` errors | 28 | 0 |
 | CI Quality jobs | 4 | 8, plus a weekly advisory check |
@@ -41,8 +41,8 @@ What did **not** improve much is the size of the two largest files:
 
 | File | Production lines, base | Now | Inline test lines, base | Now |
 |---|---|---|---|---|
-| `crates/scribe-client/src/main.rs` | 21,735 | 23,468 | 3,749 | 8,438 |
-| `crates/scribe-server/src/ipc_server.rs` | 15,645 | 14,512 | 6,141 | 7,416, plus 9,621 in `ipc_server/tests/` |
+| `crates/scribe-client/src/main.rs` | 21,735 | 23,507 | 3,749 | 8,744 |
+| `crates/scribe-server/src/ipc_server.rs` | 15,645 | 14,567 | 6,141 | 7,416, plus 9,761 in `ipc_server/tests/` |
 | `crates/scribe-common/src/protocol.rs` | 5,256 (46% tests) | 2,233, tests in `protocol/tests/` | | |
 
 State that used to be shared by convention now has one owner in many places
@@ -629,7 +629,41 @@ Decisions this round made:
     windows with nothing running, as the feature's contract always said.
 31. **Commits need no sign-off** (decision 21).
 
-Left as they are, on purpose: visible bytes of an image a handoff splits; a
+A further review of the whole pull request, at `f88d3c27`, found ten more
+problems, most of them in that round's own code. All are fixed. Seven were
+reproduced before they were fixed. Reviewers who had not written the fixes went
+over those in the client three times and the others once. They found seven
+defects in the client's, fixed but for one that needs an old server and a create
+cut off half written. The last review found nothing above minor.
+
+- **A server crash could close a window for good, and always lost its
+  layout.** A window that had once outlived its last shell, because another
+  was starting, kept a mark that it was empty, and closed when a crashed server
+  came back with no sessions. Any other window stayed open, but deleted its
+  saved layout half a second later, on `main` too. That layout is what brings
+  the shells back, so it now goes only when those shells have ended or moved to
+  another window.
+- **Three more ways to lose track of a starting shell.** On a remote window or
+  an older server, closing a refused split could end the next tab's shell, or
+  leave a window open with nothing in it. Closing a restored tab's first pane
+  before its shell started left the shell beside it in no tab.
+- **The Codex installer switched a disabled Scribe hook back on** when Codex
+  had recorded the choice without a hash.
+- **A command for one image could be answered with another image's** placement
+  number, or not at all.
+- **Saved environments outlived being switched off** when the same edit broke
+  the file and the server restarted on restricted settings.
+- **Tabs left over from a restore without windows** could not be closed, and
+  stayed in the strip after their shell had ended.
+- **The phone dropped its delivery warning** for text confirmed just after its
+  link closed, though the text was still there to send again.
+- **A window taken back twice in a row** stayed lost the second time, or came
+  back as a different window. This one is on `main` too.
+
+Left as they are, on purpose: Kill Window does not end the shells of tabs left
+over from such a restore, which are offered to the next window; a window whose
+shells all end while its link is down keeps their layout, because that looks
+like a crash; visible bytes of an image a handoff splits; a
 guest displaced while it attaches still gets the screen it was being sent; a
 full lane of about 1,000 quoted control keys can refuse an interrupt; and, on a
 server that names no answers, a list that overtakes a split's answer leaves
@@ -645,11 +679,11 @@ wrong, and the pull request's first CI run showed it; see
 ## Verification
 
 - **Gates.** Every push followed a green run of the gate list above. On the
-  last build all of them pass: 2,739 tests passed, 0 failed and 7 ignored;
+  last build all of them pass: 2,751 tests passed, 0 failed and 7 ignored;
   clippy and the format check are clean; `lat check` reports 0 errors; the
-  installer harness passes its 96 cases. The phone bridge passes its own 29
-  tests and the Flutter app its 88. The server's suite also passed 32 times
-  while four copies of it ran at once.
+  installer harness passes its 96 cases. The phone bridge passes its own 30
+  tests and the Flutter app its 89. Before the final round the server's suite
+  also passed 32 times while four copies of it ran at once.
 - **The project's CI.** All checks passed at `f28defea`, among them the macOS
   clippy and unit-test job, which does not finish on `main`, and the
   PR-blocking E2E scripts in Docker. At `f9df6e27` only the macOS job did not
@@ -666,7 +700,7 @@ wrong, and the pull request's first CI run showed it; see
   Vulkan): 138 of 142 passed, and that container could not run the other four.
   On the last build all of them were run in the project's Docker images:
   all 35 functional and all 84 visual ones pass, and the upgrade
-  continuity script passed 10 times out of 10.
+  continuity script passed 3 more times, after 10 out of 10 the round before.
   Every script that was red on `main`
   [now passes](#e2e-scripts-that-were-red-before-the-audit).
 - **Mutation checks.** Regression tests for bug fixes were run against the
@@ -718,8 +752,6 @@ to a close queued by the previous controller.
 - Older servers give a phone the reason "access revoked" for every shutdown.
   New servers distinguish removal, disabled access and a dormant LAN. Only
   the last of those three permits automatic redial.
-- A phone control operation that loses its link does not redial; the read
-  loops do.
 
 ### E2E scripts that were red before the audit
 

@@ -311,6 +311,15 @@ impl CurrentConfig {
         Arc::clone(&self.applied.read().unwrap_or_else(PoisonError::into_inner).config)
     }
 
+    /// [`Self::get`], and whether a file with something in it states it. The
+    /// startup fallback does not, nor do the defaults of an empty or absent
+    /// file, which a local Hello applies without waiting for a save to finish.
+    pub(crate) fn get_stated(&self) -> (Arc<ScribeConfig>, bool) {
+        // Held for both reads, so that they are of the same reload.
+        let file = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        (self.get(), *file == ConfigFileState::Other && self.fallback_error().is_none())
+    }
+
     /// A local replay must still be trusted on disk, even if its watcher has
     /// not yet reported a revocation. The spawn also checks the applied policy.
     pub(crate) fn file_allows_resume(&self, argv: &[String]) -> bool {

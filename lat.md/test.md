@@ -270,6 +270,8 @@ The `tests_lifecycle` module of `crates/scribe-server/src/env_store/mod.rs` driv
 
 `a_hook_queued_behind_disable_cannot_recreate_the_envelope` folds a change, holds scheduling behind a disable, and advances past the debounce. No write starts and no scheduler survives.
 
+`a_disable_first_seen_after_a_fallback_start_deletes_what_was_saved` in `ipc_server/tests/config_applied.rs` starts on the fallback with an envelope saved. A client that connects while the file is missing leaves it, a file that turns the feature off deletes it, and one that turns it on keeps it.
+
 `a_disable_deletes_every_envelope_there_is` disables with nothing left running, and moves an envelope to a new window and disables again while the sweep is at work. The store ends empty. `an_envelope_is_not_moved_during_a_disable_sweep` has a workspace move wait for the sweep.
 
 `a_stalled_first_save_does_not_hold_up_a_stricter_policy_reload` in `ipc_server/tests/config_applied.rs` blocks the first in-memory save, disables persistence and re-enables it with a stricter clipboard policy. The policy reaches session defaults while scheduling waits. A final disable wins before storage is released.
@@ -415,7 +417,9 @@ session, including two with the same title. A loss reported by input starts
 observation again after 500 ms without sending the input again. If a read
 learns of revocation first, a later definitive refusal clears the pending
 input's provisional warning. A late reply cannot change a newer session or
-restore a checked warning.
+restore a checked warning. Composed text confirmed only after its link closed
+keeps its warning, because the sheet still offers it; a typed key confirmed as
+late does not.
 Queued input and the Enter after a composed paste cannot cross into the next
 session, and competing explicit sends behind queued strokes send once.
 Leaving while a redial has its link but not its list must dial again and
@@ -428,7 +432,10 @@ link with typing off, recover on a later read, and after five retries return to
 the list on the same link. In Rust, a computer that ends the connection must be
 told apart from a refusal, with its reason kept for later requests and read
 even when the next request can no longer be written.
-A test in [[apps/mobile/rust/src/api/simple.rs]] uses an in-memory peer to
+In [[apps/mobile/rust/src/api/simple.rs]],
+`an_answer_that_beat_the_close_is_not_reported_as_closed` closes the session
+from inside a request that then succeeds, and only the next one is refused.
+A test there uses an in-memory peer to
 check that a shutdown preserves its reason whether
 it interrupts input or a read. A write that reaches the peer without a
 receipt is uncertain; input waiting behind the interrupted read never goes
@@ -4885,7 +4892,7 @@ Both tests run the real view and reader in [[crates/scribe-client/src/main.rs]].
 
 A split closed before its answer has the session closed once the answer names it, and nothing else is closed.
 
-`an_answer_to_a_closed_split_closes_its_session` in [[crates/scribe-client/src/main.rs]] splits with an agent action waiting, then closes the pane or its whole tab. The answer is a `SessionCreated`, one taken just before the close, or the first list after a redial. Each time exactly that session is closed, it is filed nowhere, its binding is gone and the action is reported once. An unnamed answer and a refusal close nothing. See [[client#GPUI Client Spike#Session Lifecycle#Creates cancelled by closing their pane]].
+`an_answer_to_a_closed_split_closes_its_session` in [[crates/scribe-client/src/main.rs]] splits with an agent action waiting, then closes the pane or its whole tab. The answer is a `SessionCreated`, one taken just before the close, or the first list after a redial. Each time exactly that session is closed, it is filed nowhere, its binding is gone and the action is reported once. An unnamed answer and a refusal close nothing. `closing_a_refused_split_spares_the_next_shell` has an unnamed answer paired with the wrong request before the pane is closed: that shell becomes a tab. See [[client#GPUI Client Spike#Session Lifecycle#Creates cancelled by closing their pane]].
 
 ### A split's answer only ever fills its own pane
 
@@ -4901,7 +4908,7 @@ A split answered at any point of a reconcile pass ends up in the pane that asked
 
 A create the server refuses by name gives back its pane, its restored tab and its region, so no later session is paired with what the refused one left behind.
 
-All of these run the real view headlessly in [[crates/scribe-client/src/main.rs]]; the first three replay a cold-restart snapshot against a naming server. `a_refused_replay_split_leaves_every_other_pane_in_its_own_tab` refuses a restored split and requires the next tab's session to fill its own tab's tree rather than the refused split's pane, and the replay to finish. `a_refused_replay_root_hands_its_tab_to_the_surviving_split` refuses a restored tab's root and requires the surviving split's session to own the tab and become a strip tab. `a_refused_replay_tab_with_no_other_pane_is_dropped` requires the next answer not to take the refused tab's tree. `a_refused_workspace_seed_takes_its_region_and_spares_the_next_split` refuses a workspace split's seed and requires the region to go, the minted workspace to be closed on the server, and the next pane split's session to fill its own pane. `a_refused_split_does_not_hide_the_tab_created_after_it` delivers a split's refusal and a new tab before one pass and requires the new tab on screen with the keyboard. `a_replay_against_a_server_that_names_nothing_still_pairs_in_arrival_order` pins the fallback: unnamed answers fill the restored tabs and panes in the order they arrive. `a_replay_that_cannot_be_asked_for_still_ends` replays into a full outbound queue, which neither answers nor refuses.
+All of these run the real view headlessly in [[crates/scribe-client/src/main.rs]]; the first four replay a cold-restart snapshot against a naming server. `a_refused_replay_split_leaves_every_other_pane_in_its_own_tab` refuses a restored split and requires the next tab's session to fill its own tab's tree rather than the refused split's pane, and the replay to finish. `a_refused_replay_root_hands_its_tab_to_the_surviving_split` refuses a restored tab's root and requires the surviving split's session to own the tab and become a strip tab, and `a_closed_replay_root_hands_its_tab_to_the_surviving_split` the same when the user closes the root's pane before its answer. `a_refused_replay_tab_with_no_other_pane_is_dropped` requires the next answer not to take the refused tab's tree. `a_refused_workspace_seed_takes_its_region_and_spares_the_next_split` refuses a workspace split's seed and requires the region to go, the minted workspace to be closed on the server, and the next pane split's session to fill its own pane. `a_refused_split_does_not_hide_the_tab_created_after_it` delivers a split's refusal and a new tab before one pass and requires the new tab on screen with the keyboard. `a_replay_against_a_server_that_names_nothing_still_pairs_in_arrival_order` pins the fallback: unnamed answers fill the restored tabs and panes in the order they arrive. `a_replay_that_cannot_be_asked_for_still_ends` replays into a full outbound queue, which neither answers nor refuses.
 
 ### Refused create leaves nothing to claim
 

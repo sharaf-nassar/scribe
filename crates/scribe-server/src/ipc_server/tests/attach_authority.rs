@@ -833,6 +833,91 @@ async fn the_first_local_adopter_can_still_list_unowned_siblings() {
     assert!(listed(next, true).await.is_empty());
 }
 
+/// The window that adopted one session of a windowless restore shows the others
+/// as tabs without owning them. Its local client can close one, and is told
+/// when the shell of one ends. A peer in that window, and any other window,
+/// were never offered them.
+// @lat: [[server#Server#Sessions#Detach and Reattach#Lossless Attach]]
+#[tokio::test]
+async fn a_tab_no_window_owns_closes_and_ends_for_the_window_it_is_listed_to() {
+    let fixture = transfer_fixture([None, None]).await;
+    let (server, window_id) = (fixture.server.clone(), fixture.source_window);
+    let (closed, ended) = (fixture.left_session, fixture.right_session);
+    let close = ClientMessage::CloseSession { session_id: closed };
+    let (writer, mut client) = ci_test_writer();
+    let claim = HelloClaim {
+        requested_window_id: Some(window_id),
+        intent: ClaimIntent::Takeover,
+        terminal_images: TerminalImageCapabilities::default(),
+        controller: &ControllerIdentity::Local,
+    };
+    assert_eq!(handle_client_hello(claim, &server, &writer).await, window_id);
+    let (peer, mut peer_client) = ci_test_writer();
+    let mut guest = remote_peer(&peer);
+    guest.welcomed = true;
+    server.window_shares.write().await.get_mut(&window_id).unwrap().add_participant(guest);
+    {
+        // What a restore leaves once the window has adopted a third session.
+        let mut workspaces = server.workspace_manager.write().await;
+        workspaces.assign_session_to_window(window_id, SessionId::new());
+        workspaces.remove_session_from_window(closed);
+        workspaces.remove_session_from_window(ended);
+    }
+    // Before any window has adopted one, they are listed to every empty local
+    // window. A peer that controls an empty window has no part in that.
+    let (remote, controller, _receiver) = sole_controller_of_a_new_window(&server, true).await;
+    let as_controller = ClientDispatchContext {
+        server: &server,
+        writer: &controller,
+        window_id: remote,
+        is_remote: true,
+    };
+    handle_close_session(closed, &as_controller).await;
+    server.workspace_manager.write().await.note_orphan_adoption(window_id);
+    let (elsewhere, other, _other_client) = sole_controller_of_a_new_window(&server, false).await;
+
+    for (sender, sent_from, is_remote) in
+        [(&peer, window_id, true), (&other, elsewhere, false), (&writer, window_id, false)]
+    {
+        assert!(server.live_sessions.read().await.contains_key(&closed), "closed too early");
+        let mut from = ClientDispatchContext {
+            server: &server,
+            writer: sender,
+            window_id: sent_from,
+            is_remote,
+        };
+        dispatch_message(close.clone(), &mut from).await;
+    }
+    assert!(!server.live_sessions.read().await.contains_key(&closed), "the close did nothing");
+    let shares = server.window_shares.read().await;
+    assert!(shares[&window_id].participant_for_writer(&peer).is_some(), "the share was ended");
+    drop(shares);
+
+    let handles = server.live_sessions.read().await[&ended].exit_handles();
+    let context = SessionExitContext {
+        session_id: ended,
+        client_writer: &handles.client_writer,
+        live_sessions: &server.live_sessions,
+        window_shares: &server.window_shares,
+        workspace_manager: &server.workspace_manager,
+    };
+    finalize_session_exit(&handles.exit_gate, context, ChildExit::UNKNOWN).await;
+    for expected in [closed, ended] {
+        let exited = |frame| {
+            matches!(frame, ServerMessage::SessionExited { session_id, .. } if session_id == expected)
+                .then_some(())
+        };
+        next_frame_matching(&mut client, exited).await;
+    }
+    send_error(&peer, "after both").await;
+    let is_marker = |frame| match frame {
+        ServerMessage::SessionExited { .. } => panic!("a peer was told of it"),
+        ServerMessage::Error { .. } => Some(()),
+        _ => None,
+    };
+    next_frame_matching(&mut peer_client, is_marker).await;
+}
+
 /// The workspace `server` files `session` under.
 async fn filed_under(server: &IpcServerState, session: SessionId) -> Option<WorkspaceId> {
     let (workspaces, ..) = server.workspace_manager.read().await.serialize_for_handoff();

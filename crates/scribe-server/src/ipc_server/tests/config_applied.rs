@@ -640,6 +640,42 @@ async fn a_stalled_save_whose_shell_has_ended_is_wiped_by_the_disable() {
     assert_eq!(rig.saved("STAGE"), None, "the envelope outlived the disable");
 }
 
+/// Saved environments are switched off in an edit that also breaks the file.
+/// The next server starts on the fallback and learns of it only when the file
+/// loads. An empty or missing file, which a new client applies at once, may be
+/// a save in progress and says nothing about them.
+// @lat: [[server#Env Persistence#Runtime Enable/Disable Transitions]]
+#[tokio::test(start_paused = true)]
+async fn a_disable_first_seen_after_a_fallback_start_deletes_what_was_saved() {
+    let _switch = crate::github_ci::SWITCH_TEST_LOCK.lock().await;
+    for is_enabled in [false, true] {
+        let (rig, release) = crate::env_store::tests_lifecycle::stalled_first_save().await;
+        release();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(rig.saved("STAGE").is_some());
+
+        let file = ConfigFile::new("[terminal.env_persistence\n");
+        rig.state.seed_last_enabled(false);
+        rig.state.note_fallback_start();
+        let server = IpcServerState {
+            env_store: Arc::clone(&rig.state),
+            ..server_on(file.loaded(), new_window_shares())
+        };
+        assert!(server.config.fallback_error().is_some());
+
+        std::fs::remove_file(file.path()).unwrap();
+        reload_config(&server, ReloadTrigger::LocalHello).await;
+        assert!(server.config.fallback_error().is_none(), "the client was not welcomed");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(rig.saved("STAGE").is_some(), "a missing file deleted them");
+
+        file.write(&format!("[terminal.env_persistence]\nenabled = {is_enabled}\n"));
+        handle_config_reloaded(&server).await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(rig.saved("STAGE").is_some(), is_enabled);
+    }
+}
+
 /// A workspace move copies envelopes to another window. Like a save, it waits
 /// for a sweep at work, which could otherwise miss the copy.
 // @lat: [[test#Test Harness#Env Store Session Lifecycle]]

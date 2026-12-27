@@ -1170,7 +1170,9 @@ def merge_hooks(text, config, inline):
             }
 
             def recorded_as(old, new):
-                return old in state and state_hash(state[old]) == prior_hashes.get(new)
+                # Two missing hashes are no match: a decision may carry none.
+                recorded = state_hash(state[old]) if old in state else None
+                return recorded is not None and recorded == prior_hashes.get(new)
 
             # Scribe's own slot never holds a user's hash in the new layout.
             # Elsewhere identical commands make both layouts fit.
