@@ -113,20 +113,34 @@ final class Device: DeviceApi {
     defer { freeifaddrs(list) }
     for entry in sequence(first: first, next: { $0.pointee.ifa_next }) {
       let interface = entry.pointee
-      guard let address = interface.ifa_addr,
-        address.pointee.sa_family == UInt8(AF_INET),
+      if let address = interface.ifa_addr,
         interface.ifa_flags & UInt32(IFF_UP) != 0,
-        String(cString: interface.ifa_name).hasPrefix("utun")
-      else { continue }
+        String(cString: interface.ifa_name).hasPrefix("utun"),
+        isTailnet(address)
+      {
+        return true
+      }
+    }
+    return false
+  }
+
+  /// Whether Tailscale hands this address out: 100.64.0.0/10, or
+  /// fd7a:115c:a1e0::/48, the only one in a tailnet with IPv4 turned off.
+  private func isTailnet(_ address: UnsafeMutablePointer<sockaddr>) -> Bool {
+    switch Int32(address.pointee.sa_family) {
+    case AF_INET:
       let ip = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
         UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
       }
-      // 100.64.0.0/10, where tailnet addresses live.
-      // shortcut: a tailnet with IPv4 turned off is not seen, check
-      // fd7a:115c:a1e0::/48 too if anyone runs one.
-      if ip & 0xFFC0_0000 == 0x6440_0000 { return true }
+      return ip & 0xFFC0_0000 == 0x6440_0000
+    case AF_INET6:
+      let ip = address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
+        $0.pointee.sin6_addr
+      }
+      return withUnsafeBytes(of: ip) { $0.starts(with: [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0]) }
+    default:
+      return false
     }
-    return false
   }
 
   func appVersion() throws -> AppVersion {

@@ -32,6 +32,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::grid::Dimensions;
@@ -246,7 +247,7 @@ fn populated_session(variant: &SessionVariant) -> HandoffSession {
         rows: snapshot.rows,
         cell_width: 9,
         cell_height: 18,
-        session_replay: Some(build_session_replay(&snapshot).expect("fixture replay")),
+        session_replay: Some(Arc::new(build_session_replay(&snapshot).expect("fixture replay"))),
         snapshot: Some(snapshot),
         title: Some(format!("title {n}")),
         icon_title: Some(format!("icon {n}")),

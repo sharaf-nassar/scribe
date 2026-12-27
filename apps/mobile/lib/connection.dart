@@ -1012,12 +1012,22 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     if (event is KeyUpEvent || busy || !canType || keyboard.isMetaPressed) {
       return false;
     }
+    final down = keyboard.logicalKeysPressed;
     final held =
         _mods |
         (keyboard.isShiftPressed ? modShift : 0) |
-        (keyboard.isAltPressed ? modAlt : 0) |
+        (down.contains(LogicalKeyboardKey.altLeft) ? modAlt : 0) |
         (keyboard.isControlPressed ? modControl : 0);
-    final stroke = terminalStroke(event.logicalKey, event.character, held);
+    final stroke = terminalStroke(
+      event.logicalKey,
+      event.character,
+      held,
+      // Android reports AltGr as the right Alt, and an iPhone keyboard's
+      // right Option does the same job.
+      altGr:
+          down.contains(LogicalKeyboardKey.altRight) ||
+          down.contains(LogicalKeyboardKey.altGraph),
+    );
     if (stroke == null) return false;
     // A held key repeats only as fast as the link delivers it.
     if (event is! KeyRepeatEvent || _strokes.isEmpty) enqueue(stroke);

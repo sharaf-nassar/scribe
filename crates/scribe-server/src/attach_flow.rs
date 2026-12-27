@@ -289,6 +289,7 @@ async fn apply_attach_size(
     let target = TerminalGridTarget {
         session_id,
         term: Arc::clone(&entry.term),
+        term_commit: Arc::clone(&entry.term_commit),
         images: Arc::clone(&entry.terminal_images),
         client_writer: Arc::clone(&entry.client_writer),
         sharing: Arc::clone(&entry.image_sharing),

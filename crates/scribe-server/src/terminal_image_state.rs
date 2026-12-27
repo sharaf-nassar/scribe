@@ -4072,13 +4072,17 @@ pub fn flush_terminal_observed<T: EventListener>(
 }
 
 /// Exact production lock/orchestrator path for synchronized-update timeout flush.
+/// `after_flush` runs under the same `Term` lock.
 pub async fn flush_terminal_observed_production<T: EventListener>(
     observer: &TerminalGridObserverHandle,
     term: &Arc<tokio::sync::Mutex<Term<T>>>,
     ansi_processor: &mut AnsiProcessor,
+    after_flush: impl FnOnce(),
 ) -> ObservedTerminalGridSpan {
     let mut term_guard = term.lock().await;
-    flush_terminal_observed(observer, &mut *term_guard, ansi_processor)
+    let span = flush_terminal_observed(observer, &mut *term_guard, ansi_processor);
+    after_flush();
+    span
 }
 
 /// Synchronize the session observer after production `Term::resize`. Alacritty

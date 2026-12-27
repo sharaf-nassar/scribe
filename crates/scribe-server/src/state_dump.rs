@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use scribe_common::app::current_state_dir;
+use scribe_common::ids::SessionId;
 use scribe_common::screen_replay::SessionReplay;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
@@ -48,12 +49,10 @@ use crate::workspace_transfer::TransferGate;
 
 /// How often the dump task samples the dirty generation.
 ///
-/// Every tick that finds new activity re-snapshots and re-encodes every live
-/// session, so this is a full-state checkpoint, not an incremental log; 30 s
+/// A tick that finds new activity re-snapshots and re-encodes only the sessions
+/// whose Term changed (see [`ReplayCache`]), then rewrites the whole file; 30 s
 /// keeps that work off any hot path while bounding crash loss to well under a
 /// scrollback's worth of context.
-// ponytail: full-state dump per dirty interval; switch to per-session dirty
-// tracking with cached replays if profiling ever shows the 30 s tick mattering.
 pub const DUMP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Serialized dumps above this are skipped, mirroring the handoff receiver's
@@ -91,13 +90,20 @@ static DUMP_GENERATION: AtomicU64 = AtomicU64::new(0);
 static DUMPED_LIVE_SESSIONS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Note that server state changed since the last dump. Called from the PTY
-/// feed funnels, hook ingress, the session lifecycle funnels, and the
-/// workspace-manager mutators; a relaxed increment so the hot paths pay one
-/// uncontended atomic.
+/// Note that server state changed since the last dump. Called for every Term
+/// mutation ([`crate::ipc_server::TermCommit`]), hook ingress, the session
+/// lifecycle funnels, and the workspace-manager mutators; one atomic increment,
+/// which publishes the Term revision moved just before it to the dump task.
 pub fn mark_dirty() {
-    DUMP_GENERATION.fetch_add(1, Ordering::Relaxed);
+    DUMP_GENERATION.fetch_add(1, Ordering::Release);
 }
+
+/// Each live session's last encoded replay, with the
+/// [`TermCommit`](crate::ipc_server::TermCommit) revision it was taken at.
+///
+/// Owned by the dump task, so it stays in memory: terminal contents reach the
+/// disk only inside the sealed dump.
+pub type ReplayCache = HashMap<SessionId, (u64, Arc<SessionReplay>)>;
 
 /// Recovered per-session content from a previous server process, keyed by
 /// env-envelope id (the client's launch id). Shared with the `CreateSession`
@@ -113,38 +119,63 @@ fn dump_path() -> Option<PathBuf> {
 ///
 /// A state with zero sessions removes the file instead: there is nothing to
 /// recover, and stale ciphertext should not outlive the sessions it described.
+///
+/// With `replays`, only sessions whose Term changed since are re-encoded; with
+/// `None`, every session is.
 pub async fn dump_now(
     live_sessions: &LiveSessionRegistry,
     workspace_manager: &Arc<RwLock<WorkspaceManager>>,
     github_ci_tracker: &GithubCiTrackerHandle,
     workspace_transfers: &TransferGate,
+    replays: Option<&mut ReplayCache>,
 ) -> bool {
     let Some(path) = dump_path() else {
         return false;
     };
-    let (mut state, _fds) = handoff::serialize_state(
-        live_sessions,
-        workspace_manager,
-        github_ci_tracker,
-        workspace_transfers,
-    )
-    .await;
+    if live_sessions.read().await.is_empty() {
+        if let Some(replays) = replays {
+            replays.clear();
+        }
+        remove_dump_of_ended_sessions(&path);
+        return true;
+    }
+    DUMPED_LIVE_SESSIONS.store(true, Ordering::Relaxed);
+    // Before any session is encoded: without a key nothing can be written.
+    let Some(dek) = dump_dek_for_write().await else {
+        if let Some(replays) = replays {
+            replays.clear();
+        }
+        return false;
+    };
+    let (mut state, _fds) = if let Some(replays) = replays {
+        handoff::serialize_state_for_dump(
+            live_sessions,
+            workspace_manager,
+            github_ci_tracker,
+            workspace_transfers,
+            replays,
+        )
+        .await
+    } else {
+        handoff::serialize_state(
+            live_sessions,
+            workspace_manager,
+            github_ci_tracker,
+            workspace_transfers,
+        )
+        .await
+    };
     // A pane's Program Resume token belongs to its live shell and to nothing
     // on disk; recovery is content-only and never reads it back.
     for session in &mut state.sessions {
         session.program_resume = crate::program_resume::ProgramResumeState::default();
     }
     if state.sessions.is_empty() {
-        if DUMPED_LIVE_SESSIONS.load(Ordering::Relaxed) {
-            remove_dump_file(&path);
-        }
+        // The last one ended while the key was being read.
+        remove_dump_of_ended_sessions(&path);
         return true;
     }
-    DUMPED_LIVE_SESSIONS.store(true, Ordering::Relaxed);
     let session_count = state.sessions.len();
-    let Some(dek) = dump_dek_for_write().await else {
-        return false;
-    };
     // The MessagePack encode walks every session's replay bytes, so it goes to
     // the blocking pool with the seal and the write instead of holding a
     // runtime worker for the whole payload.
@@ -213,6 +244,7 @@ pub fn spawn_dump_task(
         // came up with restored (handoff) sessions writes its first dump on
         // the first tick even before new output arrives.
         let mut dumped_generation = DUMP_GENERATION.load(Ordering::Relaxed).wrapping_sub(1);
+        let mut replays = ReplayCache::new();
         loop {
             tokio::time::sleep(DUMP_INTERVAL).await;
             // Every tick, dirty or not: a cold start is not the only time a
@@ -222,7 +254,8 @@ pub fn spawn_dump_task(
             expire_stale_rejected_dump();
             // Sampled before collection: a mutation landing mid-dump keeps the
             // generation ahead, so the next tick re-dumps rather than losing it.
-            let generation = DUMP_GENERATION.load(Ordering::Relaxed);
+            // Acquire pairs with `mark_dirty`, for the Term revisions read next.
+            let generation = DUMP_GENERATION.load(Ordering::Acquire);
             if generation == dumped_generation {
                 continue;
             }
@@ -231,6 +264,7 @@ pub fn spawn_dump_task(
                 &workspace_manager,
                 &github_ci_tracker,
                 &workspace_transfers,
+                Some(&mut replays),
             )
             .await
             {
@@ -386,7 +420,9 @@ fn recovered_map_from_state(state: HandoffState) -> HashMap<String, SessionRepla
     state
         .sessions
         .into_iter()
-        .filter_map(|session| Some((session.env_envelope_id?, session.session_replay?)))
+        .filter_map(|session| {
+            Some((session.env_envelope_id?, Arc::unwrap_or_clone(session.session_replay?)))
+        })
         .collect()
 }
 
@@ -408,6 +444,13 @@ async fn dump_dek_for_write() -> Option<Dek> {
             warn!(%error, "state dump key unavailable; skipping dump");
             None
         }
+    }
+}
+
+/// Remove the dump of a process whose sessions have all ended.
+fn remove_dump_of_ended_sessions(path: &Path) {
+    if DUMPED_LIVE_SESSIONS.load(Ordering::Relaxed) {
+        remove_dump_file(path);
     }
 }
 
@@ -485,16 +528,18 @@ mod tests {
             child_pid: 1,
             cell_width: 8,
             cell_height: 16,
-            session_replay: replay.then(|| SessionReplay {
-                cols: 80,
-                rows: 24,
-                scrollback_rows: 0,
-                cursor_col: 0,
-                cursor_row: 0,
-                cursor_style: scribe_common::screen::CursorStyle::Block,
-                cursor_visible: true,
-                alt_screen: false,
-                replay_zstd: vec![1, 2, 3],
+            session_replay: replay.then(|| {
+                Arc::new(SessionReplay {
+                    cols: 80,
+                    rows: 24,
+                    scrollback_rows: 0,
+                    cursor_col: 0,
+                    cursor_row: 0,
+                    cursor_style: scribe_common::screen::CursorStyle::Block,
+                    cursor_visible: true,
+                    alt_screen: false,
+                    replay_zstd: vec![1, 2, 3],
+                })
             }),
             shell_name: String::from("bash"),
             env_envelope_id: envelope_id.map(str::to_owned),

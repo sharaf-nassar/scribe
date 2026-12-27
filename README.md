@@ -306,7 +306,7 @@ trust = [
 ]
 ```
 
-A command no rule names comes back as a plain shell, not as the program without its flags: a Pi started with a read-only tool list never returns with every tool. The command runs through your shell after its startup files, each argument is passed as data and never as shell text, and the tab closes when the program exits. Bash, zsh, and fish are supported; panes running any other shell get no token. A server running as root keeps the protocol off unless `allow_root = true`.
+A command no rule names comes back as a plain shell, not as the program without its flags: a Pi started with a read-only tool list never returns with every tool. The command runs through your shell after its startup files, each argument is passed as data and never as shell text, and the tab closes when the program exits. Bash, zsh, fish, Nushell, and PowerShell are supported; panes running any other shell get no token. When a program that reported started another one that also did, only the first comes back, since it is expected to bring back what it started. A server running as root keeps the protocol off unless `allow_root = true`.
 
 </details>
 

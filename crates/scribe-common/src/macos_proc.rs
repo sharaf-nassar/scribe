@@ -56,6 +56,16 @@ mod imp {
     /// `child_identity` module: the kernel never rewrites a live process's
     /// start time, so the pair (PID, start time) survives PID reuse.
     pub fn macos_proc_start_time(pid: i32) -> Option<(u64, u64)> {
+        let info = bsd_info(pid)?;
+        Some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+    }
+
+    /// Read the pid of `pid`'s parent process.
+    pub fn macos_proc_parent(pid: i32) -> Option<u32> {
+        Some(bsd_info(pid)?.pbi_ppid)
+    }
+
+    fn bsd_info(pid: i32) -> Option<libc::proc_bsdinfo> {
         use std::mem::MaybeUninit;
         use std::os::raw::c_void;
 
@@ -78,8 +88,7 @@ mod imp {
             return None;
         }
 
-        let info = unsafe { info.assume_init() };
-        Some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+        Some(unsafe { info.assume_init() })
     }
 
     pub fn macos_proc_exe_path(pid: i32) -> Option<std::path::PathBuf> {
@@ -193,7 +202,9 @@ mod imp {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{macos_proc_args, macos_proc_cwd, macos_proc_exe_path, macos_proc_start_time};
+pub use imp::{
+    macos_proc_args, macos_proc_cwd, macos_proc_exe_path, macos_proc_parent, macos_proc_start_time,
+};
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {

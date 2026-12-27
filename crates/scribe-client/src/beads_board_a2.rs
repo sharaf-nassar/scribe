@@ -74,6 +74,8 @@ pub const GHOST_RADIUS: f32 = 3.0;
 pub const DRAG_SOURCE_OPACITY: f32 = 0.38;
 /// One lane head's own height (A2-G3).
 pub const HEAD_H: f32 = 17.0;
+/// Gap between a lane or drawer head's name and its count.
+pub const HEAD_GAP: f32 = 8.0;
 /// A lane head's state seam (A2-G3).
 pub const SEAM_H: f32 = 2.0;
 /// The header hairline band across the whole strip: `LANES_PADDING_TOP +
@@ -274,6 +276,29 @@ pub struct A2Input<'a> {
     pub board_width: f32,
     pub board_height: f32,
     pub text_scale: f32,
+    pub heads: HeadWidths,
+}
+
+/// What the three always-present lane heads measure in the fonts they paint
+/// in. Taken as data because this module has no font shaper, and the same
+/// value has to reach painting and hit testing.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HeadWidths {
+    pub backlog: f32,
+    pub ready: f32,
+    pub in_progress: f32,
+    /// One count digit. The count's face is monospace, so a count that gains
+    /// a digit needs no new measurement.
+    pub digit: f32,
+}
+
+impl HeadWidths {
+    /// The width a head needs to show `name` and `total` whole.
+    fn legible(self, name: f32, total: u32) -> f32 {
+        let digits = count_to_f32(total.to_string().len());
+        // GPUI rounds each text box up to a whole pixel.
+        name.ceil() + HEAD_GAP + (digits * self.digit).ceil()
+    }
 }
 
 /// A lane's copy for holding nothing, queue-specific per A2-S5.
@@ -371,10 +396,10 @@ pub struct A2Layout<'a> {
 /// narrow, short, oddly scaled, or far out of scroll range, clamps to a safe
 /// (non-negative, non-overflowing, in-range) layout rather than refusing.
 pub fn layout(input: A2Input<'_>, scroll: LaneScroll) -> A2Layout<'_> {
-    let A2Input { snapshot, rail, board_width, board_height, text_scale } = input;
+    let A2Input { snapshot, rail, board_width, board_height, text_scale, heads } = input;
     let visible_rows = visible_row_count(board_height, text_scale);
     let row_height = ROW_H * valid_text_scale(text_scale);
-    let allocation = rail_allocation(snapshot, rail, board_width, text_scale);
+    let allocation = rail_allocation(snapshot, rail, board_width, (heads, text_scale));
     let widths = allocation.widths;
     let blocked_total = snapshot.blocked_total;
 
@@ -757,11 +782,11 @@ impl RailWidths {
 /// over the strip's whole height, headband and floor included, since a
 /// pointer above or below a lane still names that lane and nothing else.
 pub fn queue_at(input: A2Input<'_>, x: f32, y: f32) -> Option<BeadsIssueQueue> {
-    let A2Input { snapshot, rail, board_width, board_height, text_scale } = input;
+    let A2Input { snapshot, rail, board_width, board_height, text_scale, heads } = input;
     if !(0.0..board_width).contains(&x) || !(0.0..board_height).contains(&y) {
         return None;
     }
-    let allocation = rail_allocation(snapshot, rail, board_width, text_scale);
+    let allocation = rail_allocation(snapshot, rail, board_width, (heads, text_scale));
     // An open drawer lies over the lanes without reflowing them (A2-G8,
     // A2-I1), so inside its bounds it owns the pointer rather than the track
     // it happens to cover.
@@ -797,10 +822,15 @@ pub fn rail_widths(
     snapshot: &BeadsBoardSnapshot,
     rail: RailState,
     board_width: f32,
-    text_scale: f32,
+    text: (HeadWidths, f32),
 ) -> RailWidths {
-    rail_allocation(snapshot, rail, board_width, text_scale).widths
+    rail_allocation(snapshot, rail, board_width, text).widths
 }
+
+/// The narrowest a pin may squeeze a lane that holds work to, at text scale
+/// 1.0 (A2-R2). Much below this a row's id and age run into each other, which
+/// is well before the lane's own head stops fitting.
+const MIN_SQUEEZED_LANE_W: f32 = 101.0;
 
 #[derive(Debug, Clone, Copy)]
 struct RailAllocation {
@@ -817,41 +847,48 @@ fn rail_allocation(
     snapshot: &BeadsBoardSnapshot,
     requested: RailState,
     board_width: f32,
-    text_scale: f32,
+    (heads, text_scale): (HeadWidths, f32),
 ) -> RailAllocation {
-    let widths = requested_rail_widths(snapshot, requested, board_width, text_scale);
+    let widths = requested_rail_widths(snapshot, requested, board_width, heads);
     let has_pin = requested.blocked == CollapsedLaneState::Pinned
         || requested.done == CollapsedLaneState::Pinned;
-    if !has_pin || !active_lanes_starved(widths, text_scale) {
+    if !has_pin || !active_lanes_starved(widths, snapshot, (heads, text_scale)) {
         return RailAllocation { rail: requested, widths };
     }
 
     let rail =
         RailState { blocked: collapse_pin(requested.blocked), done: collapse_pin(requested.done) };
-    RailAllocation { rail, widths: requested_rail_widths(snapshot, rail, board_width, text_scale) }
+    RailAllocation { rail, widths: requested_rail_widths(snapshot, rail, board_width, heads) }
 }
 
 fn collapse_pin(state: CollapsedLaneState) -> CollapsedLaneState {
     if state == CollapsedLaneState::Pinned { CollapsedLaneState::Tab } else { state }
 }
 
-fn active_lanes_starved(widths: RailWidths, text_scale: f32) -> bool {
+fn active_lanes_starved(
+    widths: RailWidths,
+    snapshot: &BeadsBoardSnapshot,
+    (heads, text_scale): (HeadWidths, f32),
+) -> bool {
+    let min_with_work = MIN_SQUEEZED_LANE_W * valid_text_scale(text_scale);
     [
-        (widths.backlog, queue_name(BeadsIssueQueue::Backlog)),
-        (widths.ready, queue_name(BeadsIssueQueue::Ready)),
-        (widths.in_progress, queue_name(BeadsIssueQueue::InProgress)),
+        (widths.backlog, heads.backlog, snapshot.backlog_total),
+        (widths.ready, heads.ready, snapshot.ready_total),
+        (widths.in_progress, heads.in_progress, snapshot.in_progress_total),
     ]
     .into_iter()
-    .any(|(width, name)| width + 0.01 < legible_header_width(name, text_scale))
+    .any(|(width, name, total)| {
+        let min = if total > 0 { min_with_work } else { heads.legible(name, total) };
+        width + 0.01 < min
+    })
 }
 
 fn requested_rail_widths(
     snapshot: &BeadsBoardSnapshot,
     rail: RailState,
     board_width: f32,
-    text_scale: f32,
+    heads: HeadWidths,
 ) -> RailWidths {
-    let text_scale = valid_text_scale(text_scale);
     let board_width = if board_width.is_finite() { board_width.max(0.0) } else { 0.0 };
     let blocked_pinned = rail.blocked == CollapsedLaneState::Pinned;
     let done_pinned = rail.done == CollapsedLaneState::Pinned;
@@ -876,20 +913,19 @@ fn requested_rail_widths(
     } else {
         active_lane_widths(ActiveLaneWants {
             backlog: ActiveLane {
-                name: queue_name(BeadsIssueQueue::Backlog),
+                legible: heads.legible(heads.backlog, snapshot.backlog_total),
                 nonempty: backlog_nonempty,
             },
             ready: ActiveLane {
-                name: queue_name(BeadsIssueQueue::Ready),
+                legible: heads.legible(heads.ready, snapshot.ready_total),
                 nonempty: ready_nonempty,
             },
             in_progress: ActiveLane {
-                name: queue_name(BeadsIssueQueue::InProgress),
+                legible: heads.legible(heads.in_progress, snapshot.in_progress_total),
                 nonempty: in_progress_nonempty,
             },
             pinned_count,
             available,
-            text_scale,
         })
     };
 
@@ -902,11 +938,11 @@ fn requested_rail_widths(
     }
 }
 
-/// One active (never-collapsible) lane's name and whether it holds work,
+/// One active (never-collapsible) lane's legible head width and whether it holds work,
 /// bundled together because [`active_lane_widths`] always needs both at once.
 #[derive(Debug, Clone, Copy)]
 struct ActiveLane {
-    name: &'static str,
+    legible: f32,
     nonempty: bool,
 }
 
@@ -917,28 +953,26 @@ struct ActiveLaneWants {
     in_progress: ActiveLane,
     pinned_count: usize,
     available: f32,
-    text_scale: f32,
 }
 
 /// This lane's share of `available` if it turns out empty: nothing, if it
 /// holds work (an occupied lane's width comes from `unit` instead).
-fn empty_want(lane: ActiveLane, text_scale: f32) -> f32 {
-    if lane.nonempty { 0.0 } else { legible_header_width(lane.name, text_scale) }
+fn empty_want(lane: ActiveLane) -> f32 {
+    if lane.nonempty { 0.0 } else { lane.legible }
 }
 
 /// The non-degenerate half of [`rail_widths`]: at least one active lane holds
 /// work, or a lane is pinned, so there is always a nonzero total share to
 /// divide the pool by.
 fn active_lane_widths(wants: ActiveLaneWants) -> (f32, f32, f32, f32) {
-    let ActiveLaneWants { backlog, ready, in_progress, pinned_count, available, text_scale } =
-        wants;
+    let ActiveLaneWants { backlog, ready, in_progress, pinned_count, available } = wants;
     let n_nonempty = usize::from(backlog.nonempty)
         + usize::from(ready.nonempty)
         + usize::from(in_progress.nonempty);
 
-    let backlog_empty_want = empty_want(backlog, text_scale);
-    let ready_empty_want = empty_want(ready, text_scale);
-    let in_progress_empty_want = empty_want(in_progress, text_scale);
+    let backlog_empty_want = empty_want(backlog);
+    let ready_empty_want = empty_want(ready);
+    let in_progress_empty_want = empty_want(in_progress);
     let empty_want_total = backlog_empty_want + ready_empty_want + in_progress_empty_want;
 
     let (backlog_empty_width, ready_empty_width, in_progress_empty_width, pool) =
@@ -971,19 +1005,6 @@ fn active_lane_widths(wants: ActiveLaneWants) -> (f32, f32, f32, f32) {
         if in_progress.nonempty { unit } else { in_progress_empty_width },
         unit,
     )
-}
-
-/// ponytail: a character-count estimate of an empty lane's own legible head
-/// width ("their measured legible header width" per specs/028's
-/// narrow-region allocation decision) -- base head padding/gap/count-digit
-/// allowance plus a flat width per name character, scaled with the text --
-/// rather than real glyph shaping, which this renderer-independent model has
-/// no font shaper to perform. Upgrade path: replace with a GPUI text-system
-/// measurement in the render bead if a header ever visibly clips.
-fn legible_header_width(name: &str, text_scale: f32) -> f32 {
-    const CHAR_WIDTH: f32 = 7.0;
-    const BASE: f32 = 24.0;
-    (BASE + count_to_f32(name.chars().count()) * CHAR_WIDTH) * valid_text_scale(text_scale)
 }
 
 fn valid_text_scale(text_scale: f32) -> f32 {
@@ -1138,20 +1159,21 @@ mod tests {
         }
     }
 
+    /// The heads as GPUI measured them on one Linux desktop.
+    const HEADS: HeadWidths =
+        HeadWidths { backlog: 41.91, ready: 29.48, in_progress: 57.86, digit: 6.6 };
+
     // ---- sparse real state (the mock's "Collapsed -- real state") --------
 
     #[test]
     fn sparse_real_state_gives_empty_lanes_their_own_legible_width() {
         let snapshot = snapshot_with(0, 0, 2, 4, 559);
-        let widths = rail_widths(&snapshot, all_tabs(), 1200.0, 1.0);
+        let widths = rail_widths(&snapshot, all_tabs(), 1200.0, (HEADS, 1.0));
 
-        assert!(widths.backlog > 0.0 && widths.ready > 0.0);
-        // "In progress" is a longer head label than "Ready": a content-aware
-        // empty-lane width is not one flat constant shared by every queue.
-        assert!(
-            widths.ready < legible_header_width("In progress", 1.0),
-            "an empty Ready lane should not need as much as In progress's own label"
-        );
+        // Each empty lane keeps its own measured name, the gap, and its one
+        // count digit, each rounded up to a whole pixel.
+        assert!(close(widths.backlog, 42.0 + HEAD_GAP + 7.0));
+        assert!(close(widths.ready, 30.0 + HEAD_GAP + 7.0));
         assert!(close(widths.blocked, TAB_W) && close(widths.done, TAB_W));
         // The sole nonempty active lane takes the entire remaining pool.
         let fixed = LANES_PADDING_LEFT + LANES_PADDING_RIGHT + RAIL_GAPS + TAB_W * 2.0;
@@ -1187,6 +1209,7 @@ mod tests {
                 board_width: 1200.0,
                 board_height: BEADS_BOARD_HEIGHT,
                 text_scale: 1.0,
+                heads: HEADS,
             },
             LaneScroll::default(),
         );
@@ -1210,7 +1233,7 @@ mod tests {
     fn pinned_blocked_busy_state_uses_three_equal_shares_plus_a_pinned_share() {
         let snapshot = snapshot_with(12, 4, 5, 4, 559);
         let rail = RailState { blocked: CollapsedLaneState::Pinned, done: CollapsedLaneState::Tab };
-        let widths = rail_widths(&snapshot, rail, 1200.0, 1.0);
+        let widths = rail_widths(&snapshot, rail, 1200.0, (HEADS, 1.0));
 
         assert!(close(widths.backlog, widths.ready));
         assert!(close(widths.ready, widths.in_progress));
@@ -1249,6 +1272,7 @@ mod tests {
                 board_width: 1200.0,
                 board_height: BEADS_BOARD_HEIGHT,
                 text_scale: 1.0,
+                heads: HEADS,
             },
             LaneScroll::default(),
         );
@@ -1293,6 +1317,7 @@ mod tests {
             board_width: 1200.0,
             board_height: BEADS_BOARD_HEIGHT,
             text_scale: 1.0,
+            heads: HEADS,
         }
     }
 
@@ -1504,7 +1529,7 @@ mod tests {
         width: f32,
         scale: f32,
     ) {
-        let w = rail_widths(snapshot, rail, width, scale);
+        let w = rail_widths(snapshot, rail, width, (HEADS, scale));
         for value in [w.backlog, w.ready, w.in_progress, w.blocked, w.done] {
             assert!(value.is_finite() && value >= 0.0, "negative/NaN width at board_width={width}");
         }
@@ -1542,6 +1567,7 @@ mod tests {
                 board_width: MIN_BOARD_W,
                 board_height: BEADS_BOARD_HEIGHT,
                 text_scale: 1.6,
+                heads: HEADS,
             },
             LaneScroll::default(),
         );
@@ -1556,10 +1582,25 @@ mod tests {
                 board_width: 1200.0,
                 board_height: BEADS_BOARD_HEIGHT,
                 text_scale: 1.6,
+                heads: HEADS,
             },
             LaneScroll::default(),
         );
         assert_eq!(restored.rail, requested, "widening restores the persisted pin");
+
+        // Half a default window at text scale 1.0: every head still fits, but
+        // the rows under it do not.
+        let half = A2Input {
+            snapshot: &snapshot,
+            rail: requested,
+            board_width: 484.0,
+            board_height: BEADS_BOARD_HEIGHT,
+            text_scale: 1.0,
+            heads: HEADS,
+        };
+        assert_eq!(layout(half, LaneScroll::default()).rail, all_tabs());
+        let floor = A2Input { board_width: MIN_BOARD_W, ..half };
+        assert_eq!(layout(floor, LaneScroll::default()).rail, requested);
     }
 
     #[test]
@@ -1601,6 +1642,7 @@ mod tests {
                         board_width: width,
                         board_height: height,
                         text_scale: scale,
+                        heads: HEADS,
                     },
                     LaneScroll::default(),
                 );
@@ -1625,13 +1667,14 @@ mod tests {
             board_width: 1200.0,
             board_height: BEADS_BOARD_HEIGHT,
             text_scale: 1.0,
+            heads: HEADS,
         }
     }
 
     /// Every track's own midpoint must hit its own queue, walking the rail
     /// left to right exactly as the renderer lays it out.
     fn assert_every_track_midpoint_hits_itself(snapshot: &BeadsBoardSnapshot, rail: RailState) {
-        let widths = rail_widths(snapshot, rail, 1200.0, 1.0);
+        let widths = rail_widths(snapshot, rail, 1200.0, (HEADS, 1.0));
         let mut left = LANES_PADDING_LEFT;
         for (queue, width) in widths.tracks() {
             assert_eq!(

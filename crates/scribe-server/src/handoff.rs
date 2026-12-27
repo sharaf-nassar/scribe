@@ -62,6 +62,7 @@ use scribe_common::socket::{current_uid, handoff_socket_path, server_socket_path
 pub use crate::workspace_manager::HandoffWindowState;
 
 use crate::ipc_server::{LiveSessionRegistry, SocketTakeover};
+use crate::state_dump::ReplayCache;
 use crate::workspace_manager::WorkspaceManager;
 use crate::workspace_transfer::{TransferGate, TransferLedgerEntry};
 
@@ -294,7 +295,7 @@ pub struct HandoffSession {
     /// the only carrier of pre-handoff screen content. A session whose replay
     /// is absent or undecodable is restored with a blank screen.
     #[serde(default)]
-    pub session_replay: Option<SessionReplay>,
+    pub session_replay: Option<Arc<SessionReplay>>,
     /// Last-known terminal title. `#[serde(default)]` for backward compat with
     /// old servers that did not include this field.
     #[serde(default)]
@@ -1186,14 +1187,40 @@ pub async fn serialize_state(
     github_ci_tracker: &crate::github_ci::GithubCiTrackerHandle,
     workspace_transfers: &TransferGate,
 ) -> (HandoffState, Vec<Arc<OwnedFd>>) {
-    collect_state(live_sessions, workspace_manager, github_ci_tracker, workspace_transfers, None)
-        .await
+    collect_state(
+        live_sessions,
+        workspace_manager,
+        github_ci_tracker,
+        workspace_transfers,
+        SessionCapture::Fresh,
+    )
+    .await
+}
+
+/// [`serialize_state`] for the periodic crash-recovery dump: a session whose
+/// Term did not change reuses its replay in `replays`. Everything else is read
+/// fresh.
+pub(crate) async fn serialize_state_for_dump(
+    live_sessions: &LiveSessionRegistry,
+    workspace_manager: &Arc<RwLock<WorkspaceManager>>,
+    github_ci_tracker: &crate::github_ci::GithubCiTrackerHandle,
+    workspace_transfers: &TransferGate,
+    replays: &mut ReplayCache,
+) -> (HandoffState, Vec<Arc<OwnedFd>>) {
+    collect_state(
+        live_sessions,
+        workspace_manager,
+        github_ci_tracker,
+        workspace_transfers,
+        SessionCapture::Reusing(replays),
+    )
+    .await
 }
 
 /// [`serialize_state`] for the handoff itself: `readers` is extended to cover
 /// exactly the sessions that are serialized, so none of them is snapshotted
-/// with its PTY reader still running. The crash-recovery dump uses
-/// [`serialize_state`] and pauses nothing.
+/// with its PTY reader still running, and every snapshot is fresh. The
+/// crash-recovery dump pauses nothing.
 pub(crate) async fn serialize_state_for_handoff(
     sources: HandoffSources<'_>,
     readers: &mut crate::session_exit::ReaderPause,
@@ -1203,9 +1230,19 @@ pub(crate) async fn serialize_state_for_handoff(
         sources.workspace_manager,
         sources.github_ci_tracker,
         sources.workspace_transfers,
-        Some((readers, sources.timeouts.reader_pause)),
+        SessionCapture::Paused(readers, sources.timeouts.reader_pause),
     )
     .await
+}
+
+/// How [`collect_state`] captures the live sessions.
+enum SessionCapture<'a> {
+    /// Snapshot every Term with the readers live.
+    Fresh,
+    /// Snapshot every Term after parking its reader, waiting at most this long.
+    Paused(&'a mut crate::session_exit::ReaderPause, Duration),
+    /// Snapshot only the Terms that changed since these replays.
+    Reusing(&'a mut ReplayCache),
 }
 
 async fn collect_state(
@@ -1213,7 +1250,7 @@ async fn collect_state(
     workspace_manager: &Arc<RwLock<WorkspaceManager>>,
     github_ci_tracker: &crate::github_ci::GithubCiTrackerHandle,
     workspace_transfers: &TransferGate,
-    cover: Option<(&mut crate::session_exit::ReaderPause, Duration)>,
+    capture: SessionCapture<'_>,
 ) -> (HandoffState, Vec<Arc<OwnedFd>>) {
     // Hold the transfer gate across the whole capture (spec 029 C4): a
     // workspace transaction mutates live-session, share, and workspace
@@ -1221,12 +1258,15 @@ async fn collect_state(
     // a half-moved workspace. Under the gate this snapshot is strictly pre- or
     // post-transaction state, and the ledger it serializes matches.
     let transfers = workspace_transfers.lock().await;
-    let (sessions, fds) = match cover {
-        Some((readers, timeout)) => {
+    let (sessions, fds) = match capture {
+        SessionCapture::Paused(readers, timeout) => {
             crate::ipc_server::serialize_paused_live_for_handoff(live_sessions, readers, timeout)
                 .await
         }
-        None => crate::ipc_server::serialize_live_for_handoff(live_sessions).await,
+        SessionCapture::Reusing(replays) => {
+            crate::ipc_server::serialize_live_for_dump(live_sessions, replays).await
+        }
+        SessionCapture::Fresh => crate::ipc_server::serialize_live_for_handoff(live_sessions).await,
     };
     let (workspaces, workspace_tree, windows) =
         workspace_manager.read().await.serialize_for_handoff();

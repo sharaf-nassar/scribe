@@ -29,9 +29,9 @@ use std::{
 };
 
 use gpui::{
-    Animation, AnimationExt as _, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context,
-    DragMoveEvent, ElementId, Entity, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    Animation, AnimationExt as _, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds,
+    ClickEvent, Context, DragMoveEvent, ElementId, Entity, FocusHandle, Focusable, KeyDownEvent,
+    KeyUpEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Render, ScrollWheelEvent, Size, StyleRefinement, Subscription,
     Task, TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
     WindowHandle, WindowOptions, canvas, div, ease_out_quint, point, prelude::*, px, relative,
@@ -179,12 +179,13 @@ use scribe_client::{
     tab_drop_motion::{GapSlot, TabDropMotion, TabDropTarget},
     tab_session::{TabAddress, TabEntry, TabSessions, WorkspaceTabs},
     titlebar::{
-        DropGaps, GHOST_LIFT, StandaloneBadge, StripSlot, TAB_DRAG_ANIMATION_MS, TAB_MAX_WIDTH,
-        TAB_MIN_WIDTH, TAB_RUN_INSET, TAB_WIDTH, TabActivationSource, TabCellState, TabContent,
-        TabDrag, TabDragGhost, TitlebarDropPreview, TitlebarEvent, TitlebarView,
-        TitlebarWorkspaceDragSource, magnifier_icon, narrowed_slot, new_window_chip, open_tab_edge,
-        project_pill, project_pill_beads, project_pill_label, project_range, strip_slots, tab_cell,
-        tab_foreground, tab_hover_tone,
+        DropGaps, GHOST_LIFT, StandaloneBadge, StripSlot, TAB_CONTROL_WIDTH, TAB_DRAG_ANIMATION_MS,
+        TAB_MAX_WIDTH, TAB_MIN_WIDTH, TAB_RUN_INSET, TAB_WIDTH, TabActivationSource, TabCellState,
+        TabContent, TabControl, TabDrag, TabDragGhost, TabKey, TitlebarDropPreview, TitlebarEvent,
+        TitlebarView, TitlebarWorkspaceDragSource, keyboard_focus_ring, magnifier_icon,
+        narrowed_slot, new_window_chip, open_tab_edge, project_pill, project_pill_beads,
+        project_pill_label, project_range, strip_slots, tab_cell, tab_control, tab_foreground,
+        tab_hover_tone, tab_key,
     },
 };
 use scribe_common::agent::{
@@ -294,8 +295,8 @@ fn client_argument_exit(mode: &ClientMode) -> Option<std::process::ExitCode> {
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 static PROCESS_SHUTDOWN: OnceLock<Arc<ProcessShutdown>> = OnceLock::new();
 thread_local! {
-    /// Owner-local recency target for a duplicate launch's focus handoff.
-    // ponytail: persist recency only if restore-child windows must win handoffs.
+    /// This process's most recent terminal window, for a duplicate launch's
+    /// focus handoff. [`TerminalFocusBroker`] picks between processes.
     static RECENT_TERMINAL_WINDOW: RefCell<Option<WindowHandle<TerminalView>>> = const {
         RefCell::new(None)
     };
@@ -386,11 +387,11 @@ const PANE_BORDER_WIDTH: f32 = 1.0;
 const AI_BORDER_WIDTH: f32 = 1.0;
 
 /// Corner radius of a pane card. The card's own fill and border round
-/// correctly; children paint under GPUI's rectangular content mask, so a
-/// full-background application's corner cells can square off the curve.
-// ponytail: rectangular content mask — thread corner radii into the grid's
-// corner cell-bg quads if that artifact ever matters.
+/// correctly; children paint under GPUI's rectangular content mask, so one
+/// that reaches a corner has to round itself.
 const PANE_CARD_RADIUS: f32 = scribe_client::layout::PANE_CARD_RADIUS;
+// The grid starts past the curve, so no cell background can square it off.
+const _: () = assert!(PANE_BORDER_WIDTH + PANE_CONTENT_PADDING >= PANE_CARD_RADIUS);
 
 /// Entrance transition for a toast chip; removal stays timer-owned.
 const TOAST_ENTRANCE: Duration = Duration::from_millis(150);
@@ -2943,14 +2944,6 @@ impl Focusable for TerminalView {
     }
 }
 
-/// One lower workspace region's tab-bar contents.
-///
-/// The titlebar hosts tabs only for regions on the window's top row; a region
-/// stacked below carries this bar at the top of its own rect instead — the
-/// legacy client's per-workspace tab bar, kept out of [`TitlebarView`] because
-/// it needs no drag-reorder or window-move chrome.
-// ponytail: region-bar tabs skip drag-reorder and AccessKit tab stops; route
-// through TitlebarView if either ever matters here.
 /// Marker registering GPUI's native drag for a lower region bar's tab.
 ///
 /// Distinct from the titlebar's own marker so a region drag never wakes
@@ -2997,6 +2990,55 @@ struct RegionTabDragState {
 struct RegionChrome {
     bars: Vec<RegionBarData>,
     drag: Option<RegionTabDragState>,
+    /// Stable tab stops of every lower tab, by the session it shows.
+    tab_focus: HashMap<SessionId, RegionTabFocus>,
+    /// Stable tab stop of each lower bar's Beads button. A region shows one at
+    /// most: only the shown project's pill carries it.
+    beads_focus: HashMap<WorkspaceId, FocusHandle>,
+}
+
+/// One lower tab's own tab stop and those of its two controls.
+#[derive(Clone)]
+struct RegionTabFocus {
+    tab: FocusHandle,
+    mirror: FocusHandle,
+    close: FocusHandle,
+}
+
+impl RegionTabFocus {
+    fn holds_focus(&self, window: &Window) -> bool {
+        [&self.tab, &self.mirror, &self.close].into_iter().any(|focus| focus.is_focused(window))
+    }
+}
+
+impl RegionChrome {
+    /// Whether the keyboard is on a lower tab, one of its controls, or a
+    /// lower Beads button.
+    fn holds_focus(&self, window: &Window) -> bool {
+        self.tab_focus.values().any(|focus| focus.holds_focus(window))
+            || self.beads_focus.values().any(|focus| focus.is_focused(window))
+    }
+
+    /// Adopt the rebuilt bars. A tab keeps its focus handles while any lower
+    /// bar holds it, so a reorder or a move between them keeps the keyboard.
+    fn set_bars(&mut self, bars: Vec<RegionBarData>, cx: &App) {
+        let stop = || cx.focus_handle().tab_index(0).tab_stop(true);
+        let live: HashSet<SessionId> =
+            bars.iter().flat_map(|bar| bar.tabs.iter().map(|tab| tab.0)).collect();
+        self.tab_focus.retain(|session_id, _| live.contains(session_id));
+        for session_id in live {
+            self.tab_focus.entry(session_id).or_insert_with(|| RegionTabFocus {
+                tab: stop(),
+                mirror: stop(),
+                close: stop(),
+            });
+        }
+        self.beads_focus.retain(|id, _| bars.iter().any(|bar| bar.workspace_id == *id));
+        for bar in &bars {
+            self.beads_focus.entry(bar.workspace_id).or_insert_with(stop);
+        }
+        self.bars = bars;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3193,6 +3235,12 @@ struct WindowTabBand {
     lower: bool,
 }
 
+/// One lower workspace region's tab-bar contents.
+///
+/// The titlebar hosts tabs only for regions on the window's top row; a region
+/// stacked below carries this bar at the top of its own rect instead: the
+/// legacy client's per-workspace tab bar, kept out of [`TitlebarView`] because
+/// the view paints it inside the grid, over that region.
 struct RegionBarData {
     /// The region this bar belongs to, keyed by its (server) workspace.
     workspace_id: WorkspaceId,
@@ -3996,6 +4044,10 @@ impl TerminalView {
         // find field opening mid-composition must not leave it painted at the
         // shell cursor.
         let owner_changed = self.keyboard_owner_changed();
+        if let Some(overlay) = &self.find_overlay {
+            let owns_keyboard = self.keyboard_owner() == KeyboardOwner::Find;
+            overlay.update(cx, |view, ctx| view.set_owns_keyboard(owns_keyboard, ctx));
+        }
         let preedit = self.ime.update(cx, |ime, _| {
             if owner_changed {
                 ime.clear();
@@ -4606,8 +4658,22 @@ impl TerminalView {
             let state = if new.is_empty() { "none" } else { new.as_str() };
             tracing::info!(bars = %state, "lower-region tab bars changed");
         }
-        self.region_chrome.bars = bars;
+        self.region_chrome.set_bars(bars, cx);
         (titlebar_data, titlebar_slots)
+    }
+
+    /// Bring the panes and both kinds of tab strip up to this frame.
+    ///
+    /// A lower tab that left takes its focus handles with it. The last painted
+    /// frame still lists them, so [`Self::ensure_focus`] would notice a frame
+    /// late and a key pressed in between would reach nothing.
+    fn sync_strips(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let held = self.region_chrome.holds_focus(window);
+        self.reconcile_panes(cx);
+        self.sync_tabs(cx);
+        if held && !self.region_chrome.holds_focus(window) {
+            window.focus(&self.focus.root, cx);
+        }
     }
 
     fn sync_tabs(&mut self, cx: &mut Context<Self>) {
@@ -12478,18 +12544,94 @@ impl TerminalView {
         if target == drag.current {
             return;
         }
-        let Ok(mut tabs) = self.shared.tabs.lock() else { return };
-        if !tabs.reorder(drag.workspace_id, drag.current, target) {
+        if !self.reorder_region_tab(drag.workspace_id, (drag.current, target), cx) {
             return;
         }
-        drop(tabs);
         drag.current = target;
         drag.reordered = true;
         self.region_chrome.drag = Some(drag);
+    }
+
+    /// Move a lower bar's tab one way for pointer and keyboard alike.
+    fn reorder_region_tab(
+        &mut self,
+        workspace_id: WorkspaceId,
+        (from, to): (usize, usize),
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.shared.tabs.lock().is_ok_and(|mut tabs| tabs.reorder(workspace_id, from, to)) {
+            return false;
+        }
         // Same reason the titlebar reports on every swap: the reported tree is
         // the only place tab order is durable.
         self.report_workspace_tree(cx);
         cx.notify();
+        true
+    }
+
+    /// Run a key on the focused lower tab at `slot`.
+    ///
+    /// Only the strip's own keys are claimed. Tab traversal, shortcuts and
+    /// typing go on to the root handler, which runs them or sends them to the
+    /// terminal, as they do from a focused jump-to-bottom button.
+    fn region_tab_key(
+        &mut self,
+        slot: RegionTabSlot,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let RegionTabSlot { workspace_id, index } = slot;
+        let Some(bar) = self.region_chrome.bars.iter().find(|bar| bar.workspace_id == workspace_id)
+        else {
+            return;
+        };
+        let focus_of = |at: usize| {
+            let session_id = bar.tabs.get(at)?.0;
+            Some((session_id, self.region_chrome.tab_focus.get(&session_id)?.tab.clone()))
+        };
+        // The tab's magnifier and close button bubble their keys through here.
+        let Some((session_id, _)) = focus_of(index).filter(|(_, own)| own.is_focused(window))
+        else {
+            return;
+        };
+        let group = project_range(bar.tabs.iter().map(|(_, tab)| tab), index);
+        let Some(key) = tab_key(event, index, group, bar.tabs.len()) else { return };
+        cx.stop_propagation();
+        match key {
+            TabKey::Reorder(to) => {
+                self.reorder_region_tab(workspace_id, (index, to), cx);
+            }
+            TabKey::Focus(to) => {
+                if let Some((_, focus)) = focus_of(to) {
+                    window.focus(&focus, cx);
+                }
+            }
+            // The key's release clicks the tab, which hands the keyboard back
+            // to the terminal exactly as it does in the titlebar.
+            TabKey::Select => self.activate_session_tab(session_id, cx),
+        }
+    }
+
+    /// Keep the keyboard in the bar when a focused close button closed its
+    /// tab: on the tab that follows, else the one before, else the terminal.
+    fn focus_beside_region_tab(
+        &self,
+        slot: RegionTabSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = self
+            .region_chrome
+            .bars
+            .iter()
+            .find(|bar| bar.workspace_id == slot.workspace_id)
+            .and_then(|bar| {
+                bar.tabs.get(slot.index + 1).or(bar.tabs.get(slot.index.checked_sub(1)?))
+            })
+            .and_then(|(session_id, _)| self.region_chrome.tab_focus.get(session_id))
+            .map_or(&self.focus.root, |focus| &focus.tab);
+        window.focus(focus, cx);
     }
 
     /// Clear the region drag on release, keeping every swap it committed.
@@ -12534,6 +12676,8 @@ impl TerminalView {
             .items_center()
             .overflow_x_scroll()
             .bg(colors.bg)
+            .role(gpui::Role::TabList)
+            .aria_label("Terminal tabs")
             // Every move while a region tab drag is active, so the drag keeps
             // tracking the cursor after it leaves this bar's band.
             .on_drag_move(cx.listener(Self::track_region_drag))
@@ -12556,9 +12700,9 @@ impl TerminalView {
             && let Some(badge) = &bar.badge
         {
             let slot = RegionTabSlot { workspace_id, index: 0 };
-            row = row.child(Self::region_badge(badge, None, slot, colors, cx));
+            row = row.child(self.region_badge(badge, (slot, None), colors, cx));
         }
-        let (cells, active) = self.region_bar_cells(bar, rect.height, colors, cx);
+        let (cells, active) = self.region_bar_cells(bar, (rect.height, colors), window, cx);
         if let Some(&(first, _)) = bar.tabs.first() {
             row = row.track_scroll(&self.painted_tabs.strip_scroll(
                 first,
@@ -12571,13 +12715,13 @@ impl TerminalView {
     }
 
     /// One lower bar's run of cells, in the order every strip lowers a run
-    /// ([`strip_slots`]), and the cell its scroll keeps in view: the bar's
-    /// shown tab.
+    /// ([`strip_slots`]), and the cell its scroll keeps in view: the tab the
+    /// keyboard is on, else the bar's shown tab.
     fn region_bar_cells(
         &self,
         bar: &RegionBarData,
-        height: f32,
-        colors: &TabBarColors,
+        (height, colors): (f32, &TabBarColors),
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> (Vec<gpui::AnyElement>, Option<(SessionId, usize)>) {
         let workspace_id = bar.workspace_id;
@@ -12585,7 +12729,6 @@ impl TerminalView {
         // it was grabbed, and a gap is one painted tab wide.
         let painted = &self.painted_tabs;
         let sessions: Vec<SessionId> = bar.tabs.iter().map(|tab| tab.0).collect();
-        let dragged = self.region_chrome.drag.map(|drag| drag.session_id);
         let now = Instant::now();
         let motion = &self.tab_drop_motion;
         let gaps = DropGaps {
@@ -12610,16 +12753,18 @@ impl TerminalView {
                 }
                 StripSlot::Badge(index) => {
                     let slot = RegionTabSlot { workspace_id, index };
-                    cells.extend(Self::region_group_badge(&bar.tabs, slot, colors, cx));
+                    cells.extend(self.region_group_badge(&bar.tabs, slot, colors, cx));
                     continue;
                 }
                 StripSlot::Tab(index) => index,
             };
             let Some(&(session_id, ref tab)) = bar.tabs.get(index) else { continue };
-            if tab.is_active() {
+            let focus = self.region_chrome.tab_focus.get(&session_id);
+            if (tab.is_active() && active.is_none())
+                || focus.is_some_and(|focus| focus.holds_focus(window))
+            {
                 active = Some((session_id, cells.len()));
             }
-            let slot = RegionTabSlot { workspace_id, index };
             let ghost = TabDragGhost {
                 title: String::new(),
                 colors: *colors,
@@ -12628,19 +12773,14 @@ impl TerminalView {
                 grab: std::rc::Rc::default(),
             };
             let open = motion.slot(session_id, now);
-            cells.extend(Self::render_region_bar_tab(
-                &bar.tabs,
-                slot,
-                ghost,
-                (dragged, open, painted),
-                cx,
-            ));
+            cells.extend(self.render_region_bar_tab((bar, index), (ghost, open), window, cx));
         }
         (cells, active)
     }
 
     /// The project pill heading the tab at `slot`, when that tab heads a group.
     fn region_group_badge(
+        &self,
         tabs: &[(SessionId, TabData)],
         slot: RegionTabSlot,
         colors: &TabBarColors,
@@ -12648,7 +12788,7 @@ impl TerminalView {
     ) -> Option<gpui::AnyElement> {
         let (_, tab) = tabs.get(slot.index)?;
         let badge = tab.badge.as_ref()?;
-        Some(Self::region_badge(badge, tab.group_target, slot, colors, cx))
+        Some(self.region_badge(badge, (slot, tab.group_target), colors, cx))
     }
 
     /// One lower bar's project pill: the shared [`project_pill`] with this
@@ -12659,9 +12799,9 @@ impl TerminalView {
     /// (the group's last shown tab) or, in a bar with no tabs, focuses the
     /// empty region.
     fn region_badge(
+        &self,
         badge: &GroupBadge,
-        first_session: Option<SessionId>,
-        slot: RegionTabSlot,
+        (slot, first_session): (RegionTabSlot, Option<SessionId>),
         colors: &TabBarColors,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -12683,26 +12823,37 @@ impl TerminalView {
             }),
         )
         .on_drag(WorkspaceDragMarker, |_, _, _, app| app.new(|_| EmptyWorkspaceDragGhost))
-        .on_click(cx.listener(move |view, _, _window, ctx| {
+        .on_click(cx.listener(move |view, _, window, ctx| {
             if let Some(session_id) = first_session {
-                view.select_session_tab(session_id, ctx);
+                view.click_region_tab(session_id, window, ctx);
             } else {
                 view.focus_workspace_region(workspace_id, ctx);
             }
         }));
-        let beads = badge.beads.then(|| Self::region_beads_button(badge, workspace_id, colors, cx));
+        let beads = badge.beads.then(|| self.region_beads_button(badge, workspace_id, colors, cx));
         project_pill(badge, index != 0, beads, label)
     }
 
     /// A lower pill's Beads button: hover previews the workspace's board and
     /// a click pins it, each refreshing a board that has gone stale.
+    ///
+    /// The press never moves focus, so a pointer click leaves typing in the
+    /// terminal; only Tab or a screen reader puts the keyboard here.
     fn region_beads_button(
+        &self,
         badge: &GroupBadge,
         workspace_id: WorkspaceId,
         colors: &TabBarColors,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let ring = colors.accent;
         project_pill_beads(ElementId::from(format!("region-beads-{workspace_id}")), badge, colors)
+            .when_some(self.region_chrome.beads_focus.get(&workspace_id), |button, focus| {
+                button.track_focus(focus)
+            })
+            .focus_visible(move |style| style.border_1().border_color(ring))
+            // GPUI turns the release of Enter or Space into `on_click`.
+            .on_key_down(stop_activation_key)
             .on_hover(cx.listener(move |view, hovered: &bool, _window, ctx| {
                 let refresh = view.shared.beads_boards.lock().is_ok_and(|mut boards| {
                     boards.hover(workspace_id, HoverSource::Bead, *hovered);
@@ -12774,40 +12925,41 @@ impl TerminalView {
                 drag.0.grab.set((f32::from(grab.x), f32::from(grab.y)));
                 cx.new(|_| drag.0.clone())
             })
-            .on_mouse_up(MouseButton::Left, cx.listener(move |view, _: &MouseUpEvent, _win, ctx| {
+            .on_mouse_up(MouseButton::Left, cx.listener(move |view, _: &MouseUpEvent, window, ctx| {
                 if ctx.has_active_drag()
                     && view.region_chrome.drag.is_some_and(|drag| drag.session_id == session_id && !drag.reordered)
                     && !view.tab_subtree_drag.is_some_and(|drag| drag.left_source_bar)
                 {
-                    view.select_session_tab(session_id, ctx);
+                    view.click_region_tab(session_id, window, ctx);
                 }
             }))
-            .on_click(cx.listener(move |view, _, _window, ctx| {
+            .on_click(cx.listener(move |view, _, window, ctx| {
                 // A drag that reordered is not a click: selecting here would
                 // fight the reorder the release just committed.
                 if view.region_chrome.drag.is_some_and(|drag| drag.reordered) {
                     return;
                 }
-                view.select_session_tab(session_id, ctx);
+                view.click_region_tab(session_id, window, ctx);
             }))
     }
 
-    /// The focused region tab's close button.
+    /// A lower tab's close button, standing on the window's focused tab and
+    /// revealed on any other while the keyboard is on it.
     fn region_tab_close(
-        session_id: SessionId,
-        fg: gpui::Rgba,
+        control: TabControl,
+        (session_id, slot): (SessionId, RegionTabSlot),
+        colors: &TabBarColors,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        div()
-            .id(ElementId::from(format!("region-tab-close-{session_id}")))
-            .flex_none()
-            .ml_1()
-            .px_0p5()
-            .text_color(fg)
+        tab_control(control, colors)
             .cursor_pointer()
             .child("\u{00D7}")
-            .on_mouse_down(MouseButton::Left, |_, _win, ctx| ctx.stop_propagation())
-            .on_click(cx.listener(move |view, _, _window, ctx| {
+            // GPUI turns the release of Enter or Space into `on_click`.
+            .on_key_down(stop_activation_key)
+            .on_click(cx.listener(move |view, event: &ClickEvent, window, ctx| {
+                if matches!(event, ClickEvent::Keyboard(_)) {
+                    view.focus_beside_region_tab(slot, window, ctx);
+                }
                 // Its only session takes the tab with it, waiting splits
                 // included. Beside other sessions the tab lives on.
                 if view.shell.close_tab_sessions(session_id, ctx) == [session_id] {
@@ -12820,42 +12972,74 @@ impl TerminalView {
     }
 
     /// One tab in a lower region's bar: the titlebar tab's look (flash blend,
-    /// AI dot, context suffix) minus its keyboard chrome.
-    ///
-    /// Drag-reorder is not part of that subtraction. A region bar holds every
-    /// tab of every region below the first, so leaving it out made those tabs
-    /// the only ones in the window a user could not reorder — the titlebar's
-    /// drag reached the top region alone.
+    /// AI dot, context suffix), its drag-reorder, and its keyboard and
+    /// screen-reader access. A region bar holds every tab of every region below
+    /// the first, so anything left out here is missing for all of them.
     ///
     /// Takes the whole bar's tab list so the tab can see its own position:
     /// only a tab with a right-hand neighbour paints the separator, so the
     /// bar's last tab shows no divider abutting the next region's workspace
     /// pill. Returns `None` for an out-of-range slot.
     fn render_region_bar_tab(
-        tabs: &[(SessionId, TabData)],
-        slot: RegionTabSlot,
-        mut ghost: TabDragGhost,
-        (dragged, open, painted): (Option<SessionId>, f32, &PaintedTabs),
+        &self,
+        (bar, index): (&RegionBarData, usize),
+        (mut ghost, open): (TabDragGhost, f32),
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let (session_id, tab) = tabs.get(slot.index)?;
+        let tabs = &bar.tabs;
+        let slot = RegionTabSlot { workspace_id: bar.workspace_id, index };
+        let (session_id, tab) = tabs.get(index)?;
         let session_id = *session_id;
-        let in_hand = dragged == Some(session_id);
+        let in_hand = self.region_chrome.drag.is_some_and(|drag| drag.session_id == session_id);
         if open < 1.0 {
             // Closing while aimed elsewhere or released, or reopening.
             return Some(narrowed_slot(ghost.width * open, in_hand.then_some(&ghost.colors)));
         }
+        let stops = self.region_chrome.tab_focus.get(&session_id)?;
+        // For Tab-key navigation only, as in the titlebar.
+        let tab_focused = stops.tab.is_focused(window) && window.last_input_was_keyboard();
         ghost.title.clone_from(&tab.title);
         // Copied out: the ghost moves into the drag listener below.
         let colors = ghost.colors;
-        let separator = !tab.group_end && slot.index + 1 < tabs.len();
+        let separator = !tab.group_end && index + 1 < tabs.len();
         let fg = tab_foreground(tab, &colors);
         let hover_bg = tab_hover_tone(&colors);
         let hover_group = format!("region-tab-{session_id}");
-        let mirror = Self::region_tab_mirror(session_id, &tab.title, (fg, &hover_group), cx);
-        let close = tab.is_focused().then(|| Self::region_tab_close(session_id, fg, cx));
-        let content =
-            TabContent::for_tab(tab, &colors).with_controls(Some(mirror.into_any_element()), close);
+        let control = |name: &str, label, focus: &FocusHandle, visible| {
+            let has_focus = focus.is_focused(window);
+            TabControl {
+                id: ElementId::from(format!("region-tab-{name}-{session_id}")),
+                label,
+                focus: focus.clone(),
+                foreground: fg,
+                visible: visible || has_focus,
+                focused: has_focus,
+            }
+        };
+        let mirror = Self::region_tab_mirror(
+            control(
+                "mirror",
+                format!("Open {} in a mirror window", tab.title),
+                &stops.mirror,
+                false,
+            ),
+            (session_id, &tab.title, &hover_group),
+            &colors,
+            cx,
+        );
+        let close = Self::region_tab_close(
+            control(
+                "close",
+                format!("Close {}", tab.title),
+                &stops.close,
+                tab.is_focused() || tab_focused,
+            ),
+            (session_id, slot),
+            &colors,
+            cx,
+        );
+        let content = TabContent::for_tab(tab, &colors).with_controls(Some(mirror), Some(close));
         // The same cell the titlebar's tab is: the raised card of the open
         // tab, edged like the pane card it bridges into, with the flash riding
         // the same card, and an empty recess while the ghost in hand is the
@@ -12866,11 +13050,18 @@ impl TerminalView {
             &colors,
             TabCellState { in_hand, hovered: false },
         )
+        .aria_position_in_set(index + 1)
+        .aria_size_of_set(tabs.len())
+        .track_focus(&stops.tab)
+        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, win, ctx| {
+            view.region_tab_key(slot, event, win, ctx);
+        }))
         .group(hover_group)
         .when(separator, |this| this.border_r_1().border_color(colors.separator))
         .cursor_pointer()
         .when(!tab.is_active(), |this| this.hover(move |s| s.bg(hover_bg)))
-        .child(painted.tab_probe(session_id))
+        .children(tab_focused.then(|| keyboard_focus_ring(&colors)))
+        .child(self.painted_tabs.tab_probe(session_id))
         .map(|tab| Self::region_tab_interactions(tab, session_id, slot, ghost, cx))
         .when(!in_hand, |tab| content.attach(tab))
         .into_any_element();
@@ -12878,28 +13069,27 @@ impl TerminalView {
     }
 
     /// A lower-bar tab's magnifier, shown while the tab's `hover_group` is
-    /// hovered. Pointer-only, like the rest of this bar.
+    /// hovered or the keyboard is on it.
     fn region_tab_mirror(
-        session_id: SessionId,
-        title: &str,
-        (color, hover_group): (gpui::Rgba, &str),
+        control: TabControl,
+        (session_id, title, hover_group): (SessionId, &str, &str),
+        colors: &TabBarColors,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> gpui::AnyElement {
         let mirror_title = title.to_owned();
-        div()
-            .id(ElementId::from(format!("region-tab-mirror-{session_id}")))
-            .role(gpui::Role::Button)
-            .aria_label(format!("Open {title} in a mirror window"))
-            .flex_none()
-            .w(px(0.0))
-            .invisible()
-            .group_hover(hover_group.to_owned(), |style| style.visible().w(px(12.0)).ml_1())
+        let color = if control.focused { colors.active_text } else { control.foreground };
+        tab_control(control, colors)
+            .group_hover(hover_group.to_owned(), |style| {
+                style.opacity(1.0).w(px(TAB_CONTROL_WIDTH)).ml_1()
+            })
             .cursor_pointer()
             .child(magnifier_icon(color))
-            .on_mouse_down(MouseButton::Left, |_, _win, ctx| ctx.stop_propagation())
+            // GPUI turns the release of Enter or Space into `on_click`.
+            .on_key_down(stop_activation_key)
             .on_click(cx.listener(move |view, _, _window, ctx| {
                 view.open_tab_mirror(session_id, &mirror_title, ctx);
             }))
+            .into_any_element()
     }
 
     /// Focus an empty region through its retained pane.
@@ -12918,6 +13108,18 @@ impl TerminalView {
     fn select_session_tab(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
         tracing::info!(%session_id, "region bar selected a tab");
         self.activate_session_tab(session_id, cx);
+    }
+
+    /// A lower bar's tab or pill was clicked: select its tab, and give the
+    /// terminal the keyboard back from any control that held it.
+    fn click_region_tab(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_session_tab(session_id, cx);
+        window.focus(&self.focus.root, cx);
     }
 
     /// Activate `session_id` from a pointer: show it in its own region and move
@@ -16064,7 +16266,7 @@ impl TerminalView {
         // The board is placed against the same region rects the panes are, so
         // it belongs in the grid band with them rather than in a window-wide
         // band that would span every region.
-        let (beads_boards, board_grips) = self.render_beads_boards(cx);
+        let (beads_boards, board_grips) = self.render_beads_boards(window, cx);
         div()
             .id("terminal-grid")
             .flex_1()
@@ -16598,6 +16800,7 @@ impl TerminalView {
     /// later, over the divider band a pinned board's join lays under them.
     fn render_beads_boards(
         &mut self,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> (Vec<gpui::AnyElement>, Vec<gpui::AnyElement>) {
         let visible = self.visible_beads_boards.clone();
@@ -16610,8 +16813,9 @@ impl TerminalView {
             // Locked through a local handle rather than `self.shared` so the
             // guard can ride into `sync_strip_view` alongside `&mut self`.
             let boards_store = Arc::clone(&self.shared.beads_boards);
-            let Ok(boards) = boards_store.lock() else { break };
+            let Ok(mut boards) = boards_store.lock() else { break };
             let scale = boards.text_scale();
+            let heads = boards.measure_heads(window);
             let Some(rect) =
                 self.beads_board_rect(workspace_id, pinned, boards.height(workspace_id), cx)
             else {
@@ -16652,6 +16856,7 @@ impl TerminalView {
                 done_tab_focus,
                 row_focus: self.board_focus.rows(workspace_id),
                 scale,
+                heads,
                 colors,
                 flow_controls: self.board_focus.flow_nodes(workspace_id),
                 flow_band,
@@ -17127,8 +17332,7 @@ impl Render for TerminalView {
         self.capture_geometry(window, cx);
         self.sync_find_results(cx);
         self.sync_remote_connect();
-        self.reconcile_panes(cx);
-        self.sync_tabs(cx);
+        self.sync_strips(window, cx);
         self.apply_pending_drop_focus(window, cx);
         self.sync_tab_drop_motion(window, cx);
         if self.tab_subtree_drag.is_none() && !self.workspace_drag.is_active() {
@@ -24234,6 +24438,27 @@ mod tests {
         assert!(!composing(window, cx), "a composition outlived its owner");
     }
 
+    // @lat: [[test#GPUI Client Headless Suites#Find overlay#Overlay-owned caret blink]]
+    #[gpui::test]
+    fn the_find_caret_shows_only_while_find_has_the_keyboard(cx: &mut gpui::TestAppContext) {
+        let backend = suspend_test_backend();
+        focused_test_session(&backend);
+        let window = suspend_test_window(cx, &backend);
+        let shown = |view: &mut TerminalView, view_cx: &mut Context<TerminalView>| {
+            view.sync_ime(&FrameSnapshot::default(), view_cx);
+            view.find_overlay.as_ref().unwrap().read(view_cx).owns_keyboard()
+        };
+        with_view(window, cx, |view, view_cx| {
+            view.open_find_overlay(view_cx);
+            assert!(shown(view, view_cx));
+            let close = AnyDialog::Close(CloseDialog::new(1));
+            assert!(view.open_dialog(close, ModalReply::Plain, view_cx));
+            assert!(!shown(view, view_cx), "two carets: the dialog has the keyboard");
+            view.dialog = None;
+            assert!(shown(view, view_cx));
+        });
+    }
+
     // @lat: [[test#GPUI Client Headless Suites#GPUI Negotiated Keyboard Routing#Escape answers a modal before a Beads surface]]
     #[gpui::test]
     fn escape_answers_a_modal_before_a_beads_surface(cx: &mut gpui::TestAppContext) {
@@ -27505,6 +27730,122 @@ mod tests {
             assert_eq!(view.shell.region_count(cx), 2);
         });
         (exchange, window)
+    }
+
+    /// The view's tab bars under its real root, with the frame steps that feed
+    /// them. The full render asks for a platform handle no test window has.
+    struct TabBarsProbe(Entity<TerminalView>);
+
+    impl Render for TabBarsProbe {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.update(cx, |view, cx| {
+                view.ensure_focus(window, cx);
+                view.sync_strips(window, cx);
+                let bars = view.render_region_tab_bars(window, cx);
+                TerminalView::attach_root_interactions(div().track_focus(&view.focus.root), cx)
+                    .size_full()
+                    .child(view.titlebar.clone())
+                    .children(bars)
+            })
+        }
+    }
+
+    /// Press and release `key`, as the platform reports a real keystroke: the
+    /// release is what turns Enter on a focused control into its click.
+    fn tap_key(cx: &mut gpui::VisualTestContext, key: &str) {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+    }
+
+    /// A lower region's tabs answer the titlebar's keys, on focus handles that
+    /// outlive a repaint and leave with their tab, and hand the keyboard back.
+    // @lat: [[test#Test Harness#GPUI Client Headless Suites#Lower region tab bar keyboard access]]
+    #[gpui::test]
+    fn a_lower_bar_is_driven_from_the_keyboard(test_cx: &mut gpui::TestAppContext) {
+        let mut exchange = CreateExchange::new();
+        let shared = exchange.ctx.shared.clone();
+        let [top, first, second] = std::array::from_fn(|_| SessionId::new());
+        let tab = |session, region| TabEntry::new(session, region, "bash".into());
+        shared.tabs.lock().unwrap().insert_active(tab(top, exchange.workspace));
+        shared.focus.post(AttachIntent::Show(top));
+        let (probe, visual) = test_cx.add_window_view(|window, app| {
+            TabBarsProbe(test_terminal_view(&exchange.backend, window, app))
+        });
+        let view = probe.read_with(visual, |probe, _| probe.0.clone());
+        let lower = view.update(visual, |view, cx| {
+            view.reconcile_panes(cx);
+            view.split_workspace(SplitDirection::Vertical, cx);
+            view.shell.focused_workspace_id(cx)
+        });
+        for session in [first, second] {
+            shared.tabs.lock().unwrap().insert_active(tab(session, lower));
+        }
+        shared.focus.post(AttachIntent::Show(second));
+        probe.update(visual, |_, cx| cx.notify());
+        visual.run_until_parked();
+        let (root, focus) = view.read_with(visual, |view, _| {
+            (view.focus.root.clone(), view.region_chrome.tab_focus.clone())
+        });
+        let order = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.bar_sessions(lower))
+        };
+        let holds = |cx: &mut gpui::VisualTestContext, handle: &FocusHandle| {
+            cx.update(|window, _| handle.is_focused(window))
+        };
+        assert_eq!(order(visual), [first, second]);
+        assert!(holds(visual, &root));
+        drain_outbound(&mut exchange.backend);
+
+        visual.update(|window, app| window.focus(&focus[&second].tab, app));
+        tap_key(visual, "left");
+        assert!(holds(visual, &focus[&first].tab), "an arrow moves along the bar");
+        tap_key(visual, "ctrl-shift-right");
+        assert_eq!(order(visual), [second, first]);
+        assert!(holds(visual, &focus[&first].tab), "the moved tab keeps the keyboard");
+        tap_key(visual, "tab");
+        assert!(holds(visual, &focus[&first].mirror), "Tab goes on to the tab's own controls");
+        let quiet = drain_outbound(&mut exchange.backend);
+        assert!(
+            !quiet.iter().any(|message| matches!(message, ClientMessage::KeyInput { .. })),
+            "{quiet:?}"
+        );
+
+        visual.update(|window, app| window.focus(&focus[&first].tab, app));
+        tap_key(visual, "enter");
+        assert!(holds(visual, &root), "a chosen tab hands the keyboard to the terminal");
+        let shown = view.read_with(visual, |view, _| view.shell.region_shown_session(lower));
+        assert_eq!(shown, Some(first));
+
+        // Typing on a focused control still reaches the terminal, and closing
+        // from the keyboard moves on to the tab beside it.
+        visual.update(|window, app| window.focus(&focus[&first].close, app));
+        tap_key(visual, "x");
+        tap_key(visual, "enter");
+        assert!(holds(visual, &focus[&second].tab));
+        let sent = drain_outbound(&mut exchange.backend);
+        let typed = sent.iter().filter_map(|message| match message {
+            ClientMessage::KeyInput { data, .. } => Some(data.as_slice()),
+            _ => None,
+        });
+        assert_eq!(typed.collect::<Vec<_>>(), [b"x"], "Enter on the button is not typed");
+        assert!(sent.iter().any(
+            |message| matches!(message, ClientMessage::CloseSession { session_id } if *session_id == first)
+        ));
+
+        // The server ends both: the handles go with their tabs, and the
+        // keyboard falls back to the terminal.
+        for session in [first, second] {
+            shared.tabs.lock().unwrap().remove(session);
+        }
+        probe.update(visual, |_, cx| cx.notify());
+        visual.run_until_parked();
+        assert!(view.read_with(visual, |view, _| view.region_chrome.tab_focus.is_empty()));
+        assert!(holds(visual, &root));
     }
 
     /// The per-frame re-test obeys the rule a pointer move does: while a

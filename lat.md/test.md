@@ -2720,11 +2720,17 @@ A session's record tracks the reports and the life of the process that made them
 
 A report that proves nothing leaves even the command the session was launched with in place; the first verified one retires it. The owner's directory stands in for a missing `cwd`, one owner keeps one record, an older report cannot replace a newer one, a rejected report drops the owner's record, and a report naming a dead or foreign process is not kept. A record survives its owner's exit for the two-second grace and no longer, and the clock restarts if the owner is seen alive again.
 
+A descendant's record is never chosen while its ancestor's is kept, whichever reported first, and clients are told only when the choice changes. A repeat report made after the process between them exited does not lose the ancestor. The descendant's record is chosen again once the ancestor's is cleared, rejected, or swept; a recycled pid is no ancestor, and unrelated owners are still chosen by age. A real child process reads its parent and grandparent, nearest first, with their identities, and one whose name the kernel cut inside a character is still read.
+
 ### A resume command reaches the shell as data
 
-The argv built for each shell is a fixed command text followed by the command's arguments, and real shells run it without evaluating any of them.
+The argv built for each shell is a fixed command text, the arguments follow it or wait in a private file, and real shells run it without evaluating any of them.
 
-The shape test fixes the text per shell, checks that zsh and fish keep the restore-delta preamble, and that Nushell, PowerShell, and an unrecognised shell get no argv at all. The real-shell test runs bash, zsh, and fish, when installed, against a startup file that shadows the program with a function and aliases `exec`, `command`, and `exit`. The program on `PATH` must still run and receive `$(touch pwned)`, `a; b`, an empty argument, and a quote exactly as given, with no file created.
+The shape test fixes the text for bash, zsh, and fish and checks that the last two keep the restore-delta preamble, that Nushell and PowerShell get no argument on their command line, and that an unrecognised shell gets no argv at all. A launch under Nushell or PowerShell stages the argv as JSON in a file only its owner can read, drops the integration script, and starts a plain shell when the file cannot be written.
+
+The real-shell test runs all five shells, when installed, against a startup file that exports a variable, shadows the program with a function, and shadows words the command text could be broken with (`exec`, `command`, `exit`, `open`, `rm`, `Get-Command`). The program on `PATH` must still run after that file, receive `$(touch pwned)`, `a; b`, an empty argument, quotes, `-x`, `*`, `~`, `~/x`, `[ab]*`, a backtick, a backslash, a non-ASCII letter, and a date exactly as given, and end the shell with its own status 7, with no file created. For Nushell and PowerShell the program must not see the file variable, a second run must fail because the first consumed the file, and a missing program must fail too. Zsh, fish and PowerShell also get a staged restored environment, whose value must beat the startup file's and whose file must be gone.
+
+A starting server removes argument files past their day and leaves newer ones for the shell that may still be reading its startup files.
 
 ### Only a trusted command is resumed
 
@@ -2758,7 +2764,7 @@ A `Hello` that does not announce `program_resume` writes the handshake bytes pin
 
 A session restored from a handoff has the token and the command its predecessor held, and hands both on again.
 
-On the wire the state is one more named key: a session record from a sender that predates it decodes to a pane with no token, a receiver that predates it ignores the key, and adding it asks for no newer handoff version.
+On the wire the state is one more named key: a session record from a sender that predates it decodes to a pane with no token, a receiver that predates it ignores the key, and adding it asks for no newer handoff version. A record's ancestors are additive in the same way: a record without them decodes to none, and a receiver that predates them reads the rest.
 
 ### End-to-end program resume
 
@@ -3436,7 +3442,7 @@ A2-R1, A2-R2, and A2-R3 through real controls, with the window geometry record
 as the oracle for what the board persisted and the painted rail as the oracle
 for what it allocated.
 
-A2-R2's threshold is each active lane's own measured legible header width, so a
+A2-R2's limit applies to an active lane that holds work, so a
 lane holding nothing is never starved and collapse can never be reached on a
 board whose Backlog and In-progress are empty -- which is what the phases above
 leave behind. This phase therefore seeds one real `bd` card into each and
@@ -5614,6 +5620,12 @@ With a legacy sender, the receiver still has its rollback link when another list
 
 Named serialization, restore, activation, and re-export preserve each session's environment window and envelope ids so the successor can delete the original envelope on clean close.
 
+### Crash dump re-encodes only changed sessions
+
+The dump's collector returns the same shared replay for an unchanged session, even while that session's `Term` lock is held by someone else, and a new one after output or a resize.
+
+The resize case checks that the attach cursor did not move, since a resize may only move the revision. A handoff collection taken beside a filled cache still encodes its own replay, and a session that left the registry leaves the cache too. See [[server#Server#Crash Recovery Dump#Dirty tracking and cadence]].
+
 ### Golden payloads still decode
 
 Committed handoff payloads decode with the current types, pass the version gate, and lose no key or value when written back.
@@ -6345,6 +6357,18 @@ Blocked tab focus an invisible bleed row, and dimmed the last whole row of
 every overflowing lane at rest; the running-client check is the board visual
 suite's row-focus and 1.6-scale hover captures.
 
+### Beads lane head widths
+
+An empty lane is painted and hit at the head width the window's text system measured, not at an estimate.
+
+The test in `crates/scribe-client/src/beads_board.rs` measures through a headless window, whose text system gives every glyph 0.6 em, and drags a card across the edge of an empty Backlog: the last pixel of the measured head is Backlog and the next one is the gap. Later frames keep the stored widths. The pure matrix in `beads_board_a2.rs` takes widths measured on Linux as data. Its starved-pin case also covers half a default window at text scale 1.0, where every head fits but the rows do not: the pin must still fold there, and must not at the 592px floor.
+
+### Lower region tab bar keyboard access
+
+A lower region's tabs answer the titlebar's keys, on focus handles that outlive a repaint and leave with their tab.
+
+The test in `crates/scribe-client/src/main.rs` paints the real titlebar and lower bar under the view's own root and presses and releases real keys. Left moves along the bar, Ctrl+Shift+Right reorders and keeps the keyboard on the moved tab, and Tab goes on to that tab's magnifier, none of it reaching the PTY. Enter shows the tab and returns the keyboard to the terminal. A letter typed on the focused close button is sent to the terminal, while Enter there closes the tab and moves to the one beside it. Once the server ends both tabs their handles are gone and the terminal has the keyboard.
+
 ### Beads keyboard card move
 
 Unit coverage pins the A2-I6 keyboard equivalent of the drag above at its own
@@ -7069,6 +7093,8 @@ A headless GPUI window draws the production overlay and asserts the measured car
 A headless executor observes visible → hidden → visible across two exact [[crates/scribe-client/src/search.rs#CURSOR_BLINK_INTERVAL]] advances.
 
 Disabling `appearance.cursor_blink` through the live reconfigure method cancels that task and leaves the caret visible across two more intervals.
+
+A dialog opened over the find row takes the caret away with the keyboard, and closing it gives both back.
 
 The matching-image X11/wire run adds four user-reachable editor phases before the existing highlight/cycle/close checks: `eedle` + Home + `n` emits exact `needle`; Ctrl+A changes the query crop; the word-edit sequence emits exact `needle`; and a custom configured paste chord consumes a newline-bearing clipboard payload into exact `needle` without any `KeyInput`. It then proves Ctrl+C/Ctrl+X against `xclip`, observes the cut query `eedle` on the wire, and restores `needle` through Shift+Insert. Three query-only crops 350 ms apart span the 530 ms blink interval and require a caret-sized pixel delta.
 
@@ -7856,6 +7882,18 @@ A URL and a relative path on adjacent rows come back as different [[crates/scrib
 ### Split-scroll pins the live rows under the scrollback
 
 With the eligibility gate open,  makes the snapshot's trailing rows read the live screen anchored on the shell cursor while the rows above stay at the scrolled offset; closing the gate restores one contiguous region.
+
+### A pinned row repaints when its line changes
+
+Output on a live line below the scrolled viewport repaints the pinned row that shows it, keeps the other rows' identity, and leaves the viewport scrolled where it was.
+
+Alacritty's damage iterator drops such lines, so reusing rows on its word alone would leave the pin stale. A pin reaching above the oldest line repeats that line, so a history trim, which damages nothing, must repaint it.
+
+### Mirror history is reread only when its lines may have changed
+
+A one-row edit keeps every published history row's identity; a scroll, and a history cleared and refilled in one frame, publish the new rows.
+
+The refill leaves the history size and eviction count as they were, which is why rows are not cached by absolute line. Overwriting a wide character that wrapped onto the top live line also refreshes the newest history row, whose spacer flag changes without damage.
 
 ### A selection inside the pin highlights the row it copies
 

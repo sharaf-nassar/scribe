@@ -80,6 +80,7 @@ use crate::session_manager::{
     build_term_config, snapshot_term,
 };
 use crate::session_meta::{CwdSource, HandoffIdentity, SessionListing, SessionMeta};
+use crate::state_dump::ReplayCache;
 use crate::terminal_image_replay;
 use crate::terminal_image_sharing::{
     ImageCommitVerdict, PtyImageReply, SessionImageSharing, augment_device_attributes,
@@ -223,21 +224,44 @@ pub fn lock_image_sharing(
 /// "cursor ≥ C" and "the Term reflects everything tagged ≤ C" are the same
 /// statement — which is what lets an attach snapshot decide, without a second
 /// critical section, which buffered frames it already contains.
+///
+/// A resize or a new scrollback limit must not move the cursor: the reader
+/// stamps a chunk's frames from it off-lock, before the chunk is fed. Those
+/// mutations move only `revision`, which every mutation moves and which is what
+/// proves a session unchanged to the crash-recovery dump.
 #[derive(Default)]
-pub struct TermCommit(AtomicU64);
+pub struct TermCommit {
+    cursor: AtomicU64,
+    revision: AtomicU64,
+}
 
 impl TermCommit {
     /// Read the cursor. Everyone except the owning PTY reader must hold the
     /// `Term` lock; the reader is the sole writer, so its own reads are exact
     /// off-lock.
     pub(crate) fn get(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.cursor.load(Ordering::Relaxed)
     }
 
     /// Advance the cursor past an applied Term mutation, returning the new value.
     /// Call only under the `Term` lock.
     fn advance(&self, delta: u64) -> u64 {
-        self.0.fetch_add(delta, Ordering::Relaxed).saturating_add(delta)
+        self.note_mutation();
+        self.cursor.fetch_add(delta, Ordering::Relaxed).saturating_add(delta)
+    }
+
+    /// Record a Term mutation that must not move the cursor. Call only under
+    /// the `Term` lock.
+    fn note_mutation(&self) {
+        // In this order: the dump reads the revision off-lock, so a tick that
+        // sees the state dirty must also see which session moved.
+        self.revision.fetch_add(1, Ordering::Relaxed);
+        crate::state_dump::mark_dirty();
+    }
+
+    /// How many times the Term has been mutated.
+    fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
     }
 }
 
@@ -1323,6 +1347,7 @@ pub struct AttachSessionData {
 pub struct TerminalGridTarget {
     pub session_id: SessionId,
     pub term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
+    pub term_commit: SessionCommit,
     pub images: SessionImageState,
     pub client_writer: ClientWriter,
     pub sharing: SharedImageSharing,
@@ -1338,6 +1363,7 @@ impl LiveSession {
         TerminalGridTarget {
             session_id,
             term: Arc::clone(&self.handles.term),
+            term_commit: Arc::clone(&self.handles.term_commit),
             images: Arc::clone(&self.handles.terminal_images),
             client_writer: Arc::clone(&self.handles.client_writer),
             sharing: Arc::clone(&self.handles.image_sharing),
@@ -7010,7 +7036,11 @@ async fn converge_on_current_defaults(
         if current_epoch == epoch {
             return defaults;
         }
-        handles.term.lock().await.set_options(build_term_config(current.scrollback_lines));
+        {
+            let mut term = handles.term.lock().await;
+            term.set_options(build_term_config(current.scrollback_lines));
+            handles.term_commit.note_mutation();
+        }
         handles.scrollback_lines.store(current.scrollback_lines, Ordering::Relaxed);
         handles.preserve_ai_scrollback.store(current.preserve_ai_scrollback, Ordering::Relaxed);
         (epoch, defaults) = (current_epoch, current);
@@ -8460,6 +8490,9 @@ pub async fn resize_term_while(
     terminal
         .resize(ResizeDimensions { cols: usize::from(size.cols), lines: usize::from(size.rows) });
     let changed = before != (terminal.columns(), terminal.screen_lines());
+    if changed {
+        target.term_commit.note_mutation();
+    }
     let span = observe_terminal_resize(&observer, &*terminal, changed);
     publish_grid_span(
         target.session_id,
@@ -8793,6 +8826,7 @@ fn resume_owner(pid: u32) -> Option<crate::program_resume::Owner> {
     nix::sys::signal::kill(target, None).ok()?;
     Some(crate::program_resume::Owner {
         identity: crate::child_identity::read_child_identity(pid)?,
+        ancestors: crate::child_identity::read_ancestors(pid),
         cwd: process_cwd(pid),
     })
 }
@@ -9534,6 +9568,7 @@ fn apply_image_master_switch(enabled: bool, sessions: &HashMap<SessionId, LiveSe
 struct ReloadTarget {
     session_id: SessionId,
     term: Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
+    term_commit: SessionCommit,
     scrollback_lines: Arc<AtomicUsize>,
     preserve_ai_scrollback: Arc<AtomicBool>,
     clipboard_command_tx: tokio::sync::mpsc::UnboundedSender<ClipboardCommand>,
@@ -9546,6 +9581,7 @@ impl LiveSession {
         ReloadTarget {
             session_id,
             term: Arc::clone(&self.handles.term),
+            term_commit: Arc::clone(&self.handles.term_commit),
             scrollback_lines: Arc::clone(&self.handles.scrollback_lines),
             preserve_ai_scrollback: Arc::clone(&self.handles.preserve_ai_scrollback),
             clipboard_command_tx: self.clipboard_command_tx.clone(),
@@ -9589,7 +9625,11 @@ async fn apply_reload_to_sessions(
     let clipboard_policy = cfg.clipboard_policy.clone();
     for session in staged {
         let session_id = session.session_id;
-        session.term.lock().await.set_options(term_config.clone());
+        {
+            let mut term = session.term.lock().await;
+            term.set_options(term_config.clone());
+            session.term_commit.note_mutation();
+        }
         session.scrollback_lines.store(new_scrollback, Ordering::Relaxed);
         session
             .preserve_ai_scrollback
@@ -11002,11 +11042,7 @@ async fn flush_pending_sync_update(state: &mut PtyReaderState) {
     let images_handle = Arc::clone(&state.handles.terminal_images);
     let mut images = images_handle.lock().await;
     let span =
-        stop_term_sync(&state.handles.term, &images.grid_observer(), &mut state.ansi_processor)
-            .await;
-    state.handles.search_cache.invalidate();
-    state.handles.term_commit.advance(1);
-    crate::state_dump::mark_dirty();
+        stop_term_sync(&state.handles, &images.grid_observer(), &mut state.ansi_processor).await;
     publish_grid_span(
         state.session_id,
         &mut images,
@@ -12028,7 +12064,6 @@ async fn feed_term(
     let mut term_guard = term.lock().await;
     ansi_processor.advance(&mut *term_guard, bytes);
     search_cache.invalidate();
-    crate::state_dump::mark_dirty();
     term_commit.advance(chunk_len(bytes))
 }
 
@@ -12052,20 +12087,24 @@ async fn feed_term_image_result_observed(
         feed.image_result,
         || {
             search_cache.invalidate();
-            crate::state_dump::mark_dirty();
             term_commit.advance(chunk_len(feed.bytes));
         },
     )
     .await
 }
 
-/// Flush a synchronized update after its timeout elapses.
+/// Flush a synchronized update after its timeout elapses, ticking the commit
+/// cursor in the same `Term` critical section.
 async fn stop_term_sync(
-    term: &Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
+    handles: &SessionHandles,
     observer: &TerminalGridObserverHandle,
     ansi_processor: &mut AnsiProcessor,
 ) -> ObservedTerminalGridSpan {
-    flush_terminal_observed_production(observer, term, ansi_processor).await
+    flush_terminal_observed_production(observer, &handles.term, ansi_processor, || {
+        handles.search_cache.invalidate();
+        handles.term_commit.advance(1);
+    })
+    .await
 }
 
 fn capture_osc_metadata_events(state: &mut PtyReaderState, bytes: &[u8]) {
@@ -13974,10 +14013,12 @@ pub fn new_window_shares() -> WindowShares {
 }
 
 /// One session's handoff record plus the lock handles that finish it off the
-/// registry guard: its `Term`, image seam, capability latch, and resize fd.
+/// registry guard: its `Term` and commit cursor, image seam, capability latch,
+/// and resize fd.
 type StagedHandoffSession = (
     HandoffSession,
     Arc<Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>>,
+    SessionCommit,
     SessionImageState,
     SharedImageSharing,
     Arc<OwnedFd>,
@@ -14011,6 +14052,7 @@ impl LiveSession {
         (
             handoff,
             Arc::clone(&self.handles.term),
+            Arc::clone(&self.handles.term_commit),
             Arc::clone(&self.handles.terminal_images),
             Arc::clone(&self.handles.image_sharing),
             Arc::clone(&self.handles.resize_fd),
@@ -14025,7 +14067,17 @@ impl LiveSession {
 pub async fn serialize_live_for_handoff(
     live_sessions: &LiveSessionRegistry,
 ) -> (Vec<HandoffSession>, Vec<Arc<OwnedFd>>) {
-    serialize_live_sessions(live_sessions, None).await
+    serialize_live_sessions(live_sessions, None, None).await
+}
+
+/// [`serialize_live_for_handoff`] for the periodic crash-recovery dump: a
+/// session whose Term did not change since `replays` last saw it reuses that
+/// replay, and its `Term` is not locked.
+pub async fn serialize_live_for_dump(
+    live_sessions: &LiveSessionRegistry,
+    replays: &mut ReplayCache,
+) -> (Vec<HandoffSession>, Vec<Arc<OwnedFd>>) {
+    serialize_live_sessions(live_sessions, None, Some(replays)).await
 }
 
 /// [`serialize_live_for_handoff`] for the handoff itself: every session that
@@ -14042,12 +14094,57 @@ pub async fn serialize_paused_live_for_handoff(
     readers: &mut ReaderPause,
     timeout: std::time::Duration,
 ) -> (Vec<HandoffSession>, Vec<Arc<OwnedFd>>) {
-    serialize_live_sessions(live_sessions, Some((readers, timeout))).await
+    serialize_live_sessions(live_sessions, Some((readers, timeout)), None).await
+}
+
+/// Give `handoff` its session's grid size and replay: the one `replays` holds
+/// if the Term has not been mutated since it was encoded, else a new one.
+async fn capture_session_replay(
+    handoff: &mut HandoffSession,
+    term: &Mutex<alacritty_terminal::Term<scribe_pty::event_listener::ScribeEventListener>>,
+    term_commit: &TermCommit,
+    mut replays: Option<&mut ReplayCache>,
+) {
+    let session_id = handoff.session_id;
+    if let Some(replays) = replays.as_deref_mut()
+        && let Some((revision, replay)) = replays.remove(&session_id)
+        && revision == term_commit.revision()
+    {
+        (handoff.cols, handoff.rows) = (replay.cols, replay.rows);
+        handoff.session_replay = Some(Arc::clone(&replay));
+        replays.insert(session_id, (revision, replay));
+        return;
+    }
+    // One lock hold for both, so a chunk landing next is never taken as saved.
+    let (snapshot, revision) = {
+        let term = term.lock().await;
+        (snapshot_term(&term), term_commit.revision())
+    };
+    (handoff.cols, handoff.rows) = (snapshot.cols, snapshot.rows);
+
+    // Encode as a v5 replay (compressed ANSI). If encoding fails, log and
+    // leave session_replay None: the receiver then restores this session
+    // with a blank screen; its shell and PTY still carry over.
+    match scribe_common::screen_replay::build_session_replay(&snapshot) {
+        Ok(mut replay) => {
+            if replays.is_some() {
+                // The encoder sizes its buffer for the uncompressed bytes.
+                replay.replay_zstd.shrink_to_fit();
+            }
+            let replay = Arc::new(replay);
+            if let Some(replays) = replays {
+                replays.insert(session_id, (revision, Arc::clone(&replay)));
+            }
+            handoff.session_replay = Some(replay);
+        }
+        Err(e) => tracing::warn!(%session_id, "build_session_replay failed: {e}"),
+    }
 }
 
 async fn serialize_live_sessions(
     live_sessions: &LiveSessionRegistry,
     cover: Option<(&mut ReaderPause, std::time::Duration)>,
+    mut replays: Option<&mut ReplayCache>,
 ) -> (Vec<HandoffSession>, Vec<Arc<OwnedFd>>) {
     // A late reader can consume title, CWD and resume reports while settling.
     // It needs the registry to publish them, so stage only after it has parked.
@@ -14069,6 +14166,10 @@ async fn serialize_live_sessions(
     } else {
         live_sessions.read().await.iter().map(|(&id, live)| live.stage_for_handoff(id)).collect()
     };
+    if let Some(replays) = replays.as_deref_mut() {
+        // A session that is gone takes its replay with it.
+        replays.retain(|id, _| staged.iter().any(|session| session.0.session_id == *id));
+    }
     let mut handoff_sessions = Vec::with_capacity(staged.len());
     let mut fds = Vec::with_capacity(staged.len());
     // One export per payload, so the shared image-byte ceiling is charged
@@ -14078,25 +14179,9 @@ async fn serialize_live_sessions(
     let mut images =
         crate::terminal_image_handoff::HandoffImageExport::new(images_master_enabled());
 
-    for (mut handoff, term, terminal_images, image_sharing, resize_fd) in staged {
+    for (mut handoff, term, term_commit, terminal_images, image_sharing, resize_fd) in staged {
         let session_id = handoff.session_id;
-        let term = term.lock().await;
-        let snapshot = snapshot_term(&term);
-        handoff.cols = u16::try_from(term.grid().columns()).unwrap_or(u16::MAX);
-        handoff.rows = u16::try_from(term.grid().screen_lines()).unwrap_or(u16::MAX);
-        drop(term);
-
-        // Encode as a v5 replay (compressed ANSI). If encoding fails, log and
-        // leave session_replay None — the receiver then restores this session
-        // with a blank screen; its shell and PTY still carry over.
-        handoff.session_replay = match scribe_common::screen_replay::build_session_replay(&snapshot)
-        {
-            Ok(replay) => Some(replay),
-            Err(e) => {
-                tracing::warn!(%session_id, "build_session_replay failed: {e}");
-                None
-            }
-        };
+        capture_session_replay(&mut handoff, &term, &term_commit, replays.as_deref_mut()).await;
 
         let has_ai_state = handoff.ai_state.is_some();
         tracing::debug!(%session_id, has_ai_state, "serializing live session for handoff");
@@ -14106,7 +14191,9 @@ async fn serialize_live_sessions(
         // export matches the Term snapshot above. The crash-recovery dump
         // shares this collector with the readers live: there the lock only
         // keeps the export whole, and the reader may commit a chunk between
-        // the snapshot and this export.
+        // the snapshot and this export. Images are exported fresh even beside a
+        // reused replay: the byte budget spans the payload, scenes change
+        // without the Term, and recovery reads only the replay.
         let seam = terminal_images.lock().await;
         handoff.image_state =
             images.session(seam.session(), &mut |definition| seam.canonical_rgba(definition));

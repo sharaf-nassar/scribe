@@ -59,6 +59,27 @@ pub fn read_child_identity(pid: u32) -> Option<ChildIdentity> {
     platform::read_start_time(pid)
 }
 
+/// Most ancestors [`read_ancestors`] records, so an odd process table cannot
+/// make the walk long.
+const MAX_ANCESTORS: usize = 64;
+
+/// The pid and identity of every process above `pid`, nearest first, as far
+/// up as the platform lets this user look.
+pub fn read_ancestors(pid: u32) -> Vec<(u32, ChildIdentity)> {
+    let mut ancestors = Vec::new();
+    let mut child = pid;
+    while ancestors.len() < MAX_ANCESTORS
+        && let Some(parent) = platform::read_parent(child)
+        && let Some(identity) = read_child_identity(parent)
+        // Still the parent, so `identity` was not read from a recycled pid.
+        && platform::read_parent(child) == Some(parent)
+    {
+        ancestors.push((parent, identity));
+        child = parent;
+    }
+    ancestors
+}
+
 /// Compare `recorded` against the process currently holding `pid`.
 ///
 /// The observed token is read at call time, so this narrows the reuse window
@@ -117,19 +138,36 @@ mod platform {
     /// consumed with `comm`.
     const STARTTIME_INDEX_AFTER_COMM: usize = 22 - 3;
 
+    /// `ppid` is field 4, counted the same way.
+    const PPID_INDEX_AFTER_COMM: usize = 4 - 3;
+
     pub fn read_start_time(pid: u32) -> Option<u64> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        parse_start_time(&stat)
+        parse_start_time(&read_stat(pid)?)
+    }
+
+    pub fn read_parent(pid: u32) -> Option<u32> {
+        parse_field(&read_stat(pid)?, PPID_INDEX_AFTER_COMM)
+    }
+
+    fn read_stat(pid: u32) -> Option<String> {
+        // The kernel cuts `comm` at 15 bytes, which can split a character.
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        Some(String::from_utf8_lossy(&stat).into_owned())
     }
 
     /// Parse `starttime` out of a `/proc/<pid>/stat` line.
+    pub(super) fn parse_start_time(stat: &str) -> Option<u64> {
+        parse_field(stat, STARTTIME_INDEX_AFTER_COMM)
+    }
+
+    /// Parse one numeric field out of a `/proc/<pid>/stat` line.
     ///
     /// `comm` is the raw executable name wrapped in parentheses and may itself
     /// contain spaces and parentheses, so the fixed-position fields only begin
     /// after its final `)`.
-    pub(super) fn parse_start_time(stat: &str) -> Option<u64> {
+    fn parse_field<T: std::str::FromStr>(stat: &str, index_after_comm: usize) -> Option<T> {
         let (_, after_comm) = stat.rsplit_once(')')?;
-        after_comm.split_ascii_whitespace().nth(STARTTIME_INDEX_AFTER_COMM)?.parse().ok()
+        after_comm.split_ascii_whitespace().nth(index_after_comm)?.parse().ok()
     }
 }
 
@@ -140,6 +178,10 @@ mod platform {
         let (secs, micros) = crate::macos_proc::macos_proc_start_time(pid)?;
         Some(secs.saturating_mul(1_000_000).saturating_add(micros))
     }
+
+    pub fn read_parent(pid: u32) -> Option<u32> {
+        crate::macos_proc::macos_proc_parent(i32::try_from(pid).ok()?)
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -147,11 +189,17 @@ mod platform {
     pub fn read_start_time(_pid: u32) -> Option<u64> {
         None
     }
+
+    pub fn read_parent(_pid: u32) -> Option<u32> {
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{IdentityCheck, check_child_identity, classify, read_child_identity};
+    use super::{
+        IdentityCheck, check_child_identity, classify, read_ancestors, read_child_identity,
+    };
 
     #[test]
     fn identity_classification_table() {
@@ -175,6 +223,42 @@ mod tests {
         assert!(first.is_some(), "expected a start time for our own pid");
         assert_eq!(first, read_child_identity(pid));
         assert_eq!(check_child_identity(pid, first), IdentityCheck::Match);
+    }
+
+    // @lat: [[test#Test Harness#Program Resume#Records follow their owner]]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn ancestors_are_read_nearest_first_with_their_identity() {
+        let own = std::process::id();
+        let parent = std::os::unix::process::parent_id();
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let ancestors = read_ancestors(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let expected = [own, parent].map(|pid| (pid, read_child_identity(pid).unwrap()));
+        assert_eq!(ancestors[..2], expected);
+    }
+
+    // @lat: [[test#Test Harness#Program Resume#Records follow their owner]]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_name_cut_inside_a_character_is_still_read() {
+        let dir = std::env::temp_dir().join(format!("scribe-comm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = dir.join("aaaaaaaaaaaaaa\u{e9}");
+        std::os::unix::fs::symlink("/bin/sh", &shell).unwrap();
+        let mut child = std::process::Command::new(&shell)
+            .args(["-c", "read _"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let comm = std::fs::read(format!("/proc/{}/comm", child.id())).unwrap();
+        let ancestors = read_ancestors(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(String::from_utf8(comm).is_err(), "the name was not cut");
+        assert_eq!(ancestors.first().map(|parent| parent.0), Some(std::process::id()));
     }
 
     #[cfg(target_os = "linux")]

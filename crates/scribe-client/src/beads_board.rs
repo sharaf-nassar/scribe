@@ -5,14 +5,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     Anchor, AnyElement, App, Bounds, Context, DragMoveEvent, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, Pixels, Point, Render, Rgba, Role, ScrollWheelEvent, SharedString, Window,
-    anchored, div, linear_color_stop, linear_gradient, point, prelude::*, px,
+    MouseButton, Pixels, Point, Render, Rgba, Role, ScrollWheelEvent, SharedString, TextRun,
+    Window, anchored, div, linear_color_stop, linear_gradient, point, prelude::*, px,
 };
 
 pub use crate::beads_board_a2::BEADS_BOARD_HEIGHT;
 use crate::beads_board_a2::{
     self, A2Input, CHEV_BOTTOM, CHEV_RIGHT, CHEV_SIZE, FLOOR_GRIP_H, FLOOR_GRIP_TOP, FLOOR_GRIP_W,
-    LANE_FADE_H, LaneScroll, QUEUES, QueueLane, RailState, RowView, VoidCopy, ZOOM_GAP,
+    HeadWidths, LANE_FADE_H, LaneScroll, QUEUES, QueueLane, RailState, RowView, VoidCopy, ZOOM_GAP,
     ZOOM_GLYPH_H, ZOOM_GLYPH_W, ZOOM_LEFT, ZOOM_TOP, compact_relative_age, count_to_f32, find_card,
     queue_items_mut, queue_name, queue_position, queue_total_mut,
 };
@@ -166,6 +166,8 @@ pub struct BeadsBoards {
     /// Steps away from the board's designed text size, one tenth each. Held as
     /// steps rather than a factor so the default stays a plain `Default`.
     text_scale_steps: i8,
+    /// The lane heads' measured widths, once a window has painted a board.
+    heads: Option<HeadWidths>,
     /// The bottom-bar drag in flight, if any.
     resize: Option<BoardResize>,
     /// Eligible card press waiting for GPUI's native drag arm.
@@ -625,6 +627,7 @@ impl BeadsBoards {
             board_width: board.width,
             board_height: board.height,
             text_scale: self.text_scale(),
+            heads: self.heads.unwrap_or_default(),
         };
         let queue = beads_board_a2::queue_at(input, pointer.x - board.x, pointer.y - board.y)?;
         Some((queue, beads_board_a2::lane_scroll_span(input, queue)))
@@ -818,6 +821,12 @@ impl BeadsBoards {
         1.0 + f32::from(self.text_scale_steps) * TEXT_SCALE_STEP
     }
 
+    /// The lane heads' measured widths, shaped on the first call only: their
+    /// fonts and sizes are fixed, and the layout applies a count's digits.
+    pub fn measure_heads(&mut self, window: &Window) -> HeadWidths {
+        *self.heads.get_or_insert_with(|| shape_heads(window))
+    }
+
     /// Nudge every board's text size, clamped to the canonical 0.8–1.6 range.
     pub fn adjust_text_scale(&mut self, steps: i8) {
         self.text_scale_steps =
@@ -965,6 +974,7 @@ impl BeadsBoards {
                 board_width: board.width,
                 board_height: board.height,
                 text_scale: self.text_scale(),
+                heads: self.heads.unwrap_or_default(),
             },
             pointer.x - board.x,
             pointer.y - board.y,
@@ -1998,6 +2008,9 @@ pub struct BeadsBoardRender {
     pub row_focus: HashMap<String, FocusHandle>,
     /// Text scale shared by every board in this window.
     pub scale: f32,
+    /// The lane heads' widths from [`BeadsBoards::measure_heads`], the same
+    /// value the store hit-tests with.
+    pub heads: HeadWidths,
     /// The live theme's board palette.
     pub colors: BeadsBoardColors,
     /// Focus and activation for every node of this workspace's Flow graph.
@@ -2083,6 +2096,7 @@ impl BoardStrip {
             done_tab_focus,
             row_focus,
             scale,
+            heads,
             colors,
             flow_controls,
             flow_band,
@@ -2103,6 +2117,7 @@ impl BoardStrip {
             // Exact-bits is the right cache test: any scale change repaints,
             // and equal bits paint equal strips.
             && scale.to_bits() == wiring.scale.to_bits()
+            && *heads == wiring.heads
             && *colors == wiring.colors
             && same_flow_controls(flow_controls, &wiring.flow_controls)
             && same_flow_band(flow_band, wiring)
@@ -2177,6 +2192,8 @@ struct BoardStores<'a> {
     /// How far each lane is wheeled down its own rows (A2-I7), read from the
     /// board store under the caller's guard the way `rail` and `flow` are.
     scroll: LaneScroll,
+    /// The measured lane heads the hit test also reads.
+    heads: HeadWidths,
     drag: Option<&'a CardDragPaint>,
     /// This board's own keyboard-armed move, the keyboard twin of `drag`
     /// (A2-I6). Kept separate from `drag` rather than merged into it: `drag`
@@ -2274,6 +2291,7 @@ pub fn render(
         done_tab_focus,
         row_focus,
         scale,
+        heads,
         colors,
         flow_controls,
         flow_band,
@@ -2317,6 +2335,7 @@ pub fn render(
                 panels: &panel_state,
                 rect,
                 scroll: lane_scroll,
+                heads,
                 drag: card_drag.as_ref(),
                 key_move: key_move.as_ref(),
                 row_focus: &row_focus,
@@ -2743,6 +2762,7 @@ fn lanes(
             board_width: stores.rect.width,
             board_height: stores.rect.height,
             text_scale: metrics.scale,
+            heads: stores.heads,
         },
         stores.scroll,
     );
@@ -2922,6 +2942,37 @@ fn drag_target_ground(target: Option<bool>, state_color: Rgba, ground: Rgba) -> 
     (target == Some(true)).then(|| mix(ground, state_color, DRAG_TARGET_WASH))
 }
 
+/// A lane or drawer head's name and count weights, shared with [`shape_heads`].
+const QNAME_WEIGHT: FontWeight = FontWeight(700.0);
+const QCOUNT_WEIGHT: FontWeight = FontWeight(600.0);
+
+/// Shape what [`lane_head`] paints, in the same fonts and sizes.
+fn shape_heads(window: &Window) -> HeadWidths {
+    let shape = |text: String, size: f32, weight: FontWeight, family: Option<&'static str>| {
+        let mut font = window.text_style().font();
+        font.weight = weight;
+        if let Some(family) = family {
+            font.family = family.into();
+        }
+        let run = TextRun { len: text.len(), font, ..TextRun::default() };
+        f32::from(window.text_system().shape_line(text.into(), px(size), &[run], None).width)
+    };
+    let name = |queue: BeadsIssueQueue| {
+        shape(queue_name(queue).to_uppercase(), beads_board_a2::QNAME_SIZE, QNAME_WEIGHT, None)
+    };
+    HeadWidths {
+        backlog: name(BeadsIssueQueue::Backlog),
+        ready: name(BeadsIssueQueue::Ready),
+        in_progress: name(BeadsIssueQueue::InProgress),
+        digit: shape(
+            "0".to_owned(),
+            beads_board_a2::QCOUNT_SIZE,
+            QCOUNT_WEIGHT,
+            Some(TERMINAL_FONT_FAMILY),
+        ),
+    }
+}
+
 /// The lane head: a queue-tinted uppercase label beside its muted count, a
 /// common epic hoisted to the far right when every visible row shares one
 /// (A2-G6, A2-C2), and -- only for a pinned Blocked/Done lane -- the `×`
@@ -2946,13 +2997,13 @@ fn lane_head(lane: &QueueLane<'_>, state_color: Rgba, ctx: LaneCtx<'_>) -> AnyEl
         .h(px(beads_board_a2::HEAD_H))
         .flex()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(beads_board_a2::HEAD_GAP))
         .child(
             div()
                 .flex_none()
                 .text_size(px(beads_board_a2::QNAME_SIZE))
                 .line_height(px(beads_board_a2::HEAD_H))
-                .font_weight(FontWeight(700.0))
+                .font_weight(QNAME_WEIGHT)
                 .text_color(name_color)
                 .child(queue_name(lane.queue).to_uppercase()),
         )
@@ -2962,7 +3013,7 @@ fn lane_head(lane: &QueueLane<'_>, state_color: Rgba, ctx: LaneCtx<'_>) -> AnyEl
                 .font_family(TERMINAL_FONT_FAMILY)
                 .text_size(px(beads_board_a2::QCOUNT_SIZE))
                 .line_height(px(beads_board_a2::HEAD_H))
-                .font_weight(FontWeight(600.0))
+                .font_weight(QCOUNT_WEIGHT)
                 .text_color(count_color)
                 .child(lane.total.to_string()),
         )
@@ -3548,13 +3599,13 @@ fn drawer_head(lane: &QueueLane<'_>, state_color: Rgba, colors: &BeadsBoardColor
         .h(px(beads_board_a2::HEAD_H))
         .flex()
         .items_baseline()
-        .gap(px(8.0))
+        .gap(px(beads_board_a2::HEAD_GAP))
         .child(
             div()
                 .flex_none()
                 .text_size(px(beads_board_a2::QNAME_SIZE))
                 .line_height(px(beads_board_a2::HEAD_H))
-                .font_weight(FontWeight(700.0))
+                .font_weight(QNAME_WEIGHT)
                 .text_color(name_color)
                 .child(queue_name(lane.queue).to_uppercase()),
         )
@@ -3564,7 +3615,7 @@ fn drawer_head(lane: &QueueLane<'_>, state_color: Rgba, colors: &BeadsBoardColor
                 .font_family(TERMINAL_FONT_FAMILY)
                 .text_size(px(beads_board_a2::QCOUNT_SIZE))
                 .line_height(px(beads_board_a2::HEAD_H))
-                .font_weight(FontWeight(600.0))
+                .font_weight(QCOUNT_WEIGHT)
                 .text_color(colors.queue_name)
                 .child(lane.total.to_string()),
         )
@@ -4726,6 +4777,39 @@ mod tests {
         ] {
             assert_eq!(lane_under(&mut boards, workspace, x), expected, "{what} at x={x}");
         }
+    }
+
+    /// The headless text system gives every glyph 0.6 em, so an empty Backlog
+    /// at scale 1.0 is `ceil(7 * 5.7) + 8 + ceil(6.6) = 55` px wide.
+    // @lat: [[test#Test Harness#GPUI Client Headless Suites#Beads lane head widths]]
+    #[gpui::test]
+    fn an_empty_lane_is_hit_at_the_head_width_the_window_measured(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_empty_window();
+        let workspace = WorkspaceId::new();
+        let mut boards = BeadsBoards::default();
+        let mut state = busy_board(BeadsIssueQueue::Ready);
+        if let BeadsBoardState::Ready { snapshot, .. } = &mut state {
+            snapshot.backlog_total = 0;
+        }
+        let _ = boards.update(workspace, state);
+        let backlog_left = drag_board().x + beads_board_a2::LANES_PADDING_LEFT;
+
+        window.update(|window, _| boards.measure_heads(window));
+        assert_eq!(
+            lane_under(&mut boards, workspace, backlog_left + 54.5),
+            Some(BeadsIssueQueue::Backlog)
+        );
+        assert_eq!(
+            lane_under(&mut boards, workspace, backlog_left + 55.5),
+            None,
+            "the gap after a head-wide lane"
+        );
+
+        // Later frames keep the stored widths rather than shaping again.
+        boards.heads.as_mut().unwrap().backlog = 99.0;
+        assert!(
+            (window.update(|window, _| boards.measure_heads(window)).backlog - 99.0).abs() < 0.01
+        );
     }
 
     #[test]
@@ -6510,6 +6594,7 @@ mod flow_mode_tests {
                             done_tab_focus: self.lane_tabs.1.clone(),
                             row_focus: HashMap::new(),
                             scale: 1.0,
+                            heads: HeadWidths::default(),
                             colors: self.colors,
                             flow_controls: self.controls.clone(),
                             flow_band: region.band.clone(),
@@ -7193,6 +7278,7 @@ mod strip_cache_tests {
             done_tab_focus: app.focus_handle(),
             row_focus: HashMap::from([("scribe-cache.1".to_string(), app.focus_handle())]),
             scale: 1.0,
+            heads: HeadWidths::default(),
             colors: colors(),
             flow_controls: HashMap::new(),
             flow_band: FlowBandControl {
@@ -7257,6 +7343,10 @@ mod strip_cache_tests {
             let mut zoomed = wiring.clone();
             zoomed.scale = 1.2;
             assert!(!strip.same_inputs("ws", Some(&ready_state(1_000)), &zoomed), "scale");
+
+            let mut measured = wiring.clone();
+            measured.heads.ready = 30.0;
+            assert!(!strip.same_inputs("ws", Some(&ready_state(1_000)), &measured), "head widths");
 
             let mut rebuilt_focus = wiring.clone();
             rebuilt_focus.row_focus =

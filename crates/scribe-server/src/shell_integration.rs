@@ -229,11 +229,12 @@ pub mod desktop_isolation {
     /// fish spawn gate return before any capture state is installed, so the
     /// emit tests see zero helper calls. Drivers that need one of these set
     /// it explicitly inside their own script.
-    const SCRIBE_SESSION_VARS: [&str; 6] = [
+    const SCRIBE_SESSION_VARS: [&str; 7] = [
         "SCRIBE_ENV_PERSIST",
         "SCRIBE_HOOK_HELPER",
         "SCRIBE_HOOK_SOCK",
         "SCRIBE_RESTORE_ENV_DELTA_FILE",
+        "SCRIBE_RESUME_ARGS_FILE",
         "SCRIBE_SESSION_ID",
         "SCRIBE_SHELL_INTEGRATION",
     ];

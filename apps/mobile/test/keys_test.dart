@@ -38,4 +38,41 @@ void main() {
     expect(terminalStroke(LogicalKeyboardKey.audioVolumeUp, null, 0), null);
     expect(terminalStroke(LogicalKeyboardKey.keyA, '\u0001', 0), null);
   });
+
+  test('AltGr types what the layout puts on it and is Alt elsewhere', () {
+    Stroke? altGr(LogicalKeyboardKey key, String? character, int held) =>
+        terminalStroke(key, character, held, altGr: true);
+
+    // A German keyboard: AltGr and q, and AltGr, Shift and sharp s.
+    final at = altGr(LogicalKeyboardKey.keyQ, '@', 0);
+    expect(at, (text: '@', key: null, modifiers: 0));
+    expect(at!.literal, isTrue);
+    expect(altGr(LogicalKeyboardKey.minus, '\u1e9e', modShift), (
+      text: '\u1e9e',
+      key: null,
+      modifiers: 0,
+    ));
+    // Alt latched on the key row still applies to the composed character.
+    expect(altGr(LogicalKeyboardKey.keyQ, '@', modAlt), (
+      text: '@',
+      key: null,
+      modifiers: modAlt,
+    ));
+    // Nothing on the key, a named key, or Control held: a plain Alt.
+    expect(altGr(LogicalKeyboardKey.keyF, null, 0), (
+      text: 'f',
+      key: null,
+      modifiers: modAlt,
+    ));
+    expect(altGr(LogicalKeyboardKey.arrowLeft, null, 0), (
+      text: '',
+      key: TerminalKey.left,
+      modifiers: modAlt,
+    ));
+    expect(altGr(LogicalKeyboardKey.keyQ, '@', modControl), (
+      text: 'q',
+      key: null,
+      modifiers: modAlt | modControl,
+    ));
+  });
 }

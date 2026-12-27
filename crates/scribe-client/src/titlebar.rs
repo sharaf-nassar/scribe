@@ -459,13 +459,99 @@ struct IconButton {
     focused: bool,
 }
 
-struct TabClose<'a> {
+/// One of a tab's trailing controls, its magnifier or its close button.
+pub struct TabControl {
+    pub id: ElementId,
+    /// Accessible name.
+    pub label: String,
+    pub focus: FocusHandle,
+    pub foreground: Rgba,
+    pub visible: bool,
+    pub focused: bool,
+}
+
+/// The element of a [`TabControl`], for every strip. The host adds the glyph,
+/// then its click and key wiring.
+///
+/// A hidden control collapses to zero width so a resting tab spends the room
+/// on its title; the node stays mounted so its tab stop is stable.
+#[must_use]
+pub fn tab_control(control: TabControl, colors: &TabBarColors) -> gpui::Stateful<gpui::Div> {
+    let TabControl { id, label, focus, foreground, visible, focused } = control;
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .track_focus(&focus)
+        // The glyph never shrinks: a narrowing tab compresses its title.
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .w(if visible { px(TAB_CONTROL_WIDTH) } else { px(0.0) })
+        .when(visible, gpui::Styled::ml_1)
+        .opacity(if visible { 1.0 } else { 0.0 })
+        .text_color(if focused { colors.active_text } else { foreground })
+        .when(focused, |this| this.bg(colors.accent))
+        .on_mouse_down(MouseButton::Left, |_, _win, ctx| ctx.stop_propagation())
+}
+
+/// Width of a shown [`tab_control`].
+pub const TAB_CONTROL_WIDTH: f32 = 14.0;
+
+/// The Tab-key focus ring: an absolute child, not a border, because a border
+/// is a box inset that would shift the card and its outline 2px inside the
+/// slot the bridge below is painted for.
+#[must_use]
+pub fn keyboard_focus_ring(colors: &TabBarColors) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded_t(px(6.0))
+        .border_2()
+        .border_color(colors.accent)
+        .into_any_element()
+}
+
+/// What a key press on a focused tab asks of its strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabKey {
+    /// Move the tab to this index, inside its own group.
+    Reorder(usize),
+    /// Move keyboard focus to the tab at this index.
+    Focus(usize),
+    Select,
+}
+
+/// Resolve a key on the tab at `index` of a strip of `count` tabs whose
+/// reorderable run is the half-open `group`. An arrow against an end names the
+/// tab's own index, so the host still claims it.
+#[must_use]
+pub fn tab_key(
+    event: &KeyDownEvent,
     index: usize,
-    id: ElementId,
-    title: &'a str,
-    foreground: Rgba,
-    visible: bool,
-    focused: bool,
+    group: (usize, usize),
+    count: usize,
+) -> Option<TabKey> {
+    let key = event.keystroke.key.as_str();
+    let modifiers = event.keystroke.modifiers;
+    let left = matches!(key, "left" | "arrowleft");
+    let arrow = left || matches!(key, "right" | "arrowright");
+    let step = |(start, end): (usize, usize)| {
+        if left {
+            index.saturating_sub(1).max(start)
+        } else {
+            (index + 1).min(end.saturating_sub(1))
+        }
+    };
+    if modifiers.control && modifiers.shift && arrow {
+        return Some(TabKey::Reorder(step(group)));
+    }
+    if arrow && !modifiers.control && !modifiers.alt && !modifiers.platform {
+        return Some(TabKey::Focus(step((0, count))));
+    }
+    matches!(key, "enter" | "space").then_some(TabKey::Select)
 }
 
 /// What a strip's host knows about one tab's cell beyond its [`TabData`].
@@ -522,7 +608,7 @@ pub fn tab_card_fill(tab: &TabData, colors: &TabBarColors, hovered: bool) -> Opt
 /// instead of the bar's clip slicing glyphs in half.
 ///
 /// The host adds what only it has, in this order: any further layers (the
-/// titlebar's boundary mark and keyboard ring), the painted-tab probe, its
+/// titlebar's boundary mark, then the keyboard ring), the painted-tab probe, its
 /// listeners, and the content through [`TabContent::attach`]. Child order is
 /// paint and hit-test order, so both hosts must keep it.
 #[must_use]
@@ -1276,34 +1362,16 @@ impl TitlebarView {
         if Self::focus_next_or_previous(event, window, cx) {
             return;
         }
-        let key = event.keystroke.key.as_str();
-        let modifiers = event.keystroke.modifiers;
-        let left = matches!(key, "left" | "arrowleft");
-        let arrow = left || matches!(key, "right" | "arrowright");
-        if modifiers.control && modifiers.shift && arrow {
-            let (start, end) = self.group_of(index);
-            let to = if left { index.saturating_sub(1) } else { index + 1 };
-            if to != index && (start..end).contains(&to) {
+        match tab_key(event, index, self.group_of(index), self.tabs.len()) {
+            Some(TabKey::Reorder(to)) if to != index => {
                 self.move_tab(index, to);
                 cx.emit(TitlebarEvent::ReorderTab { from: index, to });
                 self.focus_tab(to, window, cx);
                 cx.notify();
             }
-            return;
-        }
-        if arrow && !modifiers.control && !modifiers.alt && !modifiers.platform {
-            let to = if left {
-                index.saturating_sub(1)
-            } else {
-                (index + 1).min(self.tabs.len().saturating_sub(1))
-            };
-            if to != index {
-                self.focus_tab(to, window, cx);
-            }
-            return;
-        }
-        if matches!(key, "enter" | "space") {
-            self.select(index, TabActivationSource::Keyboard, cx);
+            Some(TabKey::Focus(to)) if to != index => self.focus_tab(to, window, cx),
+            Some(TabKey::Select) => self.select(index, TabActivationSource::Keyboard, cx),
+            _ => {}
         }
     }
 
@@ -1503,32 +1571,15 @@ impl TitlebarView {
         })
     }
 
-    fn render_tab_close(&self, close: TabClose<'_>, cx: &mut Context<Self>) -> AnyElement {
-        let TabClose { index, id: tab_id, title, foreground: fg, visible, focused } = close;
-        let Some(focus) = self.tab_close_focus_handles.get(index).cloned() else {
-            return div().into_any_element();
-        };
-        div()
-            .id((tab_id, "close"))
-            .role(Role::Button)
-            .aria_label(format!("Close {title}"))
-            .track_focus(&focus)
-            // The close glyph never shrinks: a narrowing tab compresses its
-            // title instead, so the × stays whole.
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .overflow_hidden()
-            // Collapse to zero width while hidden so a resting tab spends the
-            // room on its title; the node stays mounted for focus stability.
-            .w(if visible { px(14.0) } else { px(0.0) })
-            .when(visible, gpui::Styled::ml_1)
-            .opacity(if visible { 1.0 } else { 0.0 })
-            .text_color(fg)
-            .when(focused, |this| this.bg(self.colors.accent).text_color(self.colors.active_text))
+    fn render_tab_close(
+        &self,
+        index: usize,
+        control: TabControl,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focus = control.focus.clone();
+        tab_control(control, &self.colors)
             .child("\u{00D7}")
-            .on_mouse_down(MouseButton::Left, |_, _win, ctx| ctx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, ctx| {
                 window.focus(&focus, ctx);
                 this.close(index, ctx);
@@ -1563,27 +1614,15 @@ impl TitlebarView {
     /// The hover-only magnifier beside a tab's close button, which opens the
     /// tab in a mirror window. Mounted like the close node, collapsed while
     /// hidden, so Tab traversal stays stable and focus can still reveal it.
-    fn render_tab_mirror(&self, close: TabClose<'_>, cx: &mut Context<Self>) -> AnyElement {
-        let TabClose { index, id: tab_id, title, foreground: fg, visible, focused } = close;
-        let Some(focus) = self.tab_mirror_focus_handles.get(index).cloned() else {
-            return div().into_any_element();
-        };
-        div()
-            .id((tab_id, "mirror"))
-            .role(Role::Button)
-            .aria_label(format!("Open {title} in a mirror window"))
-            .track_focus(&focus)
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .overflow_hidden()
-            .w(if visible { px(14.0) } else { px(0.0) })
-            .when(visible, gpui::Styled::ml_1)
-            .opacity(if visible { 1.0 } else { 0.0 })
-            .when(focused, |this| this.bg(self.colors.accent))
-            .child(magnifier_icon(if focused { self.colors.active_text } else { fg }))
-            .on_mouse_down(MouseButton::Left, |_, _win, ctx| ctx.stop_propagation())
+    fn render_tab_mirror(
+        &self,
+        index: usize,
+        control: TabControl,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let color = if control.focused { self.colors.active_text } else { control.foreground };
+        tab_control(control, &self.colors)
+            .child(magnifier_icon(color))
             .on_click(
                 cx.listener(move |_, _, _window, ctx| ctx.emit(TitlebarEvent::MirrorTab(index))),
             )
@@ -1605,42 +1644,33 @@ impl TitlebarView {
         let mirror_focused = control_focus == TabControlFocus::Mirror;
         let visible =
             tab.is_focused() || self.hovered_tab == Some(index) || focused || close_focused;
-        let mirror = Some(self.render_tab_mirror(
-            TabClose {
-                index,
-                id: id.clone(),
-                title: &tab.title,
+        let control = |handles: &[FocusHandle], name: &'static str, label, shown, has_focus| {
+            Some(TabControl {
+                id: ElementId::from((id.clone(), name)),
+                label,
+                focus: handles.get(index)?.clone(),
                 foreground,
-                visible: self.hovered_tab == Some(index) || mirror_focused,
-                focused: mirror_focused,
-            },
-            cx,
-        ));
-        let close = Some(self.render_tab_close(
-            TabClose {
-                index,
-                id: id.clone(),
-                title: &tab.title,
-                foreground,
-                visible,
-                focused: close_focused,
-            },
-            cx,
-        ));
+                visible: shown,
+                focused: has_focus,
+            })
+        };
+        let mirror = control(
+            &self.tab_mirror_focus_handles,
+            "mirror",
+            format!("Open {} in a mirror window", tab.title),
+            self.hovered_tab == Some(index) || mirror_focused,
+            mirror_focused,
+        )
+        .map(|control| self.render_tab_mirror(index, control, cx));
+        let close = control(
+            &self.tab_close_focus_handles,
+            "close",
+            format!("Close {}", tab.title),
+            visible,
+            close_focused,
+        )
+        .map(|control| self.render_tab_close(index, control, cx));
         TabContent::for_tab(tab, &self.colors).with_controls(mirror, close)
-    }
-
-    /// The Tab-key focus ring: an absolute child, not a border, because a
-    /// border is a box inset that would shift the card and its outline 2px
-    /// inside the slot the bridge below is painted for.
-    fn keyboard_focus_ring(&self) -> AnyElement {
-        div()
-            .absolute()
-            .inset_0()
-            .rounded_t(px(6.0))
-            .border_2()
-            .border_color(self.colors.accent)
-            .into_any_element()
     }
 
     fn render_tab(
@@ -1677,7 +1707,7 @@ impl TitlebarView {
             .aria_size_of_set(self.tabs.len())
             .track_focus(&tab_focus)
             .children(self.tab_boundary_mark(index, tab));
-        tab_el = tab_el.children(focused.then(|| self.keyboard_focus_ring()));
+        tab_el = tab_el.children(focused.then(|| keyboard_focus_ring(&self.colors)));
         tab_el =
             tab_el.children(tab.session_id.map(|session_id| self.painted.tab_probe(session_id)));
         let ghost = TabDragGhost {

@@ -25,7 +25,7 @@
 //! stream after every change, so a paint never queues behind a parse and one
 //! pane's firehose never stalls another's.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -41,7 +41,7 @@ use alacritty_terminal_gpui::{
     event::VoidListener,
     grid::Dimensions as _,
     index::{Column, Line},
-    term::{Config, Osc52, Term, TermMode},
+    term::{Config, Osc52, Term, TermDamage, TermMode},
 };
 use scribe_client::input::{KittyFlags, TerminalMode as KeyboardMode};
 use scribe_client::mouse_reporting::{MotionReporting, MouseModes, MouseReportMode};
@@ -1146,21 +1146,29 @@ impl DisplayOnlyTerminal {
         }
     }
 
-    /// The requested scrollback rows just above the viewport, oldest first.
-    // shortcut: rereads every requested row per snapshot while a mirror is
-    // open; cache rows by absolute line if mirrors show up in profiles.
-    fn read_history(&self) -> Arc<Vec<Arc<Vec<Cell>>>> {
+    /// The requested scrollback rows just above the viewport, oldest first,
+    /// reusing the previous snapshot's row for every line still `unchanged`.
+    // A scroll rereads them all: 100 rows of 200 columns cost about 0.1 ms, and
+    // absolute rows cannot tell a cleared and refilled history from the old one.
+    fn read_history(&self, unchanged: impl Fn(i32) -> bool) -> Arc<Vec<Arc<Vec<Cell>>>> {
         if self.history_rows == 0 {
             return Arc::default();
         }
         let offset = self.display_offset();
         let take = self.history_rows.min(self.history_size().saturating_sub(offset));
-        let top = -grid_i32(offset);
+        let previous_top = -grid_i32(self.content.display_offset + self.history.len());
         let columns = self.term.columns();
         Arc::new(
-            (0..take)
-                .map(|row| {
-                    Arc::new(Self::read_row(&self.term, top - grid_i32(take - row), columns))
+            (-grid_i32(offset + take)..-grid_i32(offset))
+                .map(|line| {
+                    usize::try_from(line - previous_top)
+                        .ok()
+                        .and_then(|row| self.history.get(row))
+                        .filter(|_| unchanged(line))
+                        .map_or_else(
+                            || Arc::new(Self::read_row(&self.term, line, columns)),
+                            Arc::clone,
+                        )
                 })
                 .collect(),
         )
@@ -1481,32 +1489,31 @@ impl DisplayOnlyTerminal {
         let pin_rows = self.active_pin_rows();
         let viewport = self.viewport_map(pin_rows);
 
-        // Damage accumulates across skipped publications.
-        // ponytail: split-scroll rereads all rows; map both ranges if profiling warrants it.
-        let same_viewport = !force_full_damage
-            && self.content.rows.len() == lines
-            && self.content.rows.first().is_some_and(|row| row.len() == columns)
-            && self.content.display_offset == self.display_offset()
-            && self.content.pin_rows == 0
-            && pin_rows == 0;
-        let damaged = match self.term.damage() {
-            alacritty_terminal_gpui::term::TermDamage::Partial(damage) if same_viewport => {
-                Some(damage.map(|line| line.line).collect::<std::collections::HashSet<_>>())
-            }
-            _ => None,
+        // Damage accumulates across skipped publications. Whatever moves a row to
+        // another line (a scroll, clear, resize or screen switch) damages them all.
+        let damaged = self.damaged_lines().filter(|_| !force_full_damage);
+        // Pinned rows above the oldest line repeat it, and a trim changes which it is.
+        let oldest = self.term.grid().topmost_line().0;
+        let unchanged = |line: i32| {
+            line >= oldest && damaged.as_ref().is_some_and(|damage| !damage.contains(&line))
         };
+        let previous = self.content.viewport_map();
         let rows = (0..lines)
             .map(|row| {
+                let line = viewport.line_at(row);
                 let old = self.content.rows.get(row);
-                if let Some(old) =
-                    old.filter(|_| damaged.as_ref().is_some_and(|damage| !damage.contains(&row)))
+                if let Some(old) = old.filter(|_| previous.line_at(row) == line && unchanged(line))
                 {
                     return Arc::clone(old);
                 }
-                let cells = Self::read_row(&self.term, viewport.line_at(row), columns);
+                let cells = Self::read_row(&self.term, line, columns);
                 old.filter(|old| old.as_ref() == &cells).map_or_else(|| Arc::new(cells), Arc::clone)
             })
             .collect();
+        // Before the content is replaced: the old rows are found by its offset.
+        if self.history_rows > 0 || !self.history.is_empty() {
+            self.history = self.read_history(unchanged);
+        }
 
         let vi_cursor = self.viewport_vi_cursor(&viewport);
         let shell_cursor = self.viewport_shell_cursor(&viewport, columns);
@@ -1518,11 +1525,28 @@ impl DisplayOnlyTerminal {
             vi_cursor,
             shell_cursor,
         });
-        if self.history_rows > 0 || !self.history.is_empty() {
-            self.history = self.read_history();
-        }
         self.content_stale = false;
         self.term.reset_damage();
+    }
+
+    /// The grid lines changed since the last snapshot, or `None` for all of them.
+    fn damaged_lines(&mut self) -> Option<HashSet<i32>> {
+        // Alacritty leaves out live lines scrolled below the viewport, which the pin
+        // still shows, so read at offset zero. The grid's own scroll damages nothing.
+        let offset = grid_i32(self.display_offset());
+        self.term.grid_mut().scroll_display(Scroll::Bottom);
+        let damaged = match self.term.damage() {
+            TermDamage::Full => None,
+            // Overwriting a wide character can clear a flag one line up, undamaged.
+            TermDamage::Partial(damage) => Some(
+                damage
+                    .map(|damage| grid_i32(damage.line))
+                    .flat_map(|line| [line - 1, line])
+                    .collect(),
+            ),
+        };
+        self.term.grid_mut().scroll_display(Scroll::Delta(offset));
+        damaged
     }
 
     /// Project the live shell cursor onto the viewport the snapshot just built.
@@ -2738,6 +2762,64 @@ mod tests {
         assert!(terminal.set_split_scroll_eligibility(SplitScrollEligibility::default()));
         assert_eq!(terminal.pin_rows(), 0);
         assert_eq!(terminal.content().row_text(7).trim_end(), "l08");
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#A pinned row repaints when its line changes]]
+    #[test]
+    fn a_pinned_row_repaints_when_its_line_changes() {
+        let mut terminal = terminal_with_numbered_lines(20, 8, 12);
+        terminal.scroll(Scroll::Delta(4));
+        assert!(terminal.set_split_scroll_eligibility(pinned()));
+        let before = terminal.content();
+
+        // Line 7 sits below the scrolled viewport, where Alacritty reports no
+        // damage, and the pin shows it on row 7.
+        terminal.feed_output(b"\rnew");
+        let after = terminal.content();
+        assert_eq!(after.row_text(7).trim_end(), "new");
+        assert_eq!(after.display_offset, 4);
+        assert!(before.rows.iter().zip(&after.rows).take(7).all(|(a, b)| Arc::ptr_eq(a, b)));
+
+        // With the cursor on line 0 the pin starts above the oldest line and
+        // repeats it. A trim changes which line that is, and damages nothing.
+        terminal.feed_output(b"\x1b[H");
+        assert_eq!(terminal.content().row_text(3).trim_end(), "l01");
+        terminal.trim_history(2);
+        assert_eq!(terminal.content().row_text(3).trim_end(), "l03");
+    }
+
+    // @lat: [[test#GPUI Terminal Viewport#Mirror history is reread only when its lines may have changed]]
+    #[test]
+    fn mirror_history_is_reread_only_when_its_lines_may_have_changed() {
+        let text = |pane: &DisplayOnlyTerminal| {
+            let row = |cells: &Arc<Vec<Cell>>| cells.iter().map(|cell| cell.c).collect::<String>();
+            pane.history.iter().map(|cells| row(cells).trim_end().to_owned()).collect::<Vec<_>>()
+        };
+        let mut terminal = terminal_with_numbered_lines(20, 3, 6);
+        terminal.set_history_rows(3);
+        assert_eq!(text(&terminal), ["l01", "l02", "l03"]);
+
+        let before = Arc::clone(&terminal.history);
+        terminal.feed_output(b"\rnew");
+        assert!(before.iter().zip(terminal.history.iter()).all(|(a, b)| Arc::ptr_eq(a, b)));
+
+        terminal.feed_output(b"\r\nl07");
+        assert_eq!(text(&terminal), ["l02", "l03", "l04"]);
+
+        // The same history size and eviction count, over different rows.
+        terminal.feed_output(b"\x1b[3J\r\nn08\r\nn09\r\nn10\r\nn11");
+        assert_eq!(text(&terminal), ["new", "l07", "n08"]);
+
+        // Overwriting a wide character that wrapped onto line 0 changes the
+        // newest history row, without damage.
+        let wide = format!("\x1b[2J\x1b[3;1H{}\u{6f22}\r\n\n", "a".repeat(19));
+        terminal.feed_output(wide.as_bytes());
+        let spacer = |pane: &DisplayOnlyTerminal| {
+            pane.history[2][19].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+        };
+        assert!(spacer(&terminal));
+        terminal.feed_output(b"\x1b[Hx");
+        assert!(!spacer(&terminal));
     }
 
     // @lat: [[test#GPUI Terminal Viewport#A selection inside the pin highlights the row it copies]]

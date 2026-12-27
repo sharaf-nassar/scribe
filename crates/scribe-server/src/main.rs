@@ -444,6 +444,7 @@ async fn run_server_loop(
         restored_transfer_ledger,
     } = config;
     let cfg = config.get();
+    session_manager.expire_leftover_resume_args();
     let live_sessions = ipc_server::new_live_session_registry();
     let workspace_transfers = workspace_transfer::restored_transfer_gate(restored_transfer_ledger);
     let handoff_latch = workspace_transfers.lock().await.handoff_latch();
@@ -653,12 +654,14 @@ async fn run_server_loop(
     } else {
         // The sessions die with this process, so checkpoint them first: this
         // is what makes an ordinary service stop or reboot content-preserving
-        // for the next cold start's replay.
+        // for the next cold start's replay. It reuses no replay: no later tick
+        // could correct this one.
         state_dump::dump_now(
             &live_sessions,
             &workspace_manager,
             &shutdown_ci_tracker,
             &workspace_transfers,
+            None,
         )
         .await;
         // Stop the readers before the runtime unwinds, under the same bounded

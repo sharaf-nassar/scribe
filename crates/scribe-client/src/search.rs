@@ -760,9 +760,12 @@ pub struct FindOverlayView {
     /// The scheduled request. Dropped — and therefore cancelled — whenever a
     /// newer edit replaces it.
     pending: Option<Task<()>>,
-    cursor_blink: bool,
     caret_visible: bool,
+    /// Running while `appearance.cursor_blink` is on.
     blink_task: Option<Task<()>>,
+    /// Whether the query field has the keyboard. The shell decides: a palette
+    /// or a dialog can open over the row, and then the caret is theirs.
+    owns_keyboard: bool,
     /// Where a pointer click on any of the row's three controls parks the
     /// keyboard — the query-field equivalent Zed's own find bar focuses on a
     /// button click (`search_bar.rs:56-58`). The controls themselves are
@@ -806,9 +809,9 @@ impl FindOverlayView {
             adopted,
             debounce: 0,
             pending: None,
-            cursor_blink,
             caret_visible: true,
             blink_task,
+            owns_keyboard: true,
             focus_handle: cx.focus_handle(),
         }
     }
@@ -1000,13 +1003,26 @@ impl FindOverlayView {
 
     /// Apply a live `appearance.cursor_blink` change to this overlay.
     pub fn set_cursor_blink(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.cursor_blink == enabled {
+        if self.blink_task.is_some() == enabled {
             return;
         }
-        self.cursor_blink = enabled;
         self.caret_visible = true;
         self.blink_task = enabled.then(|| caret_blink_task(cx));
         cx.notify();
+    }
+
+    /// Whether the query field has the keyboard, and so shows its caret.
+    #[must_use]
+    pub const fn owns_keyboard(&self) -> bool {
+        self.owns_keyboard
+    }
+
+    /// Show the caret only while the query field has the keyboard.
+    pub fn set_owns_keyboard(&mut self, owns_keyboard: bool, cx: &mut Context<Self>) {
+        if self.owns_keyboard != owns_keyboard {
+            self.owns_keyboard = owns_keyboard;
+            cx.notify();
+        }
     }
 
     /// Highlight the next match, wrapping past the last one.
@@ -1160,9 +1176,7 @@ impl Render for FindOverlayView {
         let query_text = self.display_query();
         let query_color = if query_empty { colors.placeholder_fg } else { colors.query_fg };
         let visual = find_editor_visual(&self.editor, colors.border);
-        // ponytail: modal-over-find is accepted; modal chrome covers this field,
-        // so carrying a second focus state would only duplicate router ownership.
-        let caret = (self.caret_visible && visual.caret.is_some()).then_some(self.editor.caret);
+        let caret = visual.caret.filter(|_| self.owns_keyboard && self.caret_visible);
         let styled_query = StyledText::new(query_text).with_highlights(visual.highlights);
         let query_input = find_query_input(
             styled_query,

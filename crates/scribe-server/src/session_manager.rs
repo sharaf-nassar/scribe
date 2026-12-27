@@ -528,6 +528,9 @@ pub struct SessionManager {
     shell_integration_enabled: std::sync::atomic::AtomicBool,
     /// `terminal.program_resume` as the applied config has it.
     program_resume: std::sync::RwLock<ProgramResumeConfig>,
+    /// Where [`stage_resume_args`] puts its one-use files. Beside the server's
+    /// socket, which macOS has too, where `XDG_RUNTIME_DIR` is not set.
+    resume_args_dir: std::path::PathBuf,
 }
 
 impl Default for SessionManager {
@@ -556,6 +559,7 @@ impl SessionManager {
             session_defaults: std::sync::RwLock::new(CurrentDefaults { epoch: 0, defaults }),
             shell_integration_enabled: std::sync::atomic::AtomicBool::new(true),
             program_resume: std::sync::RwLock::new(ProgramResumeConfig::default()),
+            resume_args_dir: server_socket_path().with_file_name("resume-args"),
         }
     }
 
@@ -594,6 +598,17 @@ impl SessionManager {
     /// shell-integration switch, so a spawn never reads the file for it.
     pub fn set_program_resume_policy(&self, policy: ProgramResumeConfig) {
         *self.program_resume.write().unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// Give the resume commands an earlier server left unread the rest of their
+    /// grace: the timers that would have removed them ended with it.
+    pub fn expire_leftover_resume_args(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.resume_args_dir) else { return };
+        for entry in entries.flatten() {
+            let written = entry.metadata().and_then(|meta| meta.modified());
+            let age = written.ok().and_then(|written| written.elapsed().ok()).unwrap_or_default();
+            remove_file_after(entry.path(), RESUME_ARGS_GRACE.saturating_sub(age));
+        }
     }
 
     /// The Program Resume policy for one spawn: the applied config's, and off
@@ -725,8 +740,8 @@ impl SessionManager {
         shell: &ResolvedShell,
         env: EnvLaunchContext<'_>,
     ) -> PreparedSessionLaunch {
-        let program_resume =
-            new_program_resume(session_id, &request, shell, env.resume_policy, env.config);
+        let (program_resume, resume_args_file) =
+            new_program_resume(session_id, &request, shell, env, &self.resume_args_dir);
         let resume = program_resume.current();
         let resume_args = resume.and_then(|launched| resume_exec_args(shell.kind, launched));
         let resume_cwd = resume.and_then(|launched| launched.cwd.clone());
@@ -753,7 +768,10 @@ impl SessionManager {
             .unwrap_or("shell")
             .to_owned();
         let integration_enabled = env.integration_enabled;
-        let integration_script = session_integration_script(shell.kind, integration_enabled);
+        // As in `build_launch_shell`: PowerShell's `-File` attachment would
+        // swallow the `-Command` a resume adds.
+        let integration_script = session_integration_script(shell.kind, integration_enabled)
+            .filter(|_| resume_args.is_none() || shell.kind != ShellKind::PowerShell);
         let exec_command =
             launch_exec_command(shell.kind, request.ai_launch.as_ref(), request.shell_tool);
         let pty_shell = build_launch_shell(
@@ -779,6 +797,7 @@ impl SessionManager {
             env,
             kitty_window_id,
             resume_token: program_resume.token(),
+            resume_args_file: resume_args_file.as_deref(),
         });
 
         PreparedSessionLaunch {
@@ -1000,6 +1019,7 @@ impl SessionManager {
             session_defaults: std::sync::RwLock::new(CurrentDefaults { epoch: 0, defaults }),
             shell_integration_enabled: std::sync::atomic::AtomicBool::new(true),
             program_resume: std::sync::RwLock::new(ProgramResumeConfig::default()),
+            resume_args_dir: server_socket_path().with_file_name("resume-args"),
         }
     }
 }
@@ -1103,6 +1123,7 @@ struct PtyOptionsBuild<'a> {
     env: EnvLaunchContext<'a>,
     kitty_window_id: bool,
     resume_token: Option<&'a str>,
+    resume_args_file: Option<&'a Path>,
 }
 
 fn build_pty_options(opts: PtyOptionsBuild<'_>) -> PtyOptions {
@@ -1114,6 +1135,7 @@ fn build_pty_options(opts: PtyOptionsBuild<'_>) -> PtyOptions {
         env: EnvLaunchContext { restore_file, persistence_enabled, integration_enabled, .. },
         kitty_window_id,
         resume_token,
+        resume_args_file,
     } = opts;
     let mut env = HashMap::from([
         ("TERM".to_owned(), "xterm-256color".to_owned()),
@@ -1187,6 +1209,9 @@ fn build_pty_options(opts: PtyOptionsBuild<'_>) -> PtyOptions {
     // preamble. Shell kinds with no consumer are filtered before staging.
     if let Some(path) = restore_file {
         env.insert("SCRIBE_RESTORE_ENV_DELTA_FILE".to_owned(), path.to_string_lossy().into_owned());
+    }
+    if let Some(path) = resume_args_file {
+        env.insert("SCRIBE_RESUME_ARGS_FILE".to_owned(), path.to_string_lossy().into_owned());
     }
 
     PtyOptions {
@@ -1446,7 +1471,7 @@ fn tool_exec_args(kind: ShellKind, exec: &str) -> Vec<String> {
         ShellKind::Zsh => vec![
             String::from("-ic"),
             format!(
-                "[ -n \"${{SCRIBE_RESTORE_ENV_DELTA_FILE:-}}\" ] && [ -f \"$SCRIBE_RESTORE_ENV_DELTA_FILE\" ] && . \"$SCRIBE_RESTORE_ENV_DELTA_FILE\" && command rm -f \"$SCRIBE_RESTORE_ENV_DELTA_FILE\"; unset SCRIBE_RESTORE_ENV_DELTA_FILE; {exec}"
+                "[ -n \"${{SCRIBE_RESTORE_ENV_DELTA_FILE:-}}\" ] && [ -f \"$SCRIBE_RESTORE_ENV_DELTA_FILE\" ] && . \"$SCRIBE_RESTORE_ENV_DELTA_FILE\" && \\command rm -f \"$SCRIBE_RESTORE_ENV_DELTA_FILE\"; unset SCRIBE_RESTORE_ENV_DELTA_FILE; {exec}"
             ),
         ],
         ShellKind::Fish => vec![
@@ -1457,10 +1482,15 @@ fn tool_exec_args(kind: ShellKind, exec: &str) -> Vec<String> {
         ],
         // PowerShell has neither `-i` nor `exec`. `-Command` is the tool's
         // only job and pwsh exits when it returns, so the tab still ends with
-        // the CLI without an exec to replace the process.
-        ShellKind::PowerShell => {
-            vec![String::from("-NoLogo"), String::from("-Command"), exec.to_owned()]
-        }
+        // the CLI without an exec to replace the process. The integration
+        // script cannot ride beside it, so this applies the delta in its place.
+        ShellKind::PowerShell => vec![
+            String::from("-NoLogo"),
+            String::from("-Command"),
+            format!(
+                "if ($env:SCRIBE_RESTORE_ENV_DELTA_FILE) {{ try {{ . $env:SCRIBE_RESTORE_ENV_DELTA_FILE }} catch {{ }}; try {{ [IO.File]::Delete($env:SCRIBE_RESTORE_ENV_DELTA_FILE) }} catch {{ }}; $env:SCRIBE_RESTORE_ENV_DELTA_FILE = $null }}; {exec}"
+            ),
+        ],
         // An unknown shell is most likely POSIX-family; `-ic` is the portable
         // guess and is what `sh` itself accepts.
         ShellKind::Bash | ShellKind::Unknown => vec![String::from("-ic"), exec.to_owned()],
@@ -1468,14 +1498,16 @@ fn tool_exec_args(kind: ShellKind, exec: &str) -> Vec<String> {
 }
 
 /// What a spawn does about Program Resume: whether the pane gets a token, and
-/// whether the command a cold-restart replay asked for is run.
+/// whether the command a cold-restart replay asked for is run. The path is the
+/// staged argv of that command, for a shell that reads it from a file.
 fn new_program_resume(
     session_id: SessionId,
     request: &SessionLaunchRequest,
     shell: &ResolvedShell,
-    policy: &ProgramResumeConfig,
-    config: &crate::config::CurrentConfig,
-) -> ProgramResumeState {
+    env: EnvLaunchContext<'_>,
+    args_dir: &Path,
+) -> (ProgramResumeState, Option<std::path::PathBuf>) {
+    let policy = env.resume_policy;
     // Whether the user's own shell can be handed a command as data. A pane
     // running a custom command is still resumed through that shell.
     let resume_shell = match request.command {
@@ -1483,22 +1515,52 @@ fn new_program_resume(
         None => shell.kind,
     };
     let supported = policy.enabled && resume_exec(resume_shell).is_some();
+    let mut args_file = None;
     let launched = request.resume_program.as_deref().cloned().filter(|program| {
-        let runnable = supported
+        let mut runnable = supported
             && policy.trusts(&program.argv)
             && program.cwd.as_deref().is_none_or(Path::is_dir)
-            && config.file_allows_resume(&program.argv);
+            && env.config.file_allows_resume(&program.argv);
+        if runnable && reads_resume_args_file(resume_shell) {
+            args_file = stage_resume_args(args_dir, session_id, &program.argv);
+            runnable = args_file.is_some();
+        }
         if !runnable {
             info!(%session_id, "resume command not run; starting a plain shell");
         }
         runnable
     });
-    ProgramResumeState::new(supported.then(new_token), launched)
+    (ProgramResumeState::new(supported.then(new_token), launched), args_file)
+}
+
+/// Whether a shell takes no arguments behind its command text, and so reads
+/// the resume command from the file `SCRIBE_RESUME_ARGS_FILE` names.
+fn reads_resume_args_file(kind: ShellKind) -> bool {
+    matches!(kind, ShellKind::Nushell | ShellKind::PowerShell)
+}
+
+/// How long an unread resume command is kept. A startup file may wait for an
+/// answer before the shell gets to it, and one that is gone ends the tab.
+const RESUME_ARGS_GRACE: std::time::Duration = std::time::Duration::from_hours(24);
+
+/// Write a resume command as JSON to a private file its shell reads once and
+/// removes. `None` when that fails, and the command is then not run.
+fn stage_resume_args(
+    dir: &Path,
+    session_id: SessionId,
+    argv: &[String],
+) -> Option<std::path::PathBuf> {
+    let file_name = format!("{}.json", session_id.to_full_string());
+    serde_json::to_string(argv)
+        .map_err(std::io::Error::from)
+        .and_then(|body| stage_private_file(dir, &file_name, &body, RESUME_ARGS_GRACE))
+        .inspect_err(|error| tracing::warn!(%session_id, %error, "write resume args file failed"))
+        .ok()
 }
 
 /// The fixed command text that runs a resume command handed to the shell as
-/// positional data, and the `$0` that has to precede that data, or `None` for
-/// a shell that cannot take a command as data.
+/// data, and the `$0` that has to precede that data where it is positional, or
+/// `None` for a shell that cannot take a command as data.
 ///
 /// The text never contains any part of the command: an argument such as
 /// `$(reboot)` stays text. Each form runs the program found on `PATH`, not a
@@ -1509,20 +1571,54 @@ fn resume_exec(kind: ShellKind) -> Option<(&'static str, Option<&'static str>)> 
         // zsh's `exec` would run a function or builtin; `command` does not.
         ShellKind::Zsh => Some(("\\command \"$@\"; \\exit $?", Some("scribe-resume"))),
         ShellKind::Fish => Some(("command $argv; exit $status", None)),
-        // shortcut: Nushell and PowerShell take no arguments behind `-c`, and
-        // an unrecognised shell's syntax is a guess that would close the tab
-        // if wrong; resume through a first-prompt hook in the integration
-        // scripts if these are wanted.
-        ShellKind::Nushell | ShellKind::PowerShell | ShellKind::Unknown => None,
+        // `^cat` and `^rm` because users alias `open` and `rm`. Nushell raises
+        // a failing status as an error, and any error behind `-e` would leave
+        // a prompt, so `catch` ends the tab with that status.
+        ShellKind::Nushell => Some((
+            "try { let argv = (^cat $env.SCRIBE_RESUME_ARGS_FILE | from json); \
+             ^rm -f $env.SCRIBE_RESUME_ARGS_FILE; hide-env SCRIBE_RESUME_ARGS_FILE; \
+             run-external ...$argv } catch {|error| \
+             if $error.exit_code? == null { print --stderr $error.rendered }; \
+             exit ($error.exit_code? | default 1) }; exit 0",
+            None,
+        )),
+        // `&` would expand `*` and `~` in an argument, so the process is
+        // started directly. .NET would search the current directory for a bare
+        // name, so PowerShell resolves it; unlike `Get-Command` this lookup
+        // takes no wildcards. `ConvertFrom-Json` would turn dates into objects.
+        ShellKind::PowerShell => Some((
+            "$ErrorActionPreference = 'Stop'; \
+             $argv = [Text.Json.JsonSerializer]::Deserialize(\
+             [IO.File]::ReadAllText($env:SCRIBE_RESUME_ARGS_FILE), [string[]]); \
+             [IO.File]::Delete($env:SCRIBE_RESUME_ARGS_FILE); \
+             $env:SCRIBE_RESUME_ARGS_FILE = $null; \
+             $program = $ExecutionContext.InvokeCommand.GetCommand($argv[0], 'Application'); \
+             if (!$program) { throw \"$($argv[0]): command not found\" }; \
+             $start = [Diagnostics.ProcessStartInfo]::new($program.Path); \
+             $start.UseShellExecute = $false; \
+             for ($i = 1; $i -lt $argv.Count; $i++) { $start.ArgumentList.Add($argv[$i]) }; \
+             $process = [Diagnostics.Process]::Start($start); \
+             $process.WaitForExit(); exit $process.ExitCode",
+            None,
+        )),
+        // Its syntax would be a guess, and a wrong one would close the tab.
+        ShellKind::Unknown => None,
     }
 }
 
 /// Trailing argv that runs `program` after shell startup.
 fn resume_exec_args(kind: ShellKind, program: &ResumeProgram) -> Option<Vec<String>> {
     let (exec, name) = resume_exec(kind)?;
-    let mut args = tool_exec_args(kind, exec);
-    args.extend(name.map(str::to_owned));
-    args.extend(program.argv.iter().cloned());
+    let mut args = match kind {
+        // `nu -c` reads no startup file, whatever it is combined with; `-e`
+        // runs its text after the same ones a plain tab reads.
+        ShellKind::Nushell => vec![String::from("-e"), exec.to_owned()],
+        _ => tool_exec_args(kind, exec),
+    };
+    if !reads_resume_args_file(kind) {
+        args.extend(name.map(str::to_owned));
+        args.extend(program.argv.iter().cloned());
+    }
     Some(args)
 }
 
@@ -2370,6 +2466,7 @@ mod tests {
             },
             kitty_window_id,
             resume_token: None,
+            resume_args_file: None,
         })
         .env
     }
@@ -2470,8 +2567,12 @@ mod tests {
         // PowerShell speaks neither `-i` nor `exec`, and its `-File` attachment
         // has to be last, so an AI launch drops the script for `-Command`.
         assert_eq!(
-            ai_argv(ShellKind::PowerShell, Some("/s/scribe.ps1"), &codex_resume),
-            ["-NoLogo", "-Command", "codex resume 'it''s mine'"]
+            powershell_command(&ai_argv(
+                ShellKind::PowerShell,
+                Some("/s/scribe.ps1"),
+                &codex_resume
+            )),
+            "codex resume 'it''s mine'"
         );
         // Without AI intent the very same call is the untouched plain-tab argv.
         assert_eq!(
@@ -2543,8 +2644,8 @@ mod tests {
         );
         assert_eq!(ai_argv(ShellKind::Unknown, None, &launch), ["-ic", "pi; exit $?"]);
         assert_eq!(
-            ai_argv(ShellKind::PowerShell, Some("/s/scribe.ps1"), &launch),
-            ["-NoLogo", "-Command", "pi"]
+            powershell_command(&ai_argv(ShellKind::PowerShell, Some("/s/scribe.ps1"), &launch)),
+            "pi"
         );
     }
 
@@ -2571,8 +2672,8 @@ mod tests {
         );
         assert_eq!(tool_argv(ShellKind::Unknown, None), ["-ic", "pi; exit $?"]);
         assert_eq!(
-            tool_argv(ShellKind::PowerShell, Some("/s/scribe.ps1")),
-            ["-NoLogo", "-Command", "pi"]
+            powershell_command(&tool_argv(ShellKind::PowerShell, Some("/s/scribe.ps1"))),
+            "pi"
         );
         // Pi is now a first-class provider, so ambient binary detection names
         // it even while this legacy shell-tool launch shape remains supported.
@@ -2619,6 +2720,15 @@ mod tests {
         assert!(ai.ai_launch.is_some());
     }
 
+    /// What a PowerShell launch runs once it has applied the restored
+    /// environment.
+    fn powershell_command(args: &[String]) -> &str {
+        let [logo, flag, text] = args else { panic!("{args:?}") };
+        assert_eq!([logo, flag], ["-NoLogo", "-Command"]);
+        assert!(text.starts_with("if ($env:SCRIBE_RESTORE_ENV_DELTA_FILE) {"), "{text}");
+        text.rsplit_once(" }; ").unwrap().1
+    }
+
     fn resume(argv: &[&str], cwd: Option<&str>) -> ResumeProgram {
         ResumeProgram {
             argv: argv.iter().map(|&arg| arg.to_owned()).collect(),
@@ -2643,9 +2753,19 @@ mod tests {
         let fish = resume_exec_args(ShellKind::Fish, &hostile).expect("fish");
         assert!(fish[1].ends_with("command $argv; exit $status"), "{}", fish[1]);
         assert_eq!(fish[2..], ["pi", "$(reboot)", "a; b", ""]);
-        // No proven way to pass data behind `-c`, so these are never asked to.
-        assert_eq!(resume_exec_args(ShellKind::Nushell, &hostile), None);
-        assert_eq!(resume_exec_args(ShellKind::PowerShell, &hostile), None);
+        // Nushell and PowerShell read it from a file, so nothing follows the
+        // text and no argument is in it.
+        for (kind, flags) in [
+            (ShellKind::Nushell, &["-e"][..]),
+            (ShellKind::PowerShell, &["-NoLogo", "-Command"][..]),
+        ] {
+            let args = resume_exec_args(kind, &hostile).expect("file-reading shell");
+            let (text, leading) = args.split_last().expect("command text");
+            assert_eq!(leading, flags);
+            assert!(text.contains("SCRIBE_RESUME_ARGS_FILE"), "{text}");
+            assert!(!text.contains("reboot"), "{text}");
+        }
+        // An unrecognised shell's syntax would be a guess.
         assert_eq!(resume_exec_args(ShellKind::Unknown, &hostile), None);
     }
 
@@ -2709,7 +2829,7 @@ mod tests {
     fn a_resume_command_runs_only_when_policy_trusts_it() {
         let manager = super::SessionManager::default();
         let bash = super::ResolvedShell { binary: "/bin/bash".into(), kind: ShellKind::Bash };
-        let nushell = super::ResolvedShell { binary: "/bin/nu".into(), kind: ShellKind::Nushell };
+        let unknown = super::ResolvedShell { binary: "/bin/ksh".into(), kind: ShellKind::Unknown };
         let policy = ProgramResumeConfig::default();
         let off = ProgramResumeConfig { enabled: false, ..policy.clone() };
         let prepare = |shell: &super::ResolvedShell,
@@ -2762,7 +2882,7 @@ mod tests {
             (&bash, &policy, resume(&["sh", "-c", "id"], None)),
             (&bash, &policy, resume(&["pi", "--session", "0199-abc"], Some("/no/such/dir"))),
             (&bash, &off, pi.clone()),
-            (&nushell, &policy, pi),
+            (&unknown, &policy, pi),
         ];
         for (shell, rules, program) in refused {
             let plain = prepare(shell, rules, Some(program.clone()));
@@ -2775,7 +2895,7 @@ mod tests {
         // an empty one otherwise so it cannot inherit this server's own.
         assert_eq!(token(&prepare(&bash, &policy, None)).map(|token| token.len()), Some(64));
         assert_eq!(token(&prepare(&bash, &off, None)).as_deref(), Some(""));
-        assert_eq!(token(&prepare(&nushell, &policy, None)).as_deref(), Some(""));
+        assert_eq!(token(&prepare(&unknown, &policy, None)).as_deref(), Some(""));
         assert_ne!(token(&prepare(&bash, &policy, None)), token(&prepare(&bash, &policy, None)));
 
         // A user rule extends the trust, one `*` per argument.
@@ -2790,6 +2910,87 @@ mod tests {
         );
         let longer = resume(&["nvim", "-S", "/s/session.vim", "+q"], None);
         assert_eq!(prepare(&bash, &ruled, Some(longer)).program_resume.current(), None);
+    }
+
+    // @lat: [[test#Test Harness#Program Resume#A resume command reaches the shell as data]]
+    #[tokio::test]
+    async fn a_shell_without_positional_arguments_gets_them_in_a_private_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = make_temp_home("resume-args");
+        let mut server = super::SessionManager::default();
+        let pi = resume(&["pi", "--session", "it's $(reboot)"], None);
+        let prepare = |manager: &super::SessionManager, kind| {
+            let request = SessionLaunchRequest {
+                workspace_id: WorkspaceId::new(),
+                window_id: WindowId::new(),
+                cwd: None,
+                size: None,
+                command: None,
+                ai_launch: None,
+                shell_tool: None,
+                env_envelope_id: None,
+                resume_program: Some(Box::new(pi.clone())),
+            };
+            let env = EnvLaunchContext {
+                restore_file: None,
+                persistence_enabled: false,
+                integration_enabled: true,
+                resume_policy: &ProgramResumeConfig::default(),
+                config: &crate::config::CurrentConfig::new(crate::config::ScribeConfig::default()),
+            };
+            let shell = super::ResolvedShell { binary: "/bin/shell".into(), kind };
+            manager.prepare_session_launch(SessionId::new(), request, &shell, env)
+        };
+        for kind in [ShellKind::Nushell, ShellKind::PowerShell] {
+            server.resume_args_dir = home.join("staged");
+            let launch = prepare(&server, kind);
+            assert_eq!(launch.program_resume.current(), Some(&pi));
+            assert_eq!(launch.program_resume.token().map(str::len), Some(64));
+            // The integration script's `-File` would swallow the command.
+            assert_eq!(
+                launch.pty_options.shell,
+                Some(alacritty_terminal::tty::Shell::new(
+                    "/bin/shell".into(),
+                    resume_exec_args(kind, &pi).unwrap()
+                ))
+            );
+            let file = Path::new(&launch.pty_options.env["SCRIBE_RESUME_ARGS_FILE"]);
+            let staged: Vec<String> = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+            assert_eq!(staged, pi.argv);
+            assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
+
+            // Without the file there is nothing to run, so a plain shell starts.
+            server.resume_args_dir = file.join("not-a-directory");
+            let plain = prepare(&server, kind);
+            assert_eq!(plain.program_resume.current(), None);
+            assert!(!plain.pty_options.env.contains_key("SCRIBE_RESUME_ARGS_FILE"));
+        }
+
+        // A server that starts removes what an earlier one left past its
+        // grace, and only that.
+        server.resume_args_dir = home.join("staged");
+        let leftover = |name: &str, hours| {
+            let path = home.join("staged").join(name);
+            let written = std::time::SystemTime::now() - std::time::Duration::from_hours(hours);
+            fs::File::create(&path).unwrap().set_modified(written).unwrap();
+            path
+        };
+        let (expired, unread) = (leftover("expired.json", 25), leftover("unread.json", 1));
+        server.expire_leftover_resume_args();
+        let mut waits = 0;
+        while expired.exists() && waits < 200 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waits += 1;
+        }
+        assert!(!expired.exists());
+        assert!(unread.exists(), "its shell may still be starting");
+
+        server.resume_args_dir = home.join("unused");
+        let bash = prepare(&server, ShellKind::Bash);
+        assert!(!bash.pty_options.env.contains_key("SCRIBE_RESUME_ARGS_FILE"));
+        assert!(!home.join("unused").exists());
+        cleanup_temp_home(&home);
     }
 
     #[test]
@@ -3053,42 +3254,52 @@ async fn prepare_restore_env_file(
         );
         return None;
     };
-    if let Err(e) = ensure_runtime_subdir(&runtime_dir).await {
-        tracing::warn!(
-            target: "scribe_server::session_manager",
-            error = ?e,
-            "create env-apply dir failed"
-        );
-        return None;
-    }
 
     let pid = std::process::id();
     let extension = restore_env_file_extension(kind);
     let file_name = format!("{session_id}-{pid}.{extension}");
-    let path = runtime_dir.join(file_name);
     let body = render_restore_env_source(kind, &delta);
 
-    if let Err(e) = write_private_owner_only(&path, &body).await {
-        tracing::warn!(
-            target: "scribe_server::session_manager",
-            error = ?e,
-            "write env-apply file failed"
-        );
-        return None;
-    }
+    // The shell integration unlinks the file on the consume path; a minute is
+    // a generous grace for a shell that never gets that far.
+    let grace = std::time::Duration::from_mins(1);
+    tokio::task::spawn_blocking(move || stage_private_file(&runtime_dir, &file_name, &body, grace))
+        .await
+        .map_err(|e| std::io::Error::other(format!("blocking panic: {e}")))
+        .flatten()
+        .inspect_err(|e| {
+            tracing::warn!(
+                target: "scribe_server::session_manager",
+                error = ?e,
+                "write env-apply file failed"
+            );
+        })
+        .ok()
+}
 
-    // Defensive cleanup: if the shell never sources/unlinks the file
-    // (e.g., user pkill'd the shell before integration loaded), remove it
-    // after a generous grace period so the runtime dir doesn't accumulate
-    // cruft. The shell integration itself unlinks on the consume path —
-    // this is only a safety net.
-    let path_for_cleanup = path.clone();
+/// Write `body` to a one-use file only this user can read, and return its path.
+///
+/// Whoever consumes the file removes it. Defensive cleanup: if that never
+/// happens (e.g. the shell was killed while starting), it is removed after
+/// `grace` so the directory does not accumulate cruft.
+fn stage_private_file(
+    dir: &Path,
+    file_name: &str,
+    body: &str,
+    grace: std::time::Duration,
+) -> std::io::Result<std::path::PathBuf> {
+    ensure_runtime_subdir(dir)?;
+    let path = dir.join(file_name);
+    write_private_owner_only(&path, body).inspect_err(|_| _ = std::fs::remove_file(&path))?;
+    remove_file_after(path.clone(), grace);
+    Ok(path)
+}
+
+fn remove_file_after(path: std::path::PathBuf, grace: std::time::Duration) {
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_mins(1)).await;
-        _ = tokio::fs::remove_file(&path_for_cleanup).await;
+        tokio::time::sleep(grace).await;
+        _ = tokio::fs::remove_file(&path).await;
     });
-
-    Some(path)
 }
 
 /// Per-user, per-flavor env-apply staging directory under
@@ -3101,47 +3312,36 @@ fn runtime_dir_for_env_apply() -> Option<std::path::PathBuf> {
     Some(base.join(flavor).join("env-apply"))
 }
 
-/// Create the env-apply directory (and any missing parents) with 0o700
-/// perms. Idempotent — re-applies the mode if the dir already existed
-/// with a wider mask.
-async fn ensure_runtime_subdir(p: &std::path::Path) -> std::io::Result<()> {
-    let p = p.to_owned();
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        std::fs::create_dir_all(&p)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mut perms = std::fs::metadata(&p)?.permissions();
-            perms.set_mode(0o700);
-            std::fs::set_permissions(&p, perms)?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| std::io::Error::other(format!("blocking panic: {e}")))?
+/// Create a staging directory (and any missing parents) with 0o700 perms.
+/// Idempotent: re-applies the mode if the dir already existed with a wider
+/// mask.
+fn ensure_runtime_subdir(p: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(p)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(p)?.permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(p, perms)?;
+    }
+    Ok(())
 }
 
 /// Write `content` to `path` with create-or-truncate semantics and 0o600
 /// perms (owner-only) on Unix. fsynced before returning so the temp file is
 /// durable before the shell tries to source it.
-async fn write_private_owner_only(path: &std::path::Path, content: &str) -> std::io::Result<()> {
-    let path_owned = path.to_owned();
-    let body = content.to_owned();
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&path_owned)?;
-        f.write_all(body.as_bytes())?;
-        f.sync_all()
-    })
-    .await
-    .map_err(|e| std::io::Error::other(format!("blocking panic: {e}")))?
+fn write_private_owner_only(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(content.as_bytes())?;
+    f.sync_all()
 }
 
 const RESTORE_HEADER: &str = "# Scribe env restore — applied after shell startup, then unlinked.\n";
@@ -3491,10 +3691,46 @@ mod tests_apply_shells {
         assert_probes_restored(shell, &probes);
     }
 
+    /// Arguments a shell would change if it ever parsed or expanded them.
+    const HOSTILE_ARGS: [&str; 14] = [
+        "$(touch pwned)",
+        "a; b",
+        "",
+        "it's",
+        "\"q\"",
+        "-x",
+        "*",
+        "~",
+        "~/x",
+        "[ab]*",
+        "`",
+        "\\n",
+        "é",
+        // PowerShell's own JSON reader would make this a date.
+        "2026-01-02T03:04:05Z",
+    ];
+
+    /// A startup file that exports `RC_RAN` and shadows the resumed program
+    /// and the words the fixed command text could be broken with.
+    fn shadowing_startup_file(kind: ShellKind) -> &'static str {
+        match kind {
+            ShellKind::Fish => "set -gx RC_RAN yes\nfunction resumed; echo shadowed; end\n",
+            ShellKind::Nushell => {
+                "$env.RC_RAN = 'yes'\ndef resumed [...rest] { print shadowed }\nalias open = echo aliased\nalias rm = echo aliased\n"
+            }
+            ShellKind::PowerShell => {
+                "$env:RC_RAN = 'yes'\nfunction resumed { 'shadowed' }\nfunction Get-Command { 'shadowed' }\n"
+            }
+            _ => {
+                "export RC_RAN=yes\nresumed() { echo shadowed; }\nalias exec='echo aliased'\nalias command='echo aliased'\nalias exit='echo aliased'\n"
+            }
+        }
+    }
+
     /// Runs the resume argv under the real shell with a startup file that
-    /// shadows the program with a function and aliases the words the fixed
-    /// command text is built from. String assertions cannot show that the
-    /// program on `PATH` still runs and receives every argument untouched.
+    /// shadows the program with a function and the words the fixed command
+    /// text is built from. String assertions cannot show that the program on
+    /// `PATH` still runs and receives every argument untouched.
     fn run_resume_case(shell: &str, kind: ShellKind, rc_file: &str, rc_env: &str) {
         if !interpreter_available(shell) {
             return;
@@ -3505,22 +3741,18 @@ mod tests_apply_shells {
         std::fs::create_dir_all(dir.join("bin")).expect("bin dir");
         std::fs::write(
             &program,
-            "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done > \"$OUT\"\n",
+            "#!/bin/sh\n{ printf '%s%s' \"$RC_RAN\" \"$SCRIBE_RESUME_ARGS_FILE\"; \
+             for a in \"$@\"; do printf '[%s]' \"$a\"; done; } > \"$OUT\"\nexit 7\n",
         )
         .expect("write program");
         std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .expect("chmod program");
         let rc = dir.join(rc_file);
         std::fs::create_dir_all(rc.parent().expect("rc dir")).expect("rc dir");
-        let shadow = if kind == ShellKind::Fish {
-            "function resumed; echo shadowed; end\n"
-        } else {
-            "resumed() { echo shadowed; }\nalias exec='echo aliased'\nalias command='echo aliased'\nalias exit='echo aliased'\n"
-        };
-        std::fs::write(&rc, shadow).expect("write rc");
+        std::fs::write(&rc, shadowing_startup_file(kind)).expect("write rc");
 
         let resume = super::ResumeProgram {
-            argv: ["resumed", "$(touch pwned)", "a; b", "", "it's"].map(String::from).to_vec(),
+            argv: std::iter::once("resumed").chain(HOSTILE_ARGS).map(String::from).collect(),
             cwd: None,
         };
         let mut command = Command::new(shell);
@@ -3530,7 +3762,10 @@ mod tests_apply_shells {
         command
             .args(super::resume_exec_args(kind, &resume).expect("resume argv"))
             .current_dir(&dir)
-            .env("PATH", format!("{}:/usr/bin:/bin", dir.join("bin").display()))
+            .env(
+                "PATH",
+                format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").expect("PATH")),
+            )
             .env("HOME", &dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env(rc_env, rc.parent().expect("rc dir"))
@@ -3539,26 +3774,60 @@ mod tests_apply_shells {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         scrub_desktop_env(&mut command);
+        let stage = |argv: &[String]| {
+            super::stage_resume_args(&dir.join("staged"), super::SessionId::new(), argv)
+                .expect("stage resume args")
+        };
+        let reads_file = super::reads_resume_args_file(kind);
+        if reads_file {
+            command.env("SCRIBE_RESUME_ARGS_FILE", stage(&resume.argv));
+        }
+        // These apply the restored environment in the command text itself,
+        // where it has to win over the startup file.
+        let restores = matches!(kind, ShellKind::Zsh | ShellKind::Fish | ShellKind::PowerShell);
+        let restore_file = restores.then(|| {
+            let added = [("RC_RAN".to_owned(), "restored".to_owned())].into();
+            let delta = TerminalEnvDelta { added, removed: BTreeSet::new() };
+            let path = dir.join(format!("restore.{}", restore_env_file_extension(kind)));
+            std::fs::write(&path, render_restore_env_source(kind, &delta)).expect("write restore");
+            command.env("SCRIBE_RESTORE_ENV_DELTA_FILE", &path);
+            path
+        });
         let result = command.output().expect("run shell");
         let recorded = std::fs::read_to_string(&out).unwrap_or_default();
-        let injected = dir.join("pwned").exists();
+        let origin = if restores { "restored" } else { "yes" };
+        let expected = format!("{origin}[{}]", HOSTILE_ARGS.join("]["));
+        assert_eq!(recorded, expected, "{shell}: {}", String::from_utf8_lossy(&result.stderr));
+        assert!(!dir.join("pwned").exists(), "{shell} evaluated an argument as shell source");
+        assert_eq!(result.status.code(), Some(7), "{shell} lost the program's status");
+        assert!(restore_file.is_none_or(|path| !path.exists()), "{shell} kept the restore file");
+
+        if reads_file {
+            // The first run consumed the file, so a second has nothing to run.
+            std::fs::remove_file(&out).expect("clear record");
+            let reused = command.output().expect("run shell again");
+            assert!(!reused.status.success(), "{shell} ran on without its file");
+            assert!(!out.exists(), "{shell} ran the command twice");
+            command.env("SCRIBE_RESUME_ARGS_FILE", stage(&["no-such-program".to_owned()]));
+            let missing = command.output().expect("run shell without program");
+            assert!(!missing.status.success(), "{shell} hid a missing program");
+        }
         std::fs::remove_dir_all(&dir).expect("clean scratch dir");
-        assert_eq!(
-            recorded,
-            "[$(touch pwned)][a; b][][it's]",
-            "{shell}: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(!injected, "{shell} evaluated an argument as shell source");
-        assert!(result.status.success(), "{shell} did not exit with the program's status");
     }
 
     // @lat: [[test#Test Harness#Program Resume#A resume command reaches the shell as data]]
-    #[test]
-    fn real_shells_run_the_resumed_program_with_its_arguments_untouched() {
+    #[tokio::test]
+    async fn real_shells_run_the_resumed_program_with_its_arguments_untouched() {
         run_resume_case("bash", ShellKind::Bash, "bashrc", "SCRIBE_UNUSED");
         run_resume_case("zsh", ShellKind::Zsh, ".zshrc", "ZDOTDIR");
         run_resume_case("fish", ShellKind::Fish, ".config/fish/config.fish", "SCRIBE_UNUSED");
+        run_resume_case("nu", ShellKind::Nushell, ".config/nushell/config.nu", "SCRIBE_UNUSED");
+        run_resume_case(
+            "pwsh",
+            ShellKind::PowerShell,
+            ".config/powershell/profile.ps1",
+            "SCRIBE_UNUSED",
+        );
     }
 
     #[test]

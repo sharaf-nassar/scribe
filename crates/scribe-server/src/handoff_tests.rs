@@ -74,7 +74,7 @@ fn make_v5_state(term: &Term<ScribeEventListener>) -> (HandoffState, Vec<OwnedFd
         child_identity: crate::child_identity::read_child_identity(std::process::id()),
         cols: snap.cols,
         rows: snap.rows,
-        session_replay: Some(replay),
+        session_replay: Some(Arc::new(replay)),
         shell_name: String::from("zsh"),
         ..HandoffSession::minimal(SessionId::new(), WorkspaceId::new())
     };
@@ -1731,6 +1731,61 @@ async fn the_shared_collector_does_not_pause_readers_for_the_crash_dump() {
     assert!(!fx.attach.exit_gate.is_pause_requested(), "the dump path must leave readers live");
     fx.child_writes(b"live");
     fx.wait_for_commit(base + 4).await;
+}
+
+// @lat: [[lat.md/test#Test Harness#Server handoff#Crash dump re-encodes only changed sessions]]
+#[tokio::test]
+async fn the_crash_dump_reuses_the_replay_of_an_unchanged_session_only() {
+    let fx = LiveReaderFixture::start().await;
+    let mut replays = crate::state_dump::ReplayCache::new();
+    let mut dumped = async || {
+        let collect = ipc_server::serialize_live_for_dump(&fx.registry, &mut replays);
+        let collected = tokio::time::timeout(std::time::Duration::from_secs(5), collect).await;
+        let (mut sessions, _) = collected.expect("the dump waited for the Term lock");
+        sessions.pop().map(|session| (session.cols, session.session_replay.expect("a replay")))
+    };
+    let (cols, first) = dumped().await.unwrap();
+
+    // A held Term lock shows the unchanged session is not even locked.
+    let held = fx.attach.term.lock().await;
+    let (same_cols, reused) = dumped().await.unwrap();
+    drop(held);
+    assert!(Arc::ptr_eq(&first, &reused));
+    assert_eq!(same_cols, cols);
+    let (mut handed, _) = ipc_server::serialize_live_for_handoff(&fx.registry).await;
+    let handed = handed.remove(0).session_replay.unwrap();
+    assert!(!Arc::ptr_eq(&first, &handed), "a handoff must not depend on the cache");
+
+    let base = fx.commit().await;
+    fx.child_writes(b"new-output");
+    fx.wait_for_commit(base + 10).await;
+    let (_, fed) = dumped().await.unwrap();
+    let ansi = scribe_common::screen_replay::decompress_session_replay(&fed).unwrap();
+    assert!(String::from_utf8_lossy(&ansi).contains("new-output"));
+
+    // A resize carries no output, so the attach cursor stays where it is.
+    let target = ipc_server::TerminalGridTarget {
+        session_id: fx.attach.session_id,
+        term: Arc::clone(&fx.attach.term),
+        term_commit: Arc::clone(&fx.attach.term_commit),
+        images: Arc::clone(&fx.attach.terminal_images),
+        client_writer: Arc::clone(&fx.attach.client_writer),
+        sharing: Arc::clone(&fx.attach.image_sharing),
+    };
+    let size = scribe_common::protocol::TerminalSize {
+        cols: cols - 1,
+        rows: 24,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    assert!(ipc_server::resize_term(&target, size).await);
+    let (resized_cols, resized) = dumped().await.unwrap();
+    assert_eq!((resized_cols, resized.cols), (cols - 1, cols - 1));
+    assert_eq!(fx.commit().await, base + 10);
+
+    fx.registry.write().await.clear();
+    assert!(dumped().await.is_none());
+    assert!(replays.is_empty(), "a session that is gone must not keep its replay");
 }
 
 // ── Sender listener and bounded socket I/O ──────────────────────

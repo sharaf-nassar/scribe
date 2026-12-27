@@ -200,7 +200,7 @@ async fn a_refused_create_keeps_the_recovered_history_for_retry() {
     let (mut snapshots, _) = serialize_live_for_handoff(&server.live_sessions).await;
     let replay = snapshots.pop().unwrap().session_replay.unwrap();
     let launch = "recovered";
-    server.recovered_sessions.lock().unwrap().insert(launch.into(), replay);
+    server.recovered_sessions.lock().unwrap().insert(launch.into(), Arc::unwrap_or_clone(replay));
     let (writer, mut client) = ci_test_writer();
     // Dispatch has already authorized the create, but this writer has since lost the window.
     let mut context = ClientDispatchContext {
@@ -265,7 +265,7 @@ async fn a_create_that_meets_an_upgrade_is_refused_by_name_until_the_upgrade_fai
     let server = &fixture.server;
     let (mut snapshots, _) = serialize_live_for_handoff(&server.live_sessions).await;
     let replay = snapshots.pop().unwrap().session_replay.unwrap();
-    server.recovered_sessions.lock().unwrap().insert("late".into(), replay);
+    server.recovered_sessions.lock().unwrap().insert("late".into(), Arc::unwrap_or_clone(replay));
     let (window_id, writer, mut client) = sole_controller_of_a_new_window(server, false).await;
     let mut context =
         ClientDispatchContext { server, writer: &writer, window_id, is_remote: false };

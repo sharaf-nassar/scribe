@@ -167,6 +167,8 @@ fn verify(body: &str, token: &str, now: u64) -> Verdict {
 pub struct Owner {
     /// Start-time token, so a recycled pid is not mistaken for the owner.
     pub identity: ChildIdentity,
+    /// The processes above the owner, by pid and start-time token.
+    pub ancestors: Vec<(u32, ChildIdentity)>,
     /// The owner's directory, used when the report carries no `cwd`.
     pub cwd: Option<PathBuf>,
 }
@@ -176,6 +178,10 @@ pub struct Owner {
 struct Record {
     pid: u32,
     identity: ChildIdentity,
+    /// [`Owner::ancestors`] as they were at the report, because a process whose
+    /// parent exits is moved elsewhere. Absent from an older handoff sender.
+    #[serde(default)]
+    ancestors: Vec<(u32, ChildIdentity)>,
     program: ResumeProgram,
     /// When the owner was first found gone; see [`OWNER_EXIT_GRACE`].
     #[serde(skip)]
@@ -200,8 +206,6 @@ struct State {
     /// program in the pane reports for itself.
     launched: Option<ResumeProgram>,
     /// Accepted records, oldest first, at most one per owner.
-    // shortcut: the newest record wins; prefer an ancestor's over its
-    // descendant's if a reporting program ever leaves the token to a child.
     records: Vec<Record>,
     /// The newest accepted `time` per owner, so a replayed older report
     /// cannot undo a newer one inside the window.
@@ -222,10 +226,20 @@ impl ProgramResumeState {
         self.0.token.as_deref()
     }
 
-    /// The command that would bring this session's program back.
+    /// The command that would bring this session's program back: the newest
+    /// record whose owner does not descend from another record's owner. A
+    /// program is expected to bring back what it started.
     #[must_use]
     pub fn current(&self) -> Option<&ResumeProgram> {
-        self.0.records.last().map(|record| &record.program).or(self.0.launched.as_ref())
+        let records = &self.0.records;
+        let descends = |record: &Record| {
+            records.iter().any(|other| record.ancestors.contains(&(other.pid, other.identity)))
+        };
+        records
+            .iter()
+            .rfind(|record| !descends(record))
+            .map(|record| &record.program)
+            .or(self.0.launched.as_ref())
     }
 
     /// Apply one report body received at `now`. `owner` looks the reported
@@ -249,14 +263,23 @@ impl ProgramResumeState {
                 }
                 self.0.last_times.retain(|_, last| now.abs_diff(*last) <= TIME_WINDOW_SECS);
                 self.0.last_times.insert(pid, time);
+                let earlier = self.0.records.iter().find(|record| record.pid == pid).cloned();
                 self.forget(Some(pid));
                 if let Request::Set { argv, cwd } = request
                     && let Some(owner) = owner(pid)
                 {
+                    // A process between the two may have exited since the last
+                    // report, which cuts the chain that can be read now.
+                    let ancestors = earlier
+                        .filter(|record| record.identity == owner.identity)
+                        .map(|record| record.ancestors)
+                        .filter(|known| known.len() > owner.ancestors.len())
+                        .unwrap_or(owner.ancestors);
                     let program = ResumeProgram { argv, cwd: cwd.or(owner.cwd) };
                     self.0.records.push(Record {
                         pid,
                         identity: owner.identity,
+                        ancestors,
                         program,
                         gone_since: None,
                     });
@@ -312,7 +335,11 @@ mod tests {
 
     /// A live owner of ours, whatever pid is asked about.
     fn owner(pid: u32) -> Option<Owner> {
-        (pid != 0).then(|| Owner { identity: 1, cwd: Some(PathBuf::from("/owner/cwd")) })
+        (pid != 0).then(|| Owner {
+            identity: 1,
+            ancestors: Vec::new(),
+            cwd: Some(PathBuf::from("/owner/cwd")),
+        })
     }
 
     fn state() -> ProgramResumeState {
@@ -509,6 +536,84 @@ mod tests {
         assert!(!state.sweep(start + Duration::from_secs(4), |_, _| false));
         assert!(state.sweep(start + Duration::from_secs(6), |_, _| false));
         assert_eq!(state.current(), None);
+    }
+
+    // @lat: [[test#Test Harness#Program Resume#Records follow their owner]]
+    #[test]
+    fn a_descendant_s_record_waits_for_its_ancestor_s() {
+        const PARENT: u32 = 10;
+        const CHILD: u32 = 20;
+        // The child runs under a shell (15) that the parent started.
+        let family = |pid| {
+            let ancestors = if pid == CHILD { vec![(15, 1), (PARENT, 1)] } else { vec![(5, 1)] };
+            Some(Owner { identity: 1, ancestors, cwd: None })
+        };
+        let body = |pid: u32, keys: &str| signed(&format!("pid={pid}:time={NOW}:{keys}"));
+        let set_parent = body(PARENT, "argv=bnZpbQ==");
+        let set_child = body(CHILD, "argv=bGF6eWdpdA==");
+        let program = |state: &ProgramResumeState| state.current().map(|p| p.argv[0].clone());
+
+        for order in [[&set_parent, &set_child], [&set_child, &set_parent]] {
+            let mut state = state();
+            assert!(state.report(order[0], NOW, family));
+            // Clients are told only if the ancestor's record is the new one.
+            assert_eq!(state.report(order[1], NOW, family), order[1] == &set_parent);
+            assert_eq!(program(&state).as_deref(), Some("nvim"));
+
+            // The shell between them exits: a later report cannot see the
+            // parent any more, but the child still descends from it.
+            assert!(!state.report(&set_child, NOW, |_| Some(Owner {
+                identity: 1,
+                ancestors: vec![(1, 1)],
+                cwd: None
+            })));
+
+            // Each way the ancestor's record goes frees the child's.
+            for gone in ["clear=1", "argv=Li9ydW4uc2g="] {
+                assert!(state.report(&body(PARENT, gone), NOW, family), "{gone}");
+                assert_eq!(program(&state).as_deref(), Some("lazygit"), "{gone}");
+                assert!(state.report(&set_parent, NOW, family));
+            }
+            let start = Instant::now();
+            assert!(!state.sweep(start, |pid, _| pid != PARENT));
+            assert!(state.sweep(start + OWNER_EXIT_GRACE, |pid, _| pid != PARENT));
+            assert_eq!(program(&state).as_deref(), Some("lazygit"));
+
+            // A recycled pid is not the ancestor, and unrelated owners are
+            // still chosen by age.
+            let recycled = |_| Some(Owner { identity: 2, ancestors: Vec::new(), cwd: None });
+            assert!(state.report(&set_parent, NOW, recycled));
+            assert!(state.report(&set_child, NOW, family));
+            assert_eq!(program(&state).as_deref(), Some("lazygit"));
+        }
+    }
+
+    // @lat: [[test#Test Harness#Program Resume#A handoff keeps the token and the command]]
+    #[test]
+    fn a_record_s_ancestors_are_additive_on_the_handoff_wire() {
+        #[derive(Serialize, Deserialize)]
+        struct PriorRecord {
+            pid: u32,
+            identity: ChildIdentity,
+            program: ResumeProgram,
+        }
+
+        let program = ResumeProgram { argv: vec!["pi".to_owned()], cwd: None };
+        let record = Record {
+            pid: 20,
+            identity: 1,
+            ancestors: vec![(10, 1)],
+            program: program.clone(),
+            gone_since: None,
+        };
+        let bytes = rmp_serde::to_vec_named(&record).unwrap();
+        assert_eq!(rmp_serde::from_slice::<Record>(&bytes).unwrap().ancestors, [(10, 1)]);
+        let older: PriorRecord = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!((older.pid, older.identity, &older.program), (20, 1, &program));
+        let from_older: Record =
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&older).unwrap()).unwrap();
+        assert_eq!(from_older.program, program);
+        assert!(from_older.ancestors.is_empty());
     }
 
     #[test]
