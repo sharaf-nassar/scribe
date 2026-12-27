@@ -60,10 +60,6 @@ PROVIDED_BY = (
     (re.compile(r"SCRIBE_SETTINGS_PID|SCRIBE_SETTINGS_LOG"),
      ("SCRIBE_VISUAL_APP", "settings"), "the settings window"),
 )
-# Recipes that take the script as a parameter and run it through the generic
-# recipe, possibly adding one knob for whatever script they are given.
-GENERIC_RECIPES = {"e2e-visual", "e2e-func", "e2e-visual-hardened", "e2e-func-hardened",
-                   "e2e-visual-shared", "e2e-visual-update", "e2e-visual-terminal-images"}
 UNMAPPED_VISUAL = {"visual/drag-latency-probe.sh"}
 
 problems = []
@@ -230,12 +226,15 @@ def split_docker_words(words):
     return env, other
 
 
-def recipe_runs(name, recipe):
+def recipe_runs(recipe):
     """Every (script, env, docker arguments, generic) this recipe runs with literal arguments."""
     runs = []
     for dependency in re.finditer(r'\((e2e-(?:visual|func))\s+"([^"]+)"', recipe["deps"]):
         runs.append((dependency.group(2), {}, [], dependency.group(1)))
+    default = re.search(r'\bscript="([^"]+\.sh)"', recipe["params"])
     for line in recipe["body"]:
+        if default:
+            line = line.replace("{{ script }}", default.group(1))
         invoked = re.search(r"\bjust (e2e-(?:visual|func))(?:-hardened)? +\"?([A-Za-z0-9_./-]+\.sh)\"?", line)
         if invoked:
             prefix = line[:invoked.start()]
@@ -319,13 +318,17 @@ def main(argv):
     for script in sorted(set(mapping) - visual):
         problem("justfile", f"the e2e-all-visual mapping names {script}, which is not an executable visual script")
 
-    runs_by_recipe = {name: recipe_runs(name, recipe) for name, recipe in recipes.items()}
+    # Only this case arm passes the mapped script. Other recipes run with defaults.
+    forwarded = set()
+    for arm in re.findall(r'^\s+([a-z0-9|-]+)\)\s+just "\$recipe" "\$script"$', justfile, re.MULTILINE):
+        forwarded.update(arm.split("|"))
+    runs_by_recipe = {name: recipe_runs(recipe) for name, recipe in recipes.items()}
     for script, recipe in sorted(own.items()):
         where = f"justfile ({recipe})"
         if recipe not in recipes:
             problem("justfile", f"{script} is mapped to `{recipe}`, which is not a recipe")
             continue
-        if recipe in GENERIC_RECIPES:
+        if recipe in forwarded:
             continue
         if not any(normalise(target) == script for target, *_ in runs_by_recipe[recipe]):
             problem(where, f"is mapped to {script} but does not run it")
@@ -341,7 +344,7 @@ def main(argv):
     # A script with docker-level needs cannot go through a recipe that hands
     # the generic one whatever script it is given.
     for script, recipe in sorted(own.items()):
-        if recipe in GENERIC_RECIPES and script in rigs and rigs[script].docker:
+        if recipe in forwarded and script in rigs and rigs[script].docker:
             problem("justfile", f"{script} declares `# e2e-docker:` but is mapped to the generic `{recipe}`")
     for script in sorted(set(rigs) - set(own)):
         if rigs[script].docker and not any(

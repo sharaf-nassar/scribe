@@ -132,10 +132,16 @@ pub fn env_dir_for(window_id: WindowId) -> Result<PathBuf, StoreError> {
 /// Returns the root every per-window env dir hangs off:
 /// `<state_dir>/restore/env/`.
 ///
-/// Only [`crate::env_store::gc`] walks it — every other caller addresses a
-/// single window. Does NOT create the directory.
+/// Only [`crate::env_store::gc`] and [`saved_windows`] walk it: every other
+/// caller addresses a single window. Does NOT create the directory.
 pub fn env_root() -> Result<PathBuf, StoreError> {
-    let state = current_state_dir().ok_or(StoreError::NoStateDir)?;
+    // Switching persistence off deletes everything under here, so a unit test
+    // that does must never be looking at the user's own.
+    let state = if cfg!(test) {
+        std::env::temp_dir().join(format!("scribe-env-store-test-{}", std::process::id()))
+    } else {
+        current_state_dir().ok_or(StoreError::NoStateDir)?
+    };
     Ok(state.join("restore").join("env"))
 }
 
@@ -312,6 +318,30 @@ pub(super) async fn delete_locked_envelope(
     Ok(())
 }
 
+/// Every window with an env dir, whether or not anything still runs in it.
+pub async fn saved_windows() -> Result<Vec<WindowId>, StoreError> {
+    windows_under(&env_root()?).await
+}
+
+async fn windows_under(root: &Path) -> Result<Vec<WindowId>, StoreError> {
+    let mut entries = match tokio::fs::read_dir(root).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(StoreError::Io(e)),
+    };
+    let mut windows = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let window_id = entry.file_name().to_str().and_then(|name| name.parse().ok());
+        // Leave alone what the store did not write, links out of here above all.
+        if let Some(window_id) = window_id
+            && entry.file_type().await?.is_dir()
+        {
+            windows.push(window_id);
+        }
+    }
+    Ok(windows)
+}
+
 /// Delete every envelope under a window's env dir. Used on clean window
 /// close and on the feature-disable transition.
 pub async fn delete_window_envelopes(window_id: WindowId) -> Result<(), StoreError> {
@@ -417,6 +447,21 @@ mod tests {
             .join(format!("scribe-env-transfer-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create scratch dir");
         dir
+    }
+
+    /// Everything a disable has to delete, and nothing the store did not write.
+    // @lat: [[server#Env Persistence#Runtime Enable/Disable Transitions]]
+    #[tokio::test]
+    async fn saved_windows_are_found_on_disk() {
+        let root = scratch_dir("windows");
+        let window = WindowId::new();
+        std::fs::create_dir(root.join(window.to_full_string())).unwrap();
+        std::fs::create_dir(root.join("notes")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("notes", root.join(WindowId::new().to_full_string())).unwrap();
+        assert_eq!(windows_under(&root).await.unwrap(), [window]);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(windows_under(&root).await.unwrap().is_empty(), "nothing was ever saved");
     }
 
     // @lat: [[server#Workspace Transfer#Staged env re-bind]]

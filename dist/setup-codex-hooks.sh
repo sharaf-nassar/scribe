@@ -57,70 +57,57 @@ fi
 # through the same crash-safe path.
 PYTHON_PRELUDE=$(cat << 'PRELUDE_EOF'
 import os
+from pathlib import Path
 import stat
 import tempfile
 
 
-def atomic_write_text(path, text):
-    """Replace path's contents via a same-directory temp file and os.replace.
-
-    A crash between the write and the rename leaves the previous file
-    untouched, so an interrupted install can never truncate a config.
-    """
-    path = os.fspath(path)
-    directory = os.path.dirname(path) or "."
-    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".scribe-tmp-")
-    try:
-        with os.fdopen(fd, "w") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            mode = stat.S_IMODE(os.stat(path).st_mode)
-        except FileNotFoundError:
-            umask = os.umask(0)
-            os.umask(umask)
-            mode = 0o666 & ~umask
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-    try:
-        dir_fd = os.open(directory, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
-
-
 def read_text(path):
-    """Return the file's contents, or None when it does not exist."""
-    path = os.fspath(path)
     if not os.path.isfile(path):
         return None
-    with open(path) as handle:
+    with open(path, newline="") as handle:
         return handle.read()
 
 
-def write_text_if_changed(path, text, current):
-    """Write text atomically unless it already matches `current`.
-
-    Callers pass the contents they read once at the start of the run, so
-    an install that changes nothing skips the write entirely and leaves
-    the file's mtime and inode alone.
-    """
-    if current == text:
-        return False
-    atomic_write_text(path, text)
-    return True
+def write_text_if_changed(*updates):
+    """Stage all changed files before publishing any, in the given order."""
+    staged = {}
+    try:
+        for path, text, current in updates:
+            if current and "\r\n" in current:
+                text = text.replace("\n", "\r\n")
+            if current == text:
+                continue
+            if current is None and os.path.lexists(path):
+                raise SystemExit(f"Left {path} untouched: not a regular file ({os.path.realpath(path)})")
+            target = Path(path).resolve(strict=current is not None)
+            fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".scribe-tmp-")
+            staged[path] = (tmp, target)
+            with os.fdopen(fd, "w") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                mode = stat.S_IMODE(target.stat().st_mode)
+            except FileNotFoundError:
+                umask = os.umask(0)
+                os.umask(umask)
+                mode = 0o666 & ~umask
+            os.chmod(tmp, mode)
+        for tmp, target in staged.values():
+            os.replace(tmp, target)
+            try:
+                dir_fd = os.open(target.parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+    finally:
+        for tmp, _ in staged.values():
+            Path(tmp).unlink(missing_ok=True)
+    return set(staged)
 PRELUDE_EOF
 )
 
@@ -255,7 +242,7 @@ def parse_key_path(text):
             if end >= len(text):
                 return None
             try:
-                parts.append(json.loads(text[idx:end + 1]))
+                parts.append(parse_string_value(text[idx:end + 1]))
             except ValueError:
                 return None
             idx = end + 1
@@ -634,7 +621,6 @@ HOOK_EVENT_LABELS = {
     "Stop": "stop",
     "Interrupt": "interrupt",
 }
-HOOK_EVENT_ORDER = {HOOK_EVENT_LABELS[event]: index for index, event in enumerate(HOOK_EVENTS)}
 MATCHER_EVENTS = {
     "PreToolUse",
     "PermissionRequest",
@@ -642,6 +628,7 @@ MATCHER_EVENTS = {
     "PreCompact",
     "PostCompact",
     "SessionStart",
+    "SessionEnd",
 }
 # Includes the pre-AI-Hook-Channel scripts so old installs migrate cleanly.
 SCRIBE_SCRIPTS = (
@@ -761,7 +748,7 @@ def hook_handler_header(line, event):
 
 
 def inline_handlers(line):
-    """Return [(source text, handler)] for each table in a `hooks = [...]` line.
+    """Return [(start, end, handler)] for each table in a `hooks = [...]` line.
 
     Read with the same helpers as nested handlers, so it also works on a
     Python without tomllib, and kept handlers are written back verbatim.
@@ -769,6 +756,7 @@ def inline_handlers(line):
     def blank(text):
         return not any(strip_toml_comment(part).strip() for part in text.split("\n"))
 
+    start = find_unquoted(line, "[") + 1
     parsed = split_inline_table(line[find_unquoted(line, "=") + 1:], "[")
     if parsed is None or not blank(parsed[1]):
         raise ConfigEditRefused("unreadable hook handler array")
@@ -776,12 +764,15 @@ def inline_handlers(line):
     for entry in parsed[0]:
         if blank(entry):  # a comment after the trailing comma
             continue
-        start = find_unquoted(entry, "{")
-        table = split_inline_table(entry[start:]) if start != -1 else None
-        if table is None or not blank(entry[:start]) or not blank(table[1]):
+        offset = find_unquoted(entry, "{")
+        table = split_inline_table(entry[offset:]) if offset != -1 else None
+        if table is None or not blank(entry[:offset]) or not blank(table[1]):
             raise ConfigEditRefused("unsupported hook handler")
         handler = handler_identity(table[0])
-        handlers.append((entry[start:len(entry) - len(table[1])], handler))
+        start = line.index(entry, start) + offset
+        end = start + len(entry) - offset - len(table[1])
+        handlers.append((start, end, handler))
+        start = end
     return handlers
 
 
@@ -794,7 +785,15 @@ def handler_identity(settings):
     return handler
 
 
-def strip_scribe_inline_hooks(text, filter_group):
+def trailing_lines(lines):
+    """Blank lines and comments introducing the next table belong to it."""
+    at = len(lines)
+    while at and not strip_toml_comment(lines[at - 1]).strip():
+        at -= 1
+    return lines[at:]
+
+
+def merge_inline_hooks(text, merge_group):
     lines = toml_lines(text)
     output = []
     counts = {event: 0 for event in HOOK_EVENTS}
@@ -810,6 +809,7 @@ def strip_scribe_inline_hooks(text, filter_group):
 
         start = idx
         idx += 1
+        matcher = None
         array_line = None
         handlers = []
         while idx < len(lines) and not any_section_header(lines[idx]):
@@ -819,9 +819,11 @@ def strip_scribe_inline_hooks(text, filter_group):
                     raise ConfigEditRefused("more than one hook array in one group")
                 array_line = idx
                 sources = inline_handlers(lines[idx])
-                handlers = [handler for _, handler in sources]
+                handlers = [handler for _, _, handler in sources]
             else:
-                hook_setting(lines[idx])
+                setting = hook_setting(lines[idx])
+                if setting and setting[0] == ("matcher",):
+                    matcher = parse_string_value(setting[1])
             idx += 1
         prefix_end = idx
         blocks = []
@@ -835,17 +837,38 @@ def strip_scribe_inline_hooks(text, filter_group):
             blocks.append(lines[block:idx])
             handlers.append(handler_identity(lines[block + 1:idx]))
 
-        kept = filter_group(config_path, event, counts[event], handlers)
+        kept = merge_group(config_path, event, counts[event], matcher, handlers)
         counts[event] += 1
-        if len(kept) == len(handlers):
+        if not handlers:
             output.extend(lines[start:idx])
         elif kept:
             if array_line is not None:
-                lines[array_line] = "hooks = [" + ", ".join(sources[i][0] for i in kept) + "]"
+                line = lines[array_line]
+                for i in reversed(range(len(sources))):
+                    left, right, handler = sources[i]
+                    if i in kept:
+                        if kept[i] is not handler:
+                            line = line[:left] + toml_value(kept[i]) + line[right:]
+                        continue
+                    # A trailing comma is legal, so only remove the following comma.
+                    comma = find_unquoted(line, ",]", right)
+                    if line[comma] == ",":
+                        line = line[:comma] + line[comma + 1:]
+                    line = line[:left] + line[right:]
+                lines[array_line] = line
             output.extend(lines[start:prefix_end])
-            if blocks:
-                for i in kept:
-                    output.extend(blocks[i])
+            for i, block in enumerate(blocks):
+                if i in kept and kept[i] is handlers[i]:
+                    output.extend(block)
+                    continue
+                if i in kept:
+                    output.append(block[0])
+                    output.extend(f"{key} = {toml_value(value)}" for key, value in kept[i].items())
+                output.extend(trailing_lines(block))
+        else:
+            if output and not output[-1].strip():
+                output.pop()
+            output.extend(trailing_lines(lines[start:idx]))
 
     return "\n".join(output).rstrip() + "\n"
 
@@ -874,7 +897,7 @@ def render_inline_entry(event, entry):
     for key, value in entry.items():
         if key != "hooks" and value is not None:
             lines.append(f"{toml_key(key)} = {toml_value(value)}")
-    for hook in entry["hooks"]:
+    for hook in entry.get("hooks", []):
         lines.append("")
         lines.append(f"[[hooks.{event}.hooks]]")
         for key, value in hook.items():
@@ -954,7 +977,13 @@ def parse_bool_value(value):
 def parse_string_value(value):
     trimmed = strip_toml_comment(value).strip()
     if trimmed.startswith('"'):
-        return json.loads(trimmed)
+        # JSON lacks TOML's long Unicode escape. Consume pairs of backslashes
+        # first so a literal \\U stays literal; re-escape quotes and controls.
+        return json.loads(re.sub(
+            r"\\\\|\\U([0-9A-Fa-f]{8})",
+            lambda m: json.dumps(chr(int(m[1], 16)))[1:-1] if m[1] else m[0],
+            trimmed,
+        ))
     if trimmed.startswith("'"):
         end = trimmed.find("'", 1)
         return trimmed[1:end] if end != -1 else trimmed[1:]
@@ -962,7 +991,7 @@ def parse_string_value(value):
 
 
 def state_enabled(lines):
-    for line in lines:
+    for line in lines[1:]:
         setting = hook_setting(line)
         if setting and setting[0] == ("enabled",):
             enabled = parse_bool_value(setting[1])
@@ -970,6 +999,14 @@ def state_enabled(lines):
                 raise ConfigEditRefused("unsupported hook enabled flag")
             return enabled
     return True
+
+
+def state_hash(lines):
+    for line in lines[1:]:
+        setting = hook_setting(line)
+        if setting and setting[0] == ("trusted_hash",):
+            return parse_string_value(setting[1])
+    return None
 
 
 def collect_hook_state(text):
@@ -981,29 +1018,40 @@ def collect_hook_state(text):
         if key is None:
             idx += 1
             continue
+        start = idx
         idx += 1
-        state_lines = []
         while idx < len(lines) and not any_section_header(lines[idx]):
-            state_lines.append(lines[idx])
             idx += 1
-        states[key] = state_lines
+        end = idx - len(trailing_lines(lines[start:idx]))
+        states[key] = lines[start:end]
     return states
 
 
-def strip_hook_state_blocks(text, keys):
+def edit_state_headers(text, states, remove, rename):
+    lines = toml_lines(text)
     output = []
-    skip = False
-    for line in toml_lines(text):
-        if any_section_header(line):
-            skip = hook_state_key(line) in keys
-        if not skip:
-            output.append(line)
+    idx = 0
+    while idx < len(lines):
+        key = hook_state_key(lines[idx])
+        if key in rename:
+            output.append(state_header(rename[key], states[key]))
+            idx += 1
+        elif key in remove:
+            if output and not output[-1].strip():
+                output.pop()
+            idx += len(states[key])
+        else:
+            output.append(lines[idx])
+            idx += 1
     return "\n".join(output).rstrip() + "\n"
 
 
-def trust_entry_position(entry):
-    label, group_index, hook_index = entry[0].rsplit(":", 3)[1:]
-    return (HOOK_EVENT_ORDER[label], int(group_index), int(hook_index))
+def state_header(key, previous):
+    if previous and hook_state_key(previous[0]) == key:
+        return previous[0]
+    header = previous[0] if previous else ""
+    suffix = header[len(strip_toml_comment(header).rstrip()):]
+    return f"[hooks.state.{toml_value(key)}]{suffix}"
 
 
 def merge_hooks(text, config, inline):
@@ -1016,85 +1064,164 @@ def merge_hooks(text, config, inline):
     ):
         raise ConfigEditRefused("unsupported hooks.json fields or events for TOML migration")
 
-    # JSON prepends Scribe; TOML appends it after existing and migrated groups.
     destination = config_path if inline else hooks_path
-    next_group = {event: 0 if inline else len(scribe_by_event.get(event, [])) for event in HOOK_EVENTS}
+    next_group = dict.fromkeys(HOOK_EVENTS, 0)
     state = collect_hook_state(text)
-    replaced_keys = set()
-    user_state = []
-    disabled = set()
+    owned = {event: [] for event in scribe_by_event}
+    installed = {}
+    moves = {event: {} for event in HOOK_EVENTS}
+    prior_hashes = {}
 
-    def filter_group(source, event, group_index, handlers):
-        # State follows the original handler, not a matching hash: identical
-        # commands may be independently trusted, disabled or unreviewed.
+    def merge_group(source, event, group_index, matcher, handlers):
         if not isinstance(handlers, list):
             raise ConfigEditRefused("expected a hook handler array")
-        kept = []
+        kept = {}
         label = HOOK_EVENT_LABELS[event]
         for index, hook in enumerate(handlers):
             if not isinstance(hook, dict) or not isinstance(hook.get("command", ""), str):
                 raise ConfigEditRefused("unsupported hook handler")
             old = f"{source}:{label}:{group_index}:{index}"
-            replaced_keys.add(old)
-            if is_scribe_hook(hook):
-                if not state_enabled(state.get(old, [])):
-                    disabled.add(event)
-                continue
             new = f"{destination}:{label}:{next_group[event]}:{len(kept)}"
-            replaced_keys.add(new)
-            if old in state:
-                user_state.append((new, state[old]))
-            kept.append(index)
+            if not inline and event in scribe_by_event and hook.get("command"):
+                prior_hashes[old] = command_hook_trusted_hash(event, {"matcher": matcher}, hook)
+            if event in scribe_by_event and is_scribe_hook(hook):
+                owned[event].append(old)
+                group = scribe_by_event[event][0]
+                if source != destination or event in installed:
+                    continue
+                if event in MATCHER_EVENTS and matcher != group.get("matcher"):
+                    continue
+                installed[event] = new
+                hook = group["hooks"][0]
+            elif old != new:
+                moves[event][old] = new
+            kept[index] = hook
         # Codex counts a group without handlers too, so it keeps its index.
         if kept or not handlers:
             next_group[event] += 1
         return kept
 
+    original = text
     if inline:
-        text = strip_scribe_inline_hooks(text, filter_group)
+        text = merge_inline_hooks(text, merge_group)
     for event, groups in hooks.items():
         if event not in HOOK_EVENTS:
             continue
         if not isinstance(groups, list):
             raise ConfigEditRefused("expected a list of hook groups")
-        users = []
+        merged = []
         for index, group in enumerate(groups):
             if not isinstance(group, dict):
                 raise ConfigEditRefused("expected a hook group object")
             handlers = group.get("hooks", [])
-            kept = filter_group(hooks_path, event, index, handlers)
-            if kept or not handlers:
-                users.append({**group, "hooks": [handlers[i] for i in kept]})
-        hooks[event] = users
-    if inline:
-        # hooks.json metadata with no TOML field; Codex only displays it.
-        if config.get("description"):
-            comment = "\n".join(f"# {line}" for line in str(config["description"]).splitlines())
-            text = text.rstrip() + "\n\n" + comment + "\n"
-        text = append_inline_entries(text, hooks)
-        text = append_inline_entries(text, scribe_by_event)
-    else:
-        for event, entries in scribe_by_event.items():
-            hooks[event] = entries + hooks.get(event, [])
+            kept = merge_group(hooks_path, event, index, group.get("matcher"), handlers)
+            if not handlers:
+                merged.append(group)
+            elif kept:
+                merged.append({**group, "hooks": list(kept.values())})
+        hooks[event] = merged
 
-    entries = sorted(user_state, key=trust_entry_position)
+    additions = {}
+    remove = set()
+    blocks = []
     for event in HOOK_EVENTS:
-        base = next_group[event] if inline else 0
-        for offset, group in enumerate(scribe_by_event.get(event, [])):
-            for index, hook in enumerate(group["hooks"]):
-                key = f"{destination}:{HOOK_EVENT_LABELS[event]}:{base + offset}:{index}"
-                replaced_keys.add(key)
-                entries.append((key, [
-                    f"enabled = {toml_value(event not in disabled)}",
-                    f"trusted_hash = {toml_value(command_hook_trusted_hash(event, group, hook))}",
-                ]))
-    text = strip_hook_state_blocks(text, replaced_keys)
-    blocks = [f"[hooks.state.{toml_value(key)}]\n" + "\n".join(lines).rstrip() for key, lines in entries]
+        if event not in scribe_by_event:
+            continue
+        (group,) = scribe_by_event[event]
+        digest = command_hook_trusted_hash(event, group, group["hooks"][0])
+        prefix = f"{destination}:{HOOK_EVENT_LABELS[event]}:"
+        prior = owned[event]
+        if event not in installed:
+            installed[event] = f"{prefix}{next_group[event]}:0"
+            additions[event] = [group]
+            if not inline and original_hooks_text is None:
+                prior = [k for k, block in state.items()
+                         if k.startswith(prefix) and state_hash(block) == digest]
+        key = installed[event]
+        moved = moves[event]
+        recorded = state_hash(state.get(key, []))
+        if not inline and moved and recorded == digest:
+            # Only removing obsolete slots can renumber JSON handlers. TOML
+            # publishes first, so decide which layout its decisions belong to.
+            before = {k: prior_hashes.get(k) for k in [*prior, *moved]}
+            after = {new: prior_hashes.get(old) for old, new in moved.items()}
+            after[key] = digest
+            affected = (before.keys() | after.keys()) & state.keys()
+
+            def fits(layout):
+                return all(k in layout and state_hash(state[k]) in (None, layout[k]) for k in affected)
+
+            published = fits(after)
+            if published == fits(before) and affected - {key}:
+                raise ConfigEditRefused(f"ambiguous {event} hook states: {', '.join(sorted(affected))}")
+            if published:
+                prior = [key]
+                moved.clear()
+        elif not inline and recorded == digest and key not in prior:
+            prior.append(key)
+        elif (not inline and not moved and recorded != digest
+              and key == prefix + "0:0" and hooks.get(event, [])[:1] == [group]):
+            # Older installers published a prepended group before updating TOML.
+            # The hashes tell whether the decisions still use the old positions.
+            shifted = {
+                f"{prefix}{i}:{j}": f"{prefix}{i + 1}:{j}"
+                for i, entry in enumerate(hooks[event][1:])
+                for j in range(len(entry.get("hooks", [])))
+            }
+
+            def recorded_as(old, new):
+                return old in state and state_hash(state[old]) == prior_hashes.get(new)
+
+            # Scribe's own slot never holds a user's hash in the new layout.
+            # Elsewhere identical commands make both layouts fit.
+            if recorded_as(key, prefix + "1:0") or (
+                    any(recorded_as(old, new) for old, new in shifted.items())
+                    and not any(recorded_as(new, new) for new in shifted.values())):
+                prior = []
+                moved.update(shifted)
+        previous = [state[old] for old in prior if old in state]
+        enabled = all(state_enabled(block) for block in previous)
+        remove.update(prior)
+        remove.add(key)
+        blocks.append("\n".join([
+            state_header(key, previous[0] if previous else []),
+            f"enabled = {toml_value(enabled)}",
+            f"trusted_hash = {toml_value(digest)}",
+        ]))
+
+    rename = {old: new for moved in moves.values() for old, new in moved.items()}
+    collisions = set(rename.values()) & state.keys() - rename.keys() - remove
+    if collisions:
+        raise ConfigEditRefused(f"occupied hook state destinations: {', '.join(sorted(collisions))}")
+    text = edit_state_headers(text, state, remove, rename)
+    if inline:
+        comment = ""
+        if config.get("description") and (hooks or not os.path.islink(hooks_path)):
+            comment = "\n".join(f"# {line}" for line in str(config["description"]).splitlines())
+        migration = append_inline_entries(comment, hooks).strip()
+        if migration:
+            # On retry the migrated groups precede only the newly added adapters.
+            prior_text = edit_state_headers(original, state, remove, {}).rstrip()
+            if not any(k.startswith(hooks_path + ":") for k in state.keys() & rename.keys()):
+                for event in reversed(HOOK_EVENTS):
+                    if prior_text.endswith("\n\n" + migration):
+                        return original
+                    if event in scribe_by_event:
+                        suffix = render_inline_entry(event, scribe_by_event[event][0])
+                        prior_text = prior_text.removesuffix(suffix).rstrip()
+            text = text.rstrip() + "\n\n" + migration
+        text = append_inline_entries(text, additions)
+    else:
+        for event in scribe_by_event:
+            if event in additions:
+                hooks.setdefault(event, []).extend(additions[event])
+
     return text.rstrip() + "\n\n" + "\n\n".join(blocks) + "\n"
 
 
 try:
-    config_text, removed_codex_hooks = enable_hooks_feature(original_config_text or "")
+    config_text = (original_config_text or "").replace("\r\n", "\n")
+    config_text, removed_codex_hooks = enable_hooks_feature(config_text)
     inline = inline_hooks_present(config_text)
     config = json.loads(original_hooks_text) if original_hooks_text is not None else {}
     config_text = merge_hooks(config_text, config, inline)
@@ -1105,31 +1232,22 @@ problem = config_edit_problem(original_config_text, config_text)
 if problem is not None:
     refuse_config_edit(problem)
 
-if inline:
-    config_written = write_text_if_changed(config_path, config_text, original_config_text)
+updates = [(config_path, config_text, original_config_text)]
+if not inline or (original_hooks_text is not None and os.path.islink(hooks_path)):
+    if inline:
+        config["hooks"] = {}
+    updates.append((hooks_path, json.dumps(config, indent=2) + "\n", original_hooks_text))
+written = write_text_if_changed(*updates)
 
-    removed_hooks_json = original_hooks_text is not None
-    if removed_hooks_json:
-        os.remove(hooks_path)
-
-    print("  Enabled [features].hooks = true")
-    if removed_codex_hooks:
-        print("  Removed deprecated Codex hook feature alias")
-    if removed_hooks_json:
-        print(f"  Removed {hooks_path} after migrating hooks into config.toml")
-    report(config_path, config_written)
-    print("  Scribe Codex hooks routed via scribe-hook-helper IPC (inline TOML).")
-else:
-    hooks_text = json.dumps(config, indent=2) + "\n"
-    hooks_written = write_text_if_changed(hooks_path, hooks_text, original_hooks_text)
-    config_written = write_text_if_changed(config_path, config_text, original_config_text)
-
-    print("  Enabled [features].hooks = true")
-    if removed_codex_hooks:
-        print("  Removed deprecated Codex hook feature alias")
-    report(hooks_path, hooks_written)
-    report(config_path, config_written)
-    print("  Scribe Codex hooks routed via scribe-hook-helper IPC.")
+print("  Enabled [features].hooks = true")
+if removed_codex_hooks:
+    print("  Removed deprecated Codex hook feature alias")
+if inline and original_hooks_text is not None and not os.path.islink(hooks_path):
+    os.remove(hooks_path)
+    print(f"  Removed {hooks_path} after migrating hooks into config.toml")
+for path, _, _ in updates:
+    report(path, path in written)
+print("  Scribe Codex hooks routed via scribe-hook-helper IPC.")
 PYEOF
 
 # ── Step 3: Install the generated agent skill ────────────────────────
@@ -1239,7 +1357,7 @@ if current is not None and SKILL_MARKER not in current:
     sys.exit(0)
 
 os.makedirs(os.path.dirname(skill_path), exist_ok=True)
-if write_text_if_changed(skill_path, skill_text, current):
+if write_text_if_changed((skill_path, skill_text, current)):
     print(f"  Updated {skill_path}")
 else:
     print(f"  {skill_path} already up to date")

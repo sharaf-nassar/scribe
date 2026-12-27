@@ -35,13 +35,6 @@ matcher = "startup|resume|clear"
 type = "command"
 command = "\"@PREFIX@/ai-hook-codex.sh\" session_start"
 
-[[hooks.SessionEnd]]
-
-[[hooks.SessionEnd.hooks]]
-type = "command"
-command = "\"@PREFIX@/ai-hook-codex.sh\" session_end"
-timeout = 3
-
 [[hooks.UserPromptSubmit]]
 
 [[hooks.UserPromptSubmit.hooks]]
@@ -58,6 +51,13 @@ timeout = 30
 [hooks.state."@HOME@/.codex/config.toml:stop:0:0"]
 enabled = true
 trusted_hash = "sha256:db6d1036b16c90c1bf11c92a851449cc3aa08ead98a7a29a5667e36c0b8f8d6b"
+
+[[hooks.SessionEnd]]
+
+[[hooks.SessionEnd.hooks]]
+type = "command"
+command = "\"@PREFIX@/ai-hook-codex.sh\" session_end"
+timeout = 3
 
 [hooks.state."@HOME@/.codex/config.toml:pre_tool_use:0:0"]
 enabled = false

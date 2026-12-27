@@ -22,20 +22,6 @@ into those two directories unless its authors have granted the same
 permission. Code under permissive licenses (MIT, Apache-2.0, BSD and the
 like) is fine anywhere, with its notice kept.
 
-## Sign your commits off
-
-Every commit in a pull request carries a `Signed-off-by` line with your real
-name and an address you can be reached at:
-
-```
-Signed-off-by: Ada Lovelace <ada@example.org>
-```
-
-Git adds it when a commit is made with the `-s` flag. The line certifies the
-[Developer Certificate of Origin 1.1](https://developercertificate.org/): that
-you wrote the change or otherwise have the right to submit it under the
-license stated above for the files it touches.
-
 ## Before you open a pull request
 
 `just ready` runs the checks CI runs: formatting, lints and tests. The

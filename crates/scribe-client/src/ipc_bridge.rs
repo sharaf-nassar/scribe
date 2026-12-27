@@ -1020,6 +1020,8 @@ struct OutboundState {
     refusing: bool,
     tear: TearRequest,
     senders: usize,
+    /// Advanced each time a connection ends; see [`IpcSink::prompt_epoch`].
+    prompt_epoch: u64,
 }
 
 impl OutboundState {
@@ -1086,6 +1088,20 @@ fn is_user_input(message: &ClientMessage) -> bool {
     matches!(message, ClientMessage::KeyInput { .. } | ClientMessage::PasteInput { .. })
 }
 
+/// An answer to a question the server asked on one connection. A restarted
+/// server reuses its request ids, so on any other connection it would decide
+/// another question, or hand clipboard text to whoever asks next.
+fn answers_its_connection(message: &ClientMessage) -> bool {
+    matches!(
+        message,
+        ClientMessage::ClipboardPromptResponse { .. }
+            | ClientMessage::ClipboardBridgeReadReply { .. }
+            | ClientMessage::AgentPromptResponse { .. }
+            | ClientMessage::LanApprovalDecision { .. }
+            | ClientMessage::SessionControlDecision { .. }
+    )
+}
+
 fn queued_paste_bytes(message: &ClientMessage) -> usize {
     match message {
         ClientMessage::PasteInput { text, .. } => text.len(),
@@ -1148,6 +1164,7 @@ pub fn outbound_channel() -> (OutboundSender, OutboundReceiver) {
             refusing: false,
             tear: TearRequest::Idle,
             senders: 1,
+            prompt_epoch: 0,
         }),
         ready: Notify::new(),
         tear: Notify::new(),
@@ -1170,7 +1187,22 @@ impl OutboundSender {
     /// Returns [`SinkError::Closed`] once the IPC writer has dropped its
     /// receiver, and [`SinkError::Refused`] when the queue is at its cap.
     pub fn send(&self, message: ClientMessage) -> Result<(), SinkError> {
-        let admitted = lock_outbound(&self.shared).admit(message);
+        self.send_for(message, None)
+    }
+
+    /// [`Self::send`], except that an answer to a question asked at
+    /// `asked_on` is dropped once that connection has ended. The check and the
+    /// enqueue are one step under the queue lock, so an answer is either
+    /// refused or queued in time for the end's discard to drop it.
+    fn send_for(&self, message: ClientMessage, asked_on: Option<u64>) -> Result<(), SinkError> {
+        let admitted = {
+            let mut state = lock_outbound(&self.shared);
+            if asked_on.is_some_and(|epoch| epoch != state.prompt_epoch) {
+                tracing::info!("answer not sent: the connection that asked has ended");
+                return Ok(());
+            }
+            state.admit(message)
+        };
         match admitted {
             Ok(()) => {
                 self.shared.ready.notify_one();
@@ -1253,11 +1285,12 @@ impl OutboundReceiver {
     /// Returns a frame the writer had already taken to the head of the queue.
     ///
     /// User input may have reached the peer before an error, so it is never
-    /// requeued. Other messages retain the existing reconnect policy and may
-    /// exceed the cap by the one frame already removed for writing.
+    /// requeued, and nor is an answer, which belongs to the failed connection.
+    /// Other messages retain the existing reconnect policy and may exceed the
+    /// cap by the one frame already removed for writing.
     pub fn requeue(&mut self, message: ClientMessage) {
-        if is_user_input(&message) {
-            tracing::warn!("input delivery is uncertain; the frame will not be resent");
+        if is_user_input(&message) || answers_its_connection(&message) {
+            tracing::warn!("delivery is uncertain; the frame will not be resent");
             return;
         }
         let mut state = lock_outbound(&self.shared);
@@ -1467,9 +1500,18 @@ struct PendingCreates {
     /// Latched once arrival order can no longer be trusted; only answers that
     /// name no request are affected.
     origin_uncertain: bool,
-    /// Launch ids of creates the server refused by name, held until the GPUI
-    /// thread retires what it queued for them.
+    /// Launch ids no session will ever fill a pane for: the server refused the
+    /// create by name, or the session has ended. Held until the GPUI thread
+    /// retires what it queued for them.
     refused: Vec<String>,
+}
+
+impl PendingCreates {
+    fn is_cancelled(&self, launch_id: &str) -> bool {
+        self.requests
+            .iter()
+            .any(|request| request.waiter == Waiter::Closed && request.launch_id == launch_id)
+    }
 }
 
 /// One unanswered `CreateSession`.
@@ -1481,6 +1523,21 @@ struct PendingRequest {
     create: PendingCreate,
     /// Typed launch intent, recorded before the request leaves this client.
     ai_origin: bool,
+    /// Written on a connection that has ended; see
+    /// [`IpcSink::mark_earlier_creates`].
+    earlier: bool,
+    waiter: Waiter,
+}
+
+/// What became of the pane or tab one unanswered create was made for.
+#[derive(Debug, PartialEq, Eq)]
+enum Waiter {
+    Open,
+    /// Still there, but an error that names no request has arrived since and
+    /// may have refused this one.
+    Doubtful,
+    /// The user closed it; see [`IpcSink::cancel_create`].
+    Closed,
 }
 
 /// Remove the oldest request that carried `launch_id`.
@@ -1598,19 +1655,31 @@ impl IpcSink {
         self.discard_connection_input();
     }
 
+    /// The connection ended: an answer to a question it asked is refused from
+    /// now on. Call before [`Self::discard_connection_input`], which drops the
+    /// ones already queued, so that none slips in between.
+    pub fn end_prompt_epoch(&self) {
+        lock_outbound(&self.tx.shared).prompt_epoch += 1;
+    }
+
     /// The connection ended. Input written to it is of unknown outcome and is
-    /// never replayed; the capability state stays as it was so a window that
-    /// never reconnects keeps its last answer rather than a pending one.
+    /// never replayed, and answers to its questions go with it; the capability
+    /// state stays as it was so a window that never reconnects keeps its last
+    /// answer rather than a pending one.
     pub fn discard_connection_input(&self) {
         let mut state = lock_outbound(&self.tx.shared);
         state.frames.retain(|message| {
-            !is_user_input(message) && !matches!(message, ClientMessage::SessionControlsReady)
+            !is_user_input(message)
+                && !answers_its_connection(message)
+                && !matches!(message, ClientMessage::SessionControlsReady)
         });
         state.paste_bytes = 0;
         state.refusing = state.frames.len() >= OUTBOUND_QUEUE_FRAMES;
     }
 
     /// Discard all work queued for a remote stream and wait for fresh input controls.
+    /// The creates among it stay on the unanswered list, which the next
+    /// connection's first `SessionList` settles ([`Self::earlier_creates`]).
     /// Call after the old reader and writer stop, and again before the redial's
     /// `Hello` to discard work queued during the outage. The caller must keep
     /// producers from enqueueing stale work after the reset.
@@ -1618,10 +1687,6 @@ impl IpcSink {
         if let Ok(mut controlled) = self.controlled_sessions.lock() {
             *controlled = SessionInputState::Pending;
         }
-        // Hold the pending lock through the queue reset, as for create admission.
-        // Dropping a completion can lock the outbox, so clear pending creates first.
-        let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
-        *pending = PendingCreates::default();
         let mut state = lock_outbound(&self.tx.shared);
         if state.admission != OutboundAdmission::Closed {
             state.admission = OutboundAdmission::RestoringRemote;
@@ -1777,6 +1842,8 @@ impl IpcSink {
             launch_id: launch.launch_id.clone(),
             create: pending_create,
             ai_origin: launch.ai_launch.is_some() || launch.shell_tool == Some(ShellTool::Pi),
+            earlier: false,
+            waiter: Waiter::Open,
         });
         let result = self.enqueue(ClientMessage::CreateSession {
             workspace_id: launch.workspace_id,
@@ -1814,7 +1881,28 @@ impl IpcSink {
     pub fn claim_pending_create(&self) -> Option<(PendingCreate, Option<bool>)> {
         let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
         let request = pending.requests.pop_front()?;
+        // If it was refused after all, this answer was the next one's.
+        if request.waiter == Waiter::Doubtful
+            && let Some(next) = pending.requests.front_mut()
+            && next.waiter == Waiter::Open
+        {
+            next.waiter = Waiter::Doubtful;
+        }
         Some((request.create, (!pending.origin_uncertain).then_some(request.ai_origin)))
+    }
+
+    /// The launch id [`Self::claim_pending_create`] would claim.
+    pub fn oldest_create(&self) -> Option<String> {
+        let pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.requests.front().map(|request| request.launch_id.clone())
+    }
+
+    /// Whether a session this window asked for, and still wants, may be on its
+    /// way. An error that names no request may have refused any that was
+    /// unanswered then, so none of those is waited for.
+    pub fn awaits_create(&self) -> bool {
+        let pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.requests.iter().any(|request| request.waiter == Waiter::Open)
     }
 
     /// Claim the unanswered create that carried `launch_id`, wherever it sits.
@@ -1824,11 +1912,39 @@ impl IpcSink {
     /// answered stays behind as an inert leftover instead of shifting every
     /// later pairing. The origin is the request's own, so it is trusted even
     /// after arrival order stopped being. Ids are minted per launch; should
-    /// two requests share one, they are claimed oldest first.
+    /// two requests share one, they are claimed oldest first. A cancelled
+    /// create is not claimed ([`Self::is_cancelled`]).
     pub fn claim_named_create(&self, launch_id: &str) -> Option<(PendingCreate, Option<bool>)> {
         let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending.is_cancelled(launch_id) {
+            return None;
+        }
         let request = take_named_request(&mut pending.requests, launch_id)?;
         Some((request.create, Some(request.ai_origin)))
+    }
+
+    /// The user closed the pane that waits on `launch_id`: the session that
+    /// answers it by name is to be closed instead of shown.
+    ///
+    /// Returns what was waiting on the create so the caller can report the
+    /// failure, once. `None` when it is no longer unanswered. An answer that
+    /// names nothing still claims the request in its turn, as if it had not
+    /// been cancelled.
+    pub fn cancel_create(&self, launch_id: &str) -> Option<PendingCreate> {
+        let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
+        let request = pending.requests.iter_mut().find(|request| request.launch_id == launch_id)?;
+        request.waiter = Waiter::Closed;
+        let left = match request.create {
+            PendingCreate::Tab(_) => PendingCreate::Tab(None),
+            PendingCreate::Pane(_) => PendingCreate::Pane(None),
+        };
+        Some(std::mem::replace(&mut request.create, left))
+    }
+
+    /// Whether the create that carried `launch_id` is unanswered and cancelled.
+    /// The record goes with the request: [`Self::refuse_named_create`].
+    pub fn is_cancelled(&self, launch_id: &str) -> bool {
+        self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner).is_cancelled(launch_id)
     }
 
     /// Retire the unanswered create the server refused by name.
@@ -1844,6 +1960,13 @@ impl IpcSink {
         Some(request.create)
     }
 
+    /// The session `launch_id` started has ended, so a pane that still waits
+    /// for it waits for nothing.
+    pub fn retire_launch(&self, launch_id: String) {
+        let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.refused.push(launch_id);
+    }
+
     /// Hand the GPUI thread the launch ids refused since it last asked, so it
     /// can retire the launch binding and the pane it queued for each.
     pub fn take_refused_creates(&self) -> Vec<String> {
@@ -1853,33 +1976,53 @@ impl IpcSink {
 
     /// Retire origin authority, not queued delivery or pane/tab completions.
     ///
-    /// An error that names no request, and a disconnected stream that may have
-    /// lost a create acknowledgement, both leave arrival order unprovable, and
-    /// reconnecting with the old FIFO cannot restore it. Only answers claimed
-    /// by arrival order are affected: one that names its request carries its
-    /// own proof. A remote reset drops the old FIFO and its frames together;
-    /// session-keyed retained origin and server metadata remain independent.
+    /// An error that names no request leaves arrival order unprovable until the
+    /// next connection. Only answers claimed by arrival order are affected: one
+    /// that names its request carries its own proof. Session-keyed retained
+    /// origin and server metadata remain independent.
     pub fn invalidate_pending_create_origin(&self) {
-        self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner).origin_uncertain = true;
+        let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.origin_uncertain = true;
+        let open = pending.requests.iter_mut().filter(|request| request.waiter == Waiter::Open);
+        open.for_each(|request| request.waiter = Waiter::Doubtful);
     }
 
-    /// A new connection is about to say Hello: trust arrival order again,
-    /// provided no create from an earlier stream is still unanswered.
+    /// A new connection is about to say Hello: mark every unanswered create
+    /// whose frame is no longer queued. It went out on a stream that has ended,
+    /// so nothing on the new one answers it. A create still queued is delivered
+    /// on the new stream like any other.
     ///
-    /// [`Self::invalidate_pending_create_origin`] latches every time a stream
-    /// ends, and nothing used to clear it, so after its first reconnect (a
-    /// server upgrade is one) a local window never again believed the origin
-    /// of an answer that names no request. What made the order unprovable is
-    /// a request still queued whose answer may have been lost with the old
-    /// stream: it would be claimed by the next answer, which belongs to a
-    /// later request. With nothing queued there is no such request, and the
-    /// first create of the new connection starts a queue whose order holds.
-    /// While one is still queued the latch stays.
-    pub fn renew_create_origin(&self) {
+    /// The marked ones are gone before the first create answer can arrive
+    /// ([`Self::earlier_creates`]), so arrival order is proof again.
+    pub fn mark_earlier_creates(&self) {
+        // Locked in the order create admission takes them.
         let mut pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
-        if pending.requests.is_empty() {
-            pending.origin_uncertain = false;
+        let state = lock_outbound(&self.tx.shared);
+        let queued: HashSet<&str> = state
+            .frames
+            .iter()
+            .filter_map(|message| match message {
+                ClientMessage::CreateSession { env_envelope_id, .. } => env_envelope_id.as_deref(),
+                _ => None,
+            })
+            .collect();
+        for request in &mut pending.requests {
+            request.earlier = !queued.contains(request.launch_id.as_str());
+            // The first list settles the earlier ones, and no server has seen
+            // the others.
+            if request.waiter == Waiter::Doubtful {
+                request.waiter = Waiter::Open;
+            }
         }
+        pending.origin_uncertain = false;
+    }
+
+    /// The launch ids [`Self::mark_earlier_creates`] marked, for the reader to
+    /// claim or refuse each by name once the server has listed its sessions.
+    pub fn earlier_creates(&self) -> Vec<String> {
+        let pending = self.pending_creates.lock().unwrap_or_else(PoisonError::into_inner);
+        let earlier = pending.requests.iter().filter(|request| request.earlier);
+        earlier.map(|request| request.launch_id.clone()).collect()
     }
 
     /// Attaches `session_ids` at `dimensions`, switching which sessions stream
@@ -2241,8 +2384,20 @@ impl IpcSink {
     /// # Errors
     /// Returns [`SinkError`] when the writer task has dropped its receiver, or
     /// when the bounded outbound queue is at its cap and refusing frames.
-    pub fn lan_approval_decision(&self, request_id: u64, approve: bool) -> Result<(), SinkError> {
-        self.enqueue(ClientMessage::LanApprovalDecision { request_id, approve })
+    pub fn lan_approval_decision(
+        &self,
+        request_id: u64,
+        approve: bool,
+        asked_on: u64,
+    ) -> Result<(), SinkError> {
+        self.tx.send_for(ClientMessage::LanApprovalDecision { request_id, approve }, Some(asked_on))
+    }
+
+    /// Which connection a question belongs to. Read it while still holding the
+    /// lock of the slot the question is taken from, and pass it back with the
+    /// answer: one asked on a connection that has since ended is not sent.
+    pub fn prompt_epoch(&self) -> u64 {
+        lock_outbound(&self.tx.shared).prompt_epoch
     }
 
     /// Asks the local server which LAN peers it has discovered over mDNS on the
@@ -2272,7 +2427,7 @@ impl IpcSink {
     /// # Errors
     /// Returns [`SinkError`] when the writer task has dropped its receiver, or
     /// when the bounded outbound queue is at its cap and refusing frames.
-    pub fn clipboard_answer(&self, message: ClientMessage) -> Result<(), SinkError> {
+    pub fn clipboard_answer(&self, message: ClientMessage, asked_on: u64) -> Result<(), SinkError> {
         debug_assert!(
             matches!(
                 message,
@@ -2281,7 +2436,7 @@ impl IpcSink {
             ),
             "clipboard_answer takes only the two spec-010 client answers",
         );
-        self.enqueue(message)
+        self.tx.send_for(message, Some(asked_on))
     }
 
     /// Answers a pending spec-027 agent capability prompt with the user's
@@ -2301,8 +2456,9 @@ impl IpcSink {
         &self,
         prompt_id: PromptId,
         decision: ClipboardDecision,
+        asked_on: u64,
     ) -> Result<(), SinkError> {
-        self.enqueue(ClientMessage::AgentPromptResponse { prompt_id, decision })
+        self.tx.send_for(ClientMessage::AgentPromptResponse { prompt_id, decision }, Some(asked_on))
     }
 
     /// Asks the local server which machines are on its tailnet,
@@ -3277,30 +3433,31 @@ mod tests {
 
     // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
     #[test]
-    fn a_new_connection_trusts_arrival_order_again_once_nothing_is_unanswered() {
-        let (out_tx, _out_rx) = outbound_channel();
+    fn a_new_connection_marks_what_the_old_one_took_and_trusts_arrival_order_again() {
+        let (out_tx, mut out_rx) = outbound_channel();
         let sink = IpcSink::new(out_tx);
-        // A create was written and its stream ended before the answer came.
+        // One create was written and its stream ended before the answer came;
+        // the next was still queued. An unnamed error had cost the old
+        // connection its arrival order.
         sink.create_session(named_launch("lost", true)).unwrap();
+        assert!(out_rx.try_recv().is_some());
+        sink.create_session(named_launch("queued", false)).unwrap();
         sink.invalidate_pending_create_origin();
+        assert!(sink.earlier_creates().is_empty(), "the stream is still up");
 
-        // The redial cannot tell which answer the old stream lost. The
-        // leftover is claimed by the next answer that names nothing, which
-        // belongs to a later request, so no origin is taken on trust yet.
-        sink.renew_create_origin();
-        sink.create_session(named_launch("after", false)).unwrap();
-        assert!(matches!(sink.claim_pending_create(), Some((PendingCreate::Tab(None), None))));
-        assert!(matches!(sink.claim_pending_create(), Some((PendingCreate::Tab(None), None))));
+        sink.mark_earlier_creates();
+        assert_eq!(sink.earlier_creates(), ["lost"]);
+        assert!(matches!(sink.refuse_named_create("lost"), Some(PendingCreate::Tab(None))));
 
-        // This stream ends with nothing unanswered, so its successor starts
-        // with a queue whose order holds. The latch used to stay for good.
-        sink.invalidate_pending_create_origin();
-        sink.renew_create_origin();
+        // What is left was written on the new stream, in order.
         sink.create_session(named_launch("fresh", true)).unwrap();
-        assert!(matches!(
-            sink.claim_pending_create(),
-            Some((PendingCreate::Tab(None), Some(true)))
-        ));
+        for ai in [false, true] {
+            assert!(matches!(
+                sink.claim_pending_create(),
+                Some((PendingCreate::Tab(None), Some(origin))) if origin == ai
+            ));
+        }
+        assert!(sink.earlier_creates().is_empty());
     }
 
     // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
@@ -3358,7 +3515,8 @@ mod tests {
         let (out_tx, mut out_rx) = outbound_channel();
         let sink = IpcSink::new(out_tx);
 
-        sink.agent_prompt_response(PromptId(9), ClipboardDecision::AlwaysDeny).unwrap();
+        sink.agent_prompt_response(PromptId(9), ClipboardDecision::AlwaysDeny, sink.prompt_epoch())
+            .unwrap();
 
         assert!(matches!(
             out_rx.recv().await,
@@ -3587,8 +3745,46 @@ mod tests {
         assert!(matches!(out_rx.recv().await, Some(ClientMessage::ListWindows)));
     }
 
+    /// A restarted server counts its request ids from the start again, so an
+    /// answer that outlives its connection could decide another question.
+    // @lat: [[test#GPUI IPC Bridge#An answer stays with the connection that asked]]
     #[test]
-    fn reset_remote_outbox_discards_old_frames_and_create_claims() {
+    fn an_answer_stays_with_the_connection_that_asked() {
+        let (sink, mut out_rx) = idle_sink();
+        let read_reply = || ClientMessage::ClipboardBridgeReadReply {
+            request_id: PromptId(1),
+            payload: Ok("secret".to_owned()),
+        };
+        let asked_on = sink.prompt_epoch();
+        sink.lan_approval_decision(1, true, asked_on).unwrap();
+        sink.agent_prompt_response(PromptId(1), ClipboardDecision::AllowOnce, asked_on).unwrap();
+        sink.clipboard_answer(read_reply(), asked_on).unwrap();
+        sink.control_intent(ControlIntent::DecideSession {
+            session_id: SessionId::new(),
+            request_id: 1,
+            accept: true,
+        })
+        .unwrap();
+        sink.list_windows().unwrap();
+        sink.end_prompt_epoch();
+        sink.discard_connection_input();
+        assert!(matches!(out_rx.try_recv(), Some(ClientMessage::ListWindows)));
+        assert!(out_rx.try_recv().is_none(), "a queued answer reached the next connection");
+
+        // Nor one given after the end, such as a clipboard read that was
+        // still being performed.
+        sink.clipboard_answer(read_reply(), asked_on).unwrap();
+        assert!(out_rx.try_recv().is_none(), "a late answer reached the next connection");
+
+        // Nor is one whose write failed put back for the next connection.
+        sink.clipboard_answer(read_reply(), sink.prompt_epoch()).unwrap();
+        let in_flight = out_rx.try_recv().unwrap();
+        out_rx.requeue(in_flight);
+        assert!(out_rx.try_recv().is_none(), "a failed answer was requeued");
+    }
+
+    #[test]
+    fn reset_remote_outbox_discards_old_frames_and_leaves_no_create_deliverable() {
         let (sink, mut out_rx) = idle_sink();
         let pane = SessionId::new();
         let launch = sample_launch();
@@ -3617,6 +3813,12 @@ mod tests {
         sink.clone().reset_remote_outbox();
 
         assert!(out_rx.try_recv().is_none());
+        // Written or not, neither create can be answered any more.
+        sink.mark_earlier_creates();
+        for launch_id in sink.earlier_creates() {
+            assert!(sink.refuse_named_create(&launch_id).is_some());
+        }
+        assert_eq!(sink.take_refused_creates().len(), 2);
         assert!(sink.claim_pending_create().is_none());
         assert!(!out_rx.is_refusing());
         assert!(!out_rx.take_tear_request());

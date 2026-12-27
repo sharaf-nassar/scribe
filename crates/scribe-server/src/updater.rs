@@ -51,6 +51,12 @@ const DEFER_COLD_RESTART_FLAG: &str = "update-defer-cold-restart";
 #[cfg(target_os = "linux")]
 const RESTART_REQUIRED_FLAG: &str = "update-restart-required";
 
+/// Left by postinst when the new server began to take over and neither
+/// finished nor died, so this one still runs. Servers that predate it
+/// ignore it.
+#[cfg(target_os = "linux")]
+const TAKEOVER_UNCONFIRMED_FLAG: &str = "update-takeover-unconfirmed";
+
 // ── GitHub API types ──────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -778,8 +784,9 @@ fn install_update(asset: &VerifiedAsset) -> Result<bool, ScribeError> {
     std::fs::create_dir_all(&runtime_dir).map_err(|e| ScribeError::Io { source: e })?;
 
     let defer_flag = runtime_dir.join(DEFER_COLD_RESTART_FLAG);
-    let restart_required_flag = runtime_dir.join(RESTART_REQUIRED_FLAG);
-    drop(std::fs::remove_file(&restart_required_flag));
+    for stale in [RESTART_REQUIRED_FLAG, TAKEOVER_UNCONFIRMED_FLAG] {
+        drop(std::fs::remove_file(runtime_dir.join(stale)));
+    }
     std::fs::write(&defer_flag, b"").map_err(|e| ScribeError::Io { source: e })?;
 
     let verified_fd_path = format!("/proc/{}/fd/{}", std::process::id(), asset.fd.as_raw_fd());
@@ -797,11 +804,8 @@ fn install_update(asset: &VerifiedAsset) -> Result<bool, ScribeError> {
     drop(std::fs::remove_file(&defer_flag));
 
     if status.success() {
-        let restart_required = restart_required_flag.exists();
-        drop(std::fs::remove_file(&restart_required_flag));
-        Ok(!restart_required)
+        installed_outcome(&runtime_dir)
     } else {
-        drop(std::fs::remove_file(&restart_required_flag));
         Err(ScribeError::UpdateInstallFailed {
             reason: format!(
                 "pkexec dpkg -i exited with {status}; \
@@ -809,6 +813,25 @@ fn install_update(asset: &VerifiedAsset) -> Result<bool, ScribeError> {
             ),
         })
     }
+}
+
+/// What a package install that succeeded did to this server, from the flags
+/// postinst leaves: whether it needs no cold restart, or an error when the new
+/// server has not confirmed its takeover. No flag is a success, a server that
+/// was left running because nothing in it changed included.
+#[cfg(target_os = "linux")]
+fn installed_outcome(runtime_dir: &Path) -> Result<bool, ScribeError> {
+    let take_flag = |name| std::fs::remove_file(runtime_dir.join(name)).is_ok();
+    if take_flag(TAKEOVER_UNCONFIRMED_FLAG) {
+        return Err(ScribeError::UpdateInstallFailed {
+            reason: String::from(
+                "the package is installed, but the new server has not finished taking over. \
+                 The previous one is still running. Do not restart Scribe: that could close \
+                 every session",
+            ),
+        });
+    }
+    Ok(!take_flag(RESTART_REQUIRED_FLAG))
 }
 
 #[cfg(target_os = "macos")]
@@ -1163,6 +1186,30 @@ mod tests {
         });
 
         assert!(stage.await.is_ok(), "the runtime stalled behind the install stage");
+    }
+
+    /// The server that runs the install survives it in three cases, and only
+    /// postinst can tell them apart. A takeover that is not confirmed is
+    /// neither "Updated!" nor an offer to restart.
+    // @lat: [[server#Server#Updater#Install Flow]]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unconfirmed_takeover_is_not_a_completed_update() {
+        let dir = std::env::temp_dir().join(format!("scribe-outcome-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let after = |flag: Option<&str>| {
+            if let Some(flag) = flag {
+                std::fs::write(dir.join(flag), b"").unwrap();
+            }
+            let outcome = installed_outcome(&dir);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{flag:?} was left behind");
+            outcome.ok()
+        };
+
+        assert_eq!(after(None), Some(true), "an unchanged server is a success");
+        assert_eq!(after(Some(RESTART_REQUIRED_FLAG)), Some(false));
+        assert_eq!(after(Some(TAKEOVER_UNCONFIRMED_FLAG)), None);
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     fn update_settings(enabled: bool, check_interval_secs: u64) -> UpdateConfig {

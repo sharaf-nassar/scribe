@@ -730,6 +730,7 @@ type RepositoryMap = Arc<Mutex<HashMap<PathBuf, WatchedRepository>>>;
 pub struct GitRefWatcher {
     repositories: RepositoryMap,
     registrations: AtomicU64,
+    sweeping: AtomicBool,
     worker_tx: std::sync::mpsc::Sender<WorkerEvent>,
     worker: Option<JoinHandle<()>>,
     /// Disconnects when the worker thread ends, however it ends. Behind a
@@ -771,19 +772,13 @@ struct RunningGitRefWatcher {
 pub struct GitRefWatcherControl {
     running: Mutex<Option<RunningGitRefWatcher>>,
     changes: tokio::sync::watch::Sender<u64>,
-    /// A sweep is resolving session paths: see [`Self::retain_cwds`].
-    sweeping: AtomicBool,
 }
 
 impl GitRefWatcherControl {
     #[must_use]
     pub fn new(enabled: bool) -> Self {
         let (changes, _) = tokio::sync::watch::channel(0);
-        Self {
-            running: Mutex::new(Self::start(enabled)),
-            changes,
-            sweeping: AtomicBool::new(false),
-        }
+        Self { running: Mutex::new(Self::start(enabled)), changes }
     }
 
     /// Reconcile the live watcher with the setting and report whether it changed.
@@ -826,17 +821,24 @@ impl GitRefWatcherControl {
     /// blocking thread and not one more every half minute.
     pub fn retain_cwds(&self, session_cwds: impl FnOnce() -> Vec<PathBuf>) {
         let Some(watcher) = self.watcher() else { return };
-        if self.sweeping.swap(true, Ordering::Acquire) {
+        if watcher.sweeping.swap(true, Ordering::Acquire) {
             debug!("the previous git watch sweep is still resolving paths; skipping this one");
             return;
         }
         let cutoff = watcher.registrations.load(Ordering::Relaxed);
-        if !lock_repositories(&watcher.repositories).is_empty() {
-            let resolved: Vec<_> =
-                session_cwds().into_iter().filter_map(|cwd| cwd.canonicalize().ok()).collect();
-            watcher.retain_resolved(&resolved, cutoff);
+        if lock_repositories(&watcher.repositories).is_empty() {
+            watcher.sweeping.store(false, Ordering::Release);
+            return;
         }
-        self.sweeping.store(false, Ordering::Release);
+        // A stalled mount must not keep a disabled watcher and its worker alive.
+        let weak = Arc::downgrade(&watcher);
+        drop(watcher);
+        let resolved: Vec<_> =
+            session_cwds().into_iter().filter_map(|cwd| cwd.canonicalize().ok()).collect();
+        if let Some(active) = weak.upgrade() {
+            active.retain_resolved(&resolved, cutoff);
+            active.sweeping.store(false, Ordering::Release);
+        }
     }
 
     /// Transfer the internal push stream to its single server-side consumer.
@@ -898,6 +900,7 @@ impl GitRefWatcher {
         let watcher = Self {
             repositories,
             registrations: AtomicU64::new(0),
+            sweeping: AtomicBool::new(false),
             worker_tx,
             worker: Some(worker),
             worker_done: Mutex::new(worker_done),
@@ -1681,6 +1684,26 @@ mod tests {
         drop(busy);
         assert_eq!(reply, Some(false), "the running check waited behind the stop");
         assert!(stopping.join().expect("join stop"));
+    }
+
+    // @lat: [[test#GitHub CI Tracking#Git ref-state detection#Live disable stops ref watching]]
+    #[test]
+    fn a_stalled_sweep_neither_keeps_a_disabled_watcher_alive_nor_blocks_its_replacement() {
+        let fixture = Fixture::new();
+        let control = GitRefWatcherControl::new(true);
+        assert!(control.watch_cwd(&fixture.work).unwrap());
+        let old = Arc::downgrade(&control.watcher().unwrap());
+
+        control.retain_cwds(|| {
+            assert!(control.set_enabled(false));
+            assert!(old.upgrade().is_none(), "the sweep kept the disabled watcher alive");
+            assert!(control.set_enabled(true));
+            assert!(control.watch_cwd(&fixture.work).unwrap());
+            control.retain_cwds(Vec::new);
+            assert!(control.watch_cwd(&fixture.work).unwrap(), "the new sweep did not prune");
+            Vec::new()
+        });
+        assert!(!control.watch_cwd(&fixture.work).unwrap(), "the old sweep pruned a new watch");
     }
 
     /// The sweep resolves session paths first and takes the repository map

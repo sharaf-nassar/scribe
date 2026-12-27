@@ -9,6 +9,7 @@ pub mod hook;
 pub mod ids;
 pub mod macos_launchd;
 pub mod macos_proc;
+pub mod paste;
 pub mod perf_probe;
 pub mod profiles;
 pub mod protocol;

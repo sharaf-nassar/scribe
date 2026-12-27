@@ -98,7 +98,9 @@ pub(super) enum Sender {
     ///   a raw-mode program the same byte is ordinary data and discards
     ///   nothing, and so it is right after a literal-next key (Ctrl+V), which
     ///   makes the terminal take it as it is. An interrupt is admitted even
-    ///   by a lane that is refusing input, and ends the refusal.
+    ///   by a lane that is refusing input, and ends the refusal. Right after
+    ///   a literal-next key it is admitted over the limits, and the interrupt
+    ///   after it ends the refusal.
     Local,
     /// A desktop on another machine.
     ///
@@ -413,7 +415,11 @@ impl<'a> Pending<'a> {
                 }
             }
             Sender::Local => {
-                if let Some(lane) = self.lanes.get_mut(&id)
+                // A quoted interrupt cleared nothing above, but it ends the quote,
+                // so the next one will. Refusing it would refuse them all.
+                let ends_quote = effect.interrupt && before != Quote::Clear;
+                if !ends_quote
+                    && let Some(lane) = self.lanes.get_mut(&id)
                     && (lane.refusing
                         || lane.frames >= MAX_FRAMES
                         || lane.paste_bytes + paste_bytes > MAX_PASTE_BYTES)

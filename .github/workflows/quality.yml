@@ -54,6 +54,9 @@ jobs:
       - name: Check A2/A3 contract and coverage ownership
         run: python3 .impeccable/mocks/check-contract.py
 
+      - name: Check E2E script rigs and aggregate mappings
+        run: tools/check-e2e-rig.py
+
       # The guard above is only as good as its own detection: this replays it
       # against a throwaway repository with a known-bad and a known-good tree.
       - name: Self-test the lint suppression guard
@@ -159,6 +162,10 @@ jobs:
 
       - name: Clippy
         run: just clippy
+
+      - name: Compare the GPUI fork with Cargo's upstream checkout
+        if: runner.os == 'Linux'
+        run: tools/check-gpui-fork.sh --require-upstream
 
       - name: Unit tests
         run: just test

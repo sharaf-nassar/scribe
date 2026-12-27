@@ -444,7 +444,9 @@ fn accessibility_label(data: &StatusBarData<'_>) -> String {
         Some(UpdateProgressState::CompletedRestartRequired { .. }) => {
             states.push("Update complete; restart required".to_owned());
         }
-        Some(UpdateProgressState::Failed { .. }) => states.push("Update failed".to_owned()),
+        Some(UpdateProgressState::Failed { reason }) => {
+            states.push(format!("Update failed: {reason}"));
+        }
         None => {
             if let Some(version) = data.update_available {
                 states.push(format!("Update {version} available"));
@@ -623,7 +625,9 @@ fn build_center(data: &StatusBarData<'_>, colors: &StatusBarColors) -> Option<(S
         Some(UpdateProgressState::CompletedRestartRequired { .. }) => {
             ("Updated! Restart required".to_owned(), true)
         }
-        Some(UpdateProgressState::Failed { .. }) => ("Update failed".to_owned(), false),
+        Some(UpdateProgressState::Failed { reason }) => {
+            return Some((Span::new("Update failed", colors.text).with_tooltip(reason), false));
+        }
         None => match data.update_available {
             Some(version) => (format!("\u{2191} Update to v{version}"), true),
             None => return None,
@@ -1389,16 +1393,20 @@ fn span_element(
     let Some(tooltip) = span.tooltip.clone() else { return element.into_any_element() };
     element
         .id(("status-span", id))
-        .tooltip(move |_window, cx| {
-            cx.new(|_| SpanTooltip {
-                text: tooltip.clone(),
-                colors,
-                font_family: font_family.clone(),
-                text_size: metrics.text,
-            })
-            .into()
-        })
+        .tooltip(span_tooltip(tooltip, colors, font_family, metrics.text))
         .into_any_element()
+}
+
+fn span_tooltip(
+    text: String,
+    colors: StatusBarColors,
+    font_family: gpui::SharedString,
+    text_size: f32,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    move |_window, cx| {
+        let (text, font_family) = (text.clone(), font_family.clone());
+        cx.new(|_| SpanTooltip { text, colors, font_family, text_size }).into()
+    }
 }
 
 /// Shared update callback used by pointer and AccessKit activation.
@@ -1428,14 +1436,16 @@ pub struct StatusBarActions<'a> {
 ///
 /// An actionable CTA gets a pointer cursor and an accent hover tint so it reads
 /// as a control, matching the legacy client's hit-tested update rect; a purely
-/// informational label ("Downloading...", "Update failed") stays inert.
+/// informational label ("Downloading...") stays inert, and "Update failed"
+/// tells the reason on hover.
 fn center_cta(
     span: &Span,
     clickable: bool,
-    colors: &StatusBarColors,
+    geometry: &StatusBarGeometry<'_>,
     update_focus: Option<&FocusHandle>,
     on_update: Option<UpdateActionHandler>,
 ) -> gpui::AnyElement {
+    let colors = geometry.colors;
     let base = div()
         .flex()
         .items_center()
@@ -1469,7 +1479,18 @@ fn center_cta(
                 .on_click(move |_, window, cx| action(window, cx))
                 .into_any_element()
         }
-        _ => base.into_any_element(),
+        _ => match span.tooltip.clone() {
+            Some(reason) => base
+                .id("status-bar-update-state")
+                .tooltip(span_tooltip(
+                    reason,
+                    colors,
+                    geometry.font_family.to_owned().into(),
+                    geometry.metrics.text,
+                ))
+                .into_any_element(),
+            None => base.into_any_element(),
+        },
     }
 }
 
@@ -1493,7 +1514,7 @@ pub fn render(
     let center = model
         .center
         .as_ref()
-        .map(|span| center_cta(span, model.center_clickable, &colors, update_focus, on_update));
+        .map(|span| center_cta(span, model.center_clickable, geometry, update_focus, on_update));
     div()
         .id("terminal-status-bar")
         .role(Role::Status)
@@ -2081,6 +2102,14 @@ mod tests {
         let (restart_span, restart_clickable) = build_center(&d, &colors).unwrap();
         assert_eq!(restart_span.text, "Updated! Restart required");
         assert!(restart_clickable);
+
+        // The label is short, so the reason is on hover and in the spoken label.
+        let failed = UpdateProgressState::Failed { reason: "still running".to_owned() };
+        d.update_progress = Some(&failed);
+        let (failed_span, failed_clickable) = build_center(&d, &colors).unwrap();
+        assert_eq!(failed_span.tooltip.as_deref(), Some("still running"));
+        assert!(!failed_clickable);
+        assert!(accessibility_label(&d).contains("Update failed: still running"));
     }
 
     // @lat: [[test#GPUI Status Bar#Sparklines pad short history to fixed width]]

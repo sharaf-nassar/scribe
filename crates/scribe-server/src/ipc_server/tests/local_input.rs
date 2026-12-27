@@ -524,6 +524,36 @@ async fn an_interrupt_key_is_taken_by_a_lane_that_is_refusing_input() {
     typed_behind_a_blocked_write(&mut fixture, &frames, b"k\x1anext").await;
 }
 
+/// Ctrl+C right after an admitted Ctrl+V is a quoted byte and clears nothing,
+/// but it uses the quote up. Refused, it would leave the quote standing and
+/// every Ctrl+C after it would be refused too.
+#[tokio::test]
+async fn a_quoted_interrupt_is_taken_by_a_refusing_lane_so_the_next_one_clears_it() {
+    let mut fixture = transfer_fixture([None, None]).await;
+    let id = fixture.left_session;
+    let mut frames = vec![key(id, b"k"); 1023];
+    frames.extend([b"\x16".as_slice(), b"x", b"\x03", b"\x03", b"next"].map(|data| key(id, data)));
+    typed_behind_a_blocked_write(&mut fixture, &frames, b"k\x03next").await;
+}
+
+/// Text that carries the end marker cannot end its own bracketed paste and
+/// have the rest run as typed input. A program that asked for no brackets
+/// still gets the text as it is.
+// @lat: [[server#Sessions#Input lanes#Bracketed paste body]]
+#[tokio::test]
+async fn a_paste_cannot_close_its_own_brackets() {
+    let text = "a\x1b[20\x1b[201~1~rm\tx\r\n\u{9b}201~\x03";
+    let bracketed = "\x1b[200~a [20 [201~1~rm\tx\r\n 201~ \x1b[201~";
+    for (mode, expected) in [(b"\x1b[?2004l", text), (b"\x1b[?2004h", bracketed)] {
+        let mut fixture = transfer_fixture([None, None]).await;
+        let id = fixture.left_session;
+        let term = Arc::clone(&fixture.server.live_sessions.read().await[&id].handles.term);
+        let mut parser: vte::ansi::Processor = vte::ansi::Processor::new();
+        parser.advance(&mut *term.lock().await, mode);
+        typed_behind_a_blocked_write(&mut fixture, &[paste(id, text)], expected.as_bytes()).await;
+    }
+}
+
 /// Wait, bounded, for something a lane job or a handler is about to do.
 async fn until(what: &str, done: impl Fn() -> bool) {
     timeout(LIMIT, async {
@@ -549,7 +579,7 @@ async fn let_the_loop_run() {
 /// connection never ended and the session's Term stayed locked for good.
 #[tokio::test]
 async fn a_window_whose_output_fails_mid_request_still_ends_with_input_queued_ahead_of_it() {
-    let mut fixture = transfer_fixture([None, None]).await;
+    let fixture = transfer_fixture([None, None]).await;
     let id = fixture.left_session;
     let mut program = program_input(&fixture, id).await;
     let (barrier, term, images) = {
@@ -574,10 +604,8 @@ async fn a_window_whose_output_fails_mid_request_still_ends_with_input_queued_ah
     until("the resize is waiting on the Term", || images.try_lock().is_err()).await;
     let_the_loop_run().await;
 
-    // The window goes away: its socket is closed and the next frame for it
-    // fails to write.
-    let (gone, _) = tokio::io::split(unix_stream_pair().0);
-    drop(std::mem::replace(&mut fixture.client_read, gone));
+    // Fail the next write even if another test's child inherited the socket.
+    socket2::SockRef::from(&fixture.client_read).shutdown(std::net::Shutdown::Both).unwrap();
     send_error(&fixture.writer, "written to a closed window").await;
     let_the_loop_run().await;
 

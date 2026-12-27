@@ -331,6 +331,12 @@ impl ShareChrome {
         self.prompt = requests.first().map(ControlRequestPrompt::for_session);
     }
 
+    /// The connection the phones' requests came over has ended. The next
+    /// one's inventory names those still pending, under its own ids.
+    pub fn drop_prompt(&mut self) {
+        self.prompt = None;
+    }
+
     /// Whether a phone controls `session`, so this machine's typing there is
     /// refused.
     #[must_use]

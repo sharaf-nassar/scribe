@@ -63,70 +63,57 @@ fi
 # through the same crash-safe path.
 PYTHON_PRELUDE=$(cat << 'PRELUDE_EOF'
 import os
+from pathlib import Path
 import stat
 import tempfile
 
 
-def atomic_write_text(path, text):
-    """Replace path's contents via a same-directory temp file and os.replace.
-
-    A crash between the write and the rename leaves the previous file
-    untouched, so an interrupted install can never truncate a config.
-    """
-    path = os.fspath(path)
-    directory = os.path.dirname(path) or "."
-    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".scribe-tmp-")
-    try:
-        with os.fdopen(fd, "w") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            mode = stat.S_IMODE(os.stat(path).st_mode)
-        except FileNotFoundError:
-            umask = os.umask(0)
-            os.umask(umask)
-            mode = 0o666 & ~umask
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-    try:
-        dir_fd = os.open(directory, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
-
-
 def read_text(path):
-    """Return the file's contents, or None when it does not exist."""
-    path = os.fspath(path)
     if not os.path.isfile(path):
         return None
-    with open(path) as handle:
+    with open(path, newline="") as handle:
         return handle.read()
 
 
-def write_text_if_changed(path, text, current):
-    """Write text atomically unless it already matches `current`.
-
-    Callers pass the contents they read once at the start of the run, so
-    an install that changes nothing skips the write entirely and leaves
-    the file's mtime and inode alone.
-    """
-    if current == text:
-        return False
-    atomic_write_text(path, text)
-    return True
+def write_text_if_changed(*updates):
+    """Stage all changed files before publishing any, in the given order."""
+    staged = {}
+    try:
+        for path, text, current in updates:
+            if current and "\r\n" in current:
+                text = text.replace("\n", "\r\n")
+            if current == text:
+                continue
+            if current is None and os.path.lexists(path):
+                raise SystemExit(f"Left {path} untouched: not a regular file ({os.path.realpath(path)})")
+            target = Path(path).resolve(strict=current is not None)
+            fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".scribe-tmp-")
+            staged[path] = (tmp, target)
+            with os.fdopen(fd, "w") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                mode = stat.S_IMODE(target.stat().st_mode)
+            except FileNotFoundError:
+                umask = os.umask(0)
+                os.umask(umask)
+                mode = 0o666 & ~umask
+            os.chmod(tmp, mode)
+        for tmp, target in staged.values():
+            os.replace(tmp, target)
+            try:
+                dir_fd = os.open(target.parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+    finally:
+        for tmp, _ in staged.values():
+            Path(tmp).unlink(missing_ok=True)
+    return set(staged)
 PRELUDE_EOF
 )
 
@@ -170,8 +157,9 @@ def find_scribe_install_prefix():
 
 
 install_prefix = find_scribe_install_prefix()
-adapter = os.path.join(install_prefix, "ai-hook-claude.sh")
-statusline = os.path.join(install_prefix, "ai-hook-statusline.sh")
+adapter_path = os.path.join(install_prefix, "ai-hook-claude.sh")
+adapter = shlex.quote(adapter_path)
+statusline = shlex.quote(os.path.join(install_prefix, "ai-hook-statusline.sh"))
 
 # Each tuple: (event, matcher_or_None, list-of-hook-command-dicts).
 SCRIBE_HOOKS = [
@@ -197,7 +185,9 @@ SCRIBE_HOOKS = [
         {"type": "command", "command": f"{adapter} session_end"},
     ]),
 ]
-SCRIBE_COMMANDS = {h["command"] for _, _, hooks in SCRIBE_HOOKS for h in hooks}
+LEGACY_COMMANDS = {
+    h["command"].replace(adapter, adapter_path, 1) for _, _, hooks in SCRIBE_HOOKS for h in hooks
+}
 
 
 def is_scribe_hook(hook):
@@ -207,7 +197,7 @@ def is_scribe_hook(hook):
     if hook.get("type", "command") != "command":
         return False
     # Claude's managed command historically used an unquoted bundle path.
-    if cmd in SCRIBE_COMMANDS:
+    if cmd in LEGACY_COMMANDS:
         return True
     if "ClaudeState=" in cmd and "/dev/tty" in cmd:
         return True
@@ -254,25 +244,22 @@ for event, scribe_entries in scribe_by_event.items():
 settings["hooks"] = hooks
 
 # ── statusLine ───────────────────────────────────────────────────────
-# Remove any Scribe-owned statusLine before re-inserting so a path move
-# (e.g. switching from scribe-claude-statusline.sh to ai-hook-statusline.sh)
-# updates cleanly.
-existing_sl = settings.get("statusLine")
-if isinstance(existing_sl, dict):
-    cmd = existing_sl.get("command", "")
-    if cmd.endswith("scribe-claude-statusline.sh") or cmd.endswith("ai-hook-statusline.sh"):
-        settings.pop("statusLine", None)
+def is_scribe_statusline(command):
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        argv = []
+    # An old, unquoted bundle path with spaces cannot be split into argv.
+    path = argv[0] if len(argv) == 1 else command
+    return os.path.isabs(path) and os.path.basename(path) in (
+        "scribe-claude-statusline.sh", "ai-hook-statusline.sh",
+    )
+
 
 existing_sl = settings.get("statusLine")
 if existing_sl is None:
-    settings["statusLine"] = {
-        "type": "command",
-        "command": statusline,
-        "padding": 0,
-    }
-elif isinstance(existing_sl, dict) and existing_sl.get("command", "").endswith(
-    ("scribe-claude-statusline.sh", "ai-hook-statusline.sh")
-):
+    settings["statusLine"] = {"type": "command", "command": statusline, "padding": 0}
+elif isinstance(existing_sl, dict) and is_scribe_statusline(existing_sl.get("command", "")):
     existing_sl["command"] = statusline
     existing_sl.setdefault("type", "command")
     existing_sl.setdefault("padding", 0)
@@ -285,7 +272,7 @@ else:
     )
 
 settings_text = json.dumps(settings, indent=2) + "\n"
-if write_text_if_changed(settings_path, settings_text, original_settings_text):
+if write_text_if_changed((settings_path, settings_text, original_settings_text)):
     print(f"  Updated {settings_path}")
 else:
     print(f"  {settings_path} already up to date")
@@ -399,7 +386,7 @@ if current is not None and SKILL_MARKER not in current:
     sys.exit(0)
 
 os.makedirs(os.path.dirname(skill_path), exist_ok=True)
-if write_text_if_changed(skill_path, skill_text, current):
+if write_text_if_changed((skill_path, skill_text, current)):
     print(f"  Updated {skill_path}")
 else:
     print(f"  {skill_path} already up to date")

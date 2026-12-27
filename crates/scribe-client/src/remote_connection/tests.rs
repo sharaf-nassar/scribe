@@ -350,6 +350,58 @@ async fn retry_of_an_unacknowledged_first_shell_uses_the_new_inventory() {
     .expect("the retry did not launch a shell");
 }
 
+/// The watchdog had not yet called the link up, but the host had asked. Then
+/// the link drops, or the user cancels the retry.
+// @lat: [[client#GPUI Dialogs#Prompts end with their connection]]
+#[tokio::test(start_paused = true)]
+async fn a_link_lost_before_its_first_probe_reply_takes_its_prompts_with_it() {
+    assert!(matches!(end_after_a_prompt(false).await, Err(Failure::Transport(_))));
+    assert!(matches!(end_after_a_prompt(true).await, Err(Failure::Cancelled)));
+}
+
+/// Run one attempt that is asked for the clipboard and then ends.
+async fn end_after_a_prompt(is_cancelled: bool) -> Result<LinkEnd, Failure> {
+    let mut backend = suspend_test_backend();
+    let target = Arc::new(target());
+    let window = backend.ipc.window_claim().unwrap();
+    backend.ipc.shared.remote_target = Some(Arc::clone(&target));
+    let clipboard = Arc::clone(&backend.ipc.shared.clipboard);
+    let (client, mut server) = duplex(65536);
+    let stream = Mutex::new(Some(client));
+    let dial = async |_: &Shared, _: &RemoteTarget| Ok(stream.lock().unwrap().take().unwrap());
+    let prompt = ServerMessage::ClipboardPromptRequest {
+        session_id: scribe_common::ids::SessionId::new(),
+        request_id: scribe_common::protocol::PromptId(1),
+        op: scribe_common::protocol::ClipboardOp::Read,
+        selection: scribe_common::protocol::ClipboardSelection::Clipboard,
+        preview: None,
+    };
+    let host = async {
+        welcome(&mut server, window, false).await;
+        write_message(&mut server, &prompt).await.unwrap();
+        if !is_cancelled {
+            drop(server);
+            return None;
+        }
+        // Cancel once the prompt is parked, with the link still open.
+        let mut asked = None;
+        while asked.is_none() {
+            tokio::task::yield_now().await;
+            asked = clipboard.lock().unwrap().take_prompt();
+        }
+        clipboard.lock().unwrap().park_prompt(asked.unwrap());
+        target.recovery.respond(PickerKey::Escape);
+        Some(server)
+    };
+    let number = u32::from(is_cancelled);
+    let run = attempt(&mut backend.ipc, &target, number, false, &dial);
+    let (result, _open_link) = tokio::join!(run, host);
+    assert!(!crate::connection_ended(&backend.ipc), "the link was never called up");
+    let left = clipboard.lock().unwrap().take_prompt();
+    assert!(left.is_none(), "a prompt outlived its link");
+    result
+}
+
 async fn stale_owner_released(server: &mut DuplexStream, window: WindowId) {
     welcome(server, window, false).await;
     write_message(server, &taken_over()).await.unwrap();
@@ -383,10 +435,11 @@ async fn a_dropped_stream_rejoins_the_assigned_window_and_a_sever_stops_retries(
         while !shared.connected.load(Ordering::Acquire) {
             shared.generation.wake.notified().await;
         }
-        shared.clipboard.lock().unwrap().push_job(crate::BridgeJob::Write {
+        let queued = crate::BridgeJob::Write {
             selection: scribe_common::protocol::ClipboardSelection::Clipboard,
             payload: "old".into(),
-        });
+        };
+        shared.clipboard.lock().unwrap().push_job(queued);
         // The host sent an action the foreground had not run when the link
         // died. The host fails it to its caller on teardown, so it must not
         // run after the redial.

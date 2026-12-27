@@ -225,6 +225,7 @@ fn set_primary_writes_verbatim_when_cleanup_disabled_and_skips_empty() {
 /// A prompt request with the given id, standing in for one the server parked.
 fn prompt(id: u64) -> ClipboardPrompt {
     ClipboardPrompt {
+        session_id: SessionId::new(),
         request_id: PromptId(id),
         op: scribe_common::protocol::ClipboardOp::Write,
         selection: ClipboardSelection::Clipboard,
@@ -246,8 +247,9 @@ fn bridge_starts_ungated_and_adopts_the_welcome_bit() {
 fn parked_prompt_is_taken_exactly_once() {
     let mut bridge = ClipboardBridge::default();
     assert_eq!(bridge.take_prompt(), None);
-    bridge.park_prompt(prompt(7));
-    assert_eq!(bridge.take_prompt(), Some(prompt(7)));
+    let parked = prompt(7);
+    bridge.park_prompt(parked.clone());
+    assert_eq!(bridge.take_prompt(), Some(parked));
     assert_eq!(bridge.take_prompt(), None);
 }
 
@@ -255,14 +257,11 @@ fn parked_prompt_is_taken_exactly_once() {
 #[test]
 fn bridge_jobs_drain_in_arrival_order() {
     let mut bridge = ClipboardBridge::default();
-    assert!(!bridge.push_job(BridgeJob::Write {
-        selection: ClipboardSelection::Clipboard,
-        payload: "first".to_owned(),
-    }));
-    assert!(!bridge.push_job(BridgeJob::Read {
-        request_id: PromptId(1),
-        selection: ClipboardSelection::Primary,
-    }));
+    let write =
+        BridgeJob::Write { selection: ClipboardSelection::Clipboard, payload: "first".to_owned() };
+    bridge.push_job(write);
+    let read = BridgeJob::Read { request_id: PromptId(1), selection: ClipboardSelection::Primary };
+    bridge.push_job(read);
     let drained = bridge.drain_jobs();
     assert_eq!(drained.len(), 2);
     assert!(matches!(drained[0], BridgeJob::Write { .. }));
@@ -272,27 +271,26 @@ fn bridge_jobs_drain_in_arrival_order() {
 
 // @lat: [[test#GPUI OSC 52 Clipboard Bridge#Bridge queue is bounded]]
 #[test]
-fn bridge_queue_drops_the_oldest_job_when_full() {
+fn bridge_queue_refuses_the_oldest_read_in_its_turn_when_full() {
     let mut bridge = ClipboardBridge::default();
-    for index in 0..MAX_PENDING_BRIDGE_JOBS {
-        assert!(!bridge.push_job(BridgeJob::Read {
-            request_id: PromptId(index as u64),
-            selection: ClipboardSelection::Clipboard,
-        }));
-    }
-    assert!(bridge.push_job(BridgeJob::Read {
-        request_id: PromptId(999),
+    let read =
+        |id| BridgeJob::Read { request_id: PromptId(id), selection: ClipboardSelection::Clipboard };
+    let write = || BridgeJob::Write {
         selection: ClipboardSelection::Clipboard,
-    }));
+        payload: "copied".to_owned(),
+    };
+    // The foreground is still performing an earlier read.
+    bridge.push_job(read(1));
+    assert_eq!(bridge.drain_jobs(), [read(1)]);
+    bridge.push_job(write());
+    bridge.push_job(read(2));
+    for _ in 0..MAX_PENDING_BRIDGE_JOBS {
+        bridge.push_job(write());
+    }
     let drained = bridge.drain_jobs();
-    assert_eq!(drained.len(), MAX_PENDING_BRIDGE_JOBS);
-    // The oldest went, the newest stayed.
-    assert_eq!(
-        drained[0],
-        BridgeJob::Read { request_id: PromptId(1), selection: ClipboardSelection::Clipboard }
-    );
-    assert_eq!(
-        drained[MAX_PENDING_BRIDGE_JOBS - 1],
-        BridgeJob::Read { request_id: PromptId(999), selection: ClipboardSelection::Clipboard }
-    );
+    // The write went, and the read is refused ahead of everything newer, so its
+    // reply cannot overtake the one still being read.
+    assert_eq!(drained.len(), MAX_PENDING_BRIDGE_JOBS + 1);
+    assert_eq!(drained[0], BridgeJob::RefusedRead { request_id: PromptId(2) });
+    assert!(drained[1..].iter().all(|job| *job == write()));
 }

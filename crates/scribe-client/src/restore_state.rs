@@ -77,6 +77,11 @@ pub const SET_ASIDE_RETENTION: Duration = Duration::from_hours(24 * 30);
 /// env-envelope sweep reads it as a live snapshot.
 const SET_ASIDE_SUFFIX: &str = ".unreadable";
 
+/// Suffix of the empty file beside a snapshot whose index entry could not be
+/// written because another process held the index; see
+/// [`RestoreStore::take_unindexed`].
+const UNINDEXED_SUFFIX: &str = ".unindexed";
+
 /// Why [`RestoreStore::load_window`] produced no snapshot.
 ///
 /// The cases are kept apart because only the first one means there is nothing
@@ -368,7 +373,7 @@ impl RestoreStore {
     ) -> Result<RestoreIndexLock, crate::window_state::StateError> {
         let path = self.lock_path()?;
         self.ensure_restore_parent(&path)?;
-        let file = open_private_lock_file(&path)?;
+        let file = open_private_file(&path)?;
         let started = Instant::now();
         loop {
             match file.try_lock() {
@@ -467,21 +472,62 @@ impl RestoreStore {
     /// # Errors
     /// Returns [`StateError`](crate::window_state::StateError) when the index
     /// cannot be persisted, and its `LockBusy` when another window still held
-    /// the index after `wait`, in which case nothing was written.
+    /// the index after `wait`. The entry is then left for the next claim to
+    /// add, so a caller that never gets to try again has not lost it.
     pub fn upsert_index(
+        &self,
+        window_id: WindowId,
+        wait: IndexWait,
+    ) -> Result<(), crate::window_state::StateError> {
+        let result = self.try_upsert_index(window_id, wait);
+        if matches!(result, Err(crate::window_state::StateError::LockBusy))
+            && let Some(marker) = self.unindexed_path(window_id)
+            && let Err(error) = open_private_file(&marker)
+        {
+            tracing::warn!(%window_id, %error, "could not mark a snapshot as missing from the index");
+        }
+        result
+    }
+
+    fn try_upsert_index(
         &self,
         window_id: WindowId,
         wait: IndexWait,
     ) -> Result<(), crate::window_state::StateError> {
         let lock = self.acquire_index_lock(wait)?;
         let mut index = self.read_index_for_update()?;
-        if !index.windows.contains(&window_id) {
-            index.windows.push(window_id);
-        }
-        // A fresh snapshot supersedes any earlier claim of the same window.
-        remove_claim(&mut index, window_id);
+        add_entry(&mut index, window_id);
         index.updated_at_ms = unix_time_ms();
         self.save_index(&index, &lock)
+    }
+
+    fn unindexed_path(&self, window_id: WindowId) -> Option<PathBuf> {
+        let mut path = self.window_path(window_id)?.into_os_string();
+        path.push(UNINDEXED_SUFFIX);
+        Some(path.into())
+    }
+
+    /// Add the windows whose own index write found the index busy, and return
+    /// their markers for the caller to delete once the index is saved.
+    ///
+    /// Only a marked snapshot is added. An unmarked one that the index does not
+    /// name belongs to a window that was closed. Closing a window deletes its
+    /// marker with its snapshot ([`Self::remove_window`]).
+    fn take_unindexed(&self, index: &mut RestoreIndex) -> Vec<PathBuf> {
+        let Some(root) = self.root.as_ref() else { return Vec::new() };
+        let Ok(entries) = std::fs::read_dir(root.join("windows")) else { return Vec::new() };
+        let marked = entries.flatten().filter_map(|entry| {
+            let name = entry.file_name();
+            let id = name.to_str()?.strip_suffix(UNINDEXED_SUFFIX)?.strip_suffix(".toml")?;
+            Some((id.parse::<WindowId>().ok()?, entry.path()))
+        });
+        marked
+            .map(|(window_id, marker)| {
+                tracing::info!(%window_id, "adding a window its own save could not index");
+                add_entry(index, window_id);
+                marker
+            })
+            .collect()
     }
 
     /// Remove a window entry from the restore index.
@@ -538,12 +584,13 @@ impl RestoreStore {
 
     /// Remove a window's persisted logical state.
     pub fn remove_window(&self, window_id: WindowId) {
-        let Some(path) = self.window_path(window_id) else { return };
-        let result = std::fs::remove_file(path);
-        if let Err(error) = result
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(%window_id, error = %error, "failed to remove restore window state");
+        for path in [self.window_path(window_id), self.unindexed_path(window_id)] {
+            if let Some(path) = path
+                && let Err(error) = std::fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%window_id, %error, "failed to remove restore window state");
+            }
         }
     }
 
@@ -561,6 +608,7 @@ impl RestoreStore {
     pub fn claim_first_window(&self) -> Option<(WindowRestoreState, usize)> {
         let lock = self.acquire_index_lock(IndexWait::Patient).ok()?;
         let mut index = self.read_index_for_update().ok()?;
+        let markers = self.take_unindexed(&mut index);
         reclaim_stale_claims(&mut index, unix_time_ms());
         self.expire_set_aside_windows(SystemTime::now());
         let mut claimed: Option<WindowRestoreState> = None;
@@ -601,9 +649,11 @@ impl RestoreStore {
 
         index.windows = retained;
         index.updated_at_ms = unix_time_ms();
-        // Another client took the lock over, so it may claim the same window.
-        if let Err(crate::window_state::StateError::LockBusy) = self.save_index(&index, &lock) {
-            return None;
+        match self.save_index(&index, &lock) {
+            Ok(()) => markers.iter().for_each(|marker| drop(std::fs::remove_file(marker))),
+            // Another client took the lock over, so it may claim the same window.
+            Err(crate::window_state::StateError::LockBusy) => return None,
+            Err(error) => tracing::warn!(%error, "failed to save the restore index after a claim"),
         }
 
         claimed.map(|state| (state, claimable))
@@ -738,6 +788,15 @@ fn parse_window(content: &str) -> Result<WindowRestoreState, WindowLoadError> {
     }
 }
 
+/// Make `window_id` claimable. Its fresh snapshot supersedes any earlier claim
+/// of the same window.
+fn add_entry(index: &mut RestoreIndex, window_id: WindowId) {
+    if !index.windows.contains(&window_id) {
+        index.windows.push(window_id);
+    }
+    remove_claim(index, window_id);
+}
+
 /// Drop `window_id`'s claim, keeping the timestamp vec aligned.
 fn remove_claim(index: &mut RestoreIndex, window_id: WindowId) {
     normalize_claim_stamps(index, unix_time_ms());
@@ -807,8 +866,9 @@ fn set_private_dir_permissions(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Open the index lock file, creating it private if this is its first use.
-fn open_private_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+/// Open a file that carries no content, creating it private on first use: the
+/// index lock, or a marker.
+fn open_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);
     options.mode(PRIVATE_FILE_MODE).custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
@@ -1295,6 +1355,42 @@ mod tests {
         assert!(store.load_window(old).is_ok(), "leftover snapshot must not resurrect the window");
     }
 
+    // @lat: [[client#GPUI Client Spike#Cold Restart Restore#A window the index never took is claimed once]]
+    #[test]
+    fn a_window_the_busy_index_never_took_is_claimed_once_unless_it_was_closed() {
+        let dir = scratch_root();
+        let store = store_at(&dir);
+        let [indexed, quit, closed] = std::array::from_fn(|_| WindowId::new());
+        store.save_window(&leaf_snapshot(indexed, WorkspaceId::new())).expect("save indexed");
+        store.upsert_index(indexed, IndexWait::Patient).expect("index the first window");
+
+        // Two new windows flush for the last time while another process is
+        // inside its index write, which it then finishes after they are gone.
+        let holder = store.acquire_index_lock(IndexWait::Brief).expect("the lock is free");
+        let stalled = store.read_index_for_update().expect("read index");
+        for id in [quit, closed] {
+            store.save_window(&leaf_snapshot(id, WorkspaceId::new())).expect("save new window");
+            assert!(matches!(
+                store.upsert_index(id, IndexWait::Brief),
+                Err(crate::window_state::StateError::LockBusy)
+            ));
+        }
+        store.save_index(&stalled, &holder).expect("the stalled write lands last");
+        drop(holder);
+        store.remove_from_index(closed, IndexWait::Patient).expect("close a window");
+        store.remove_window(closed);
+
+        let claims: Vec<_> = std::iter::from_fn(|| store.claim_first_window())
+            .map(|(state, remaining)| (state.window_id, remaining))
+            .collect();
+        assert_eq!(claims, [(indexed, 1), (quit, 0)]);
+
+        // Indexed by the claim, the window is closed like any other.
+        store.upsert_index(quit, IndexWait::Patient).expect("a fresh snapshot");
+        store.remove_from_index(quit, IndexWait::Patient).expect("close it");
+        assert!(store.claim_first_window().is_none(), "a closed window came back");
+    }
+
     // @lat: [[client#GPUI Client Spike#Cold Restart Restore#The index lock is bounded and never abandoned]]
     #[test]
     fn abandoned_bootstrap_locks_are_reclaimed() {
@@ -1302,7 +1398,7 @@ mod tests {
         let store = RestoreStore { root: Some(root.clone()) };
         let bootstrap = root.join("bootstrap.lock");
         let path = store.lock_path().expect("lock path");
-        let file = open_private_lock_file(&path).expect("create index lock");
+        let file = open_private_file(&path).expect("create index lock");
         std::fs::hard_link(&path, &bootstrap).expect("new client killed before unlink");
         drop(store.acquire_index_lock(IndexWait::Brief).expect("reuse our fresh orphan"));
         assert!(!bootstrap.exists());

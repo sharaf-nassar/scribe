@@ -1528,12 +1528,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   Failure dco_decode_failure(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
     return Failure(
       code: dco_decode_failure_code(arr[0]),
       message: dco_decode_String(arr[1]),
       fingerprint: dco_decode_opt_String(arr[2]),
+      inputUncertain: dco_decode_bool(arr[3]),
     );
   }
 
@@ -2307,10 +2308,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_code = sse_decode_failure_code(deserializer);
     var var_message = sse_decode_String(deserializer);
     var var_fingerprint = sse_decode_opt_String(deserializer);
+    var var_inputUncertain = sse_decode_bool(deserializer);
     return Failure(
       code: var_code,
       message: var_message,
       fingerprint: var_fingerprint,
+      inputUncertain: var_inputUncertain,
     );
   }
 
@@ -3188,6 +3191,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_failure_code(self.code, serializer);
     sse_encode_String(self.message, serializer);
     sse_encode_opt_String(self.fingerprint, serializer);
+    sse_encode_bool(self.inputUncertain, serializer);
   }
 
   @protected

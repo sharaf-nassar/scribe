@@ -4,6 +4,9 @@ model = "gpt-5"
 web_search = true
 hooks = true
 
+[projects."/home/\U0001F600"]
+trust_level = "trusted"
+
 [tui]
 notifications = true
 

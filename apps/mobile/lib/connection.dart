@@ -42,10 +42,16 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   Future<bool> Function(SavedHost host, String fingerprint)? confirmHost;
 
   ControlState? control;
-  String? get deliveryWarning => _unconfirmedSessions.isEmpty
-      ? null
-      : 'Input to ${_unconfirmedSessions.join(', ')} may not have arrived. '
-            'Check ${_unconfirmedSessions.length == 1 ? 'that session' : 'those sessions'} before sending again.';
+  String? get deliveryWarning {
+    if (_unconfirmedSessions.isEmpty && _interruptedInput.isEmpty) return null;
+    final sessions = {
+      ..._unconfirmedSessions,
+      for (final session in _interruptedInput.values) session.id: session.title,
+    };
+    return 'Input to ${sessions.values.join(', ')} may not have arrived. '
+        'Check ${sessions.length == 1 ? 'that session' : 'those sessions'} before sending again.';
+  }
+
   String? error;
   String status = 'Loading saved computers';
   SavedHost? host;
@@ -135,8 +141,10 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   int get offset => _offset;
 
   // Writes awaiting a reply, including those whose session was left.
-  final _pendingInput = <Object, String>{};
-  final _unconfirmedSessions = <String>{};
+  final _pendingInput = <Object, SessionRow>{};
+  // A close warns provisionally until the bridge says what was sent.
+  final _interruptedInput = <Object, SessionRow>{};
+  final _unconfirmedSessions = <String, String>{};
   // Key strokes waiting for the link, sent strictly in order.
   final _strokes = <Stroke>[];
   bool _draining = false;
@@ -198,7 +206,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _cancelConnection() {
-    _unconfirmedSessions.addAll(_pendingInput.values);
+    _interruptedInput.addAll(_pendingInput);
     _pendingInput.clear();
     _resetInput();
     _generation++;
@@ -906,36 +914,42 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _sendInput(Future<void> Function() send) async {
     final request = Object();
-    _pendingInput[request] = selected?.title ?? 'the previous session';
+    _pendingInput[request] = selected!;
+    bool? inputUncertain;
     try {
       await send();
+      inputUncertain = false;
     } on Failure catch (failure) {
-      final title = _pendingInput.remove(request);
-      if (title != null &&
-          (failure.code == FailureCode.inputUncertain ||
-              failure.code == FailureCode.accessDenied ||
-              linkLost(code: failure.code))) {
-        _set(() => _unconfirmedSessions.add(title));
-      }
+      inputUncertain = failure.inputUncertain;
       rethrow;
     } finally {
-      _pendingInput.remove(request);
+      final pending = _pendingInput.remove(request);
+      if (inputUncertain != null) {
+        final interrupted = _interruptedInput.remove(request);
+        final session = pending ?? interrupted;
+        if (session != null && inputUncertain) {
+          _set(() => _unconfirmedSessions[session.id] = session.title);
+        } else if (interrupted != null && !_disposed) {
+          notifyListeners();
+        }
+      }
     }
   }
 
   void report(String? message) => _set(() => error = message);
 
-  void acknowledgeDelivery() => _set(_unconfirmedSessions.clear);
+  void acknowledgeDelivery() => _set(() {
+    _interruptedInput.clear();
+    _unconfirmedSessions.clear();
+  });
 
   void _operationFailed(Failure failure) {
-    if (failure.code == FailureCode.accessDenied) {
+    if (failure.code == FailureCode.accessDenied ||
+        linkLost(code: failure.code)) {
       _disconnected(failure);
       return;
     }
-    if (failure.code == FailureCode.inputUncertain ||
-        linkLost(code: failure.code)) {
-      _cancelConnection();
-    }
+    if (failure.code == FailureCode.inputUncertain) _cancelConnection();
     _set(() {
       error = failure.code == FailureCode.inputUncertain
           ? null

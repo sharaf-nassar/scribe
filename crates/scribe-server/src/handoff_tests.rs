@@ -1574,6 +1574,51 @@ async fn a_pause_applies_a_synchronized_update_the_reader_was_still_buffering() 
     assert_eq!(rows[0], "frame-part-one-two", "the frame must continue in order: {rows:?}");
 }
 
+/// A synchronized update is held back whole, its title and its queries with
+/// it. Whether a pause or the update's own timeout flushes it, the title must
+/// reach the session and the program its answer, with no further output.
+// @lat: [[server#Server#Handoff#Reader Pause]]
+#[tokio::test]
+async fn a_flushed_synchronized_update_delivers_the_title_and_the_answer_it_held() {
+    use tokio::io::AsyncReadExt as _;
+
+    const FRAME: &[u8] = b"\x1b[?2026h\x1b]2;held title\x07\x1b[c";
+    for at_a_pause in [true, false] {
+        let fx = LiveReaderFixture::start().await;
+        let mut attributes = rustix::termios::tcgetattr(&fx.slave).unwrap();
+        attributes.make_raw();
+        let now = rustix::termios::OptionalActions::Now;
+        rustix::termios::tcsetattr(&fx.slave, now, &attributes).unwrap();
+        let program = fx.slave.try_clone().unwrap();
+        let mut program = scribe_pty::async_fd::AsyncPtyFd::new(program).unwrap();
+        let held = fx.commit().await + FRAME.len() as u64;
+        fx.child_writes(FRAME);
+        fx.wait_until("the frame was consumed", |fx| fx.attach.term_commit.get() >= held).await;
+
+        let limit = std::time::Duration::from_secs(5);
+        let _parked = if at_a_pause {
+            Some(ipc_server::pause_pty_readers_for_handoff(&fx.registry, limit).await)
+        } else {
+            None
+        };
+
+        let title = async || {
+            let (mut sessions, _) = ipc_server::serialize_live_for_handoff(&fx.registry).await;
+            sessions.remove(0).title
+        };
+        let mut tries = 0;
+        while tries < 200 && title().await.is_none() {
+            tries += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(title().await.as_deref(), Some("held title"), "at a pause: {at_a_pause}");
+        let mut answer = [0u8; 32];
+        let answered = tokio::time::timeout(limit, program.read(&mut answer)).await;
+        let read = answered.expect("the query was left unanswered").unwrap();
+        assert!(answer[..read].starts_with(b"\x1b[?"), "{:?}", &answer[..read]);
+    }
+}
+
 // @lat: [[server#Server#Handoff#Reader Pause]]
 #[tokio::test]
 async fn a_second_attempt_right_after_a_failed_one_finds_the_reader_still_at_rest() {

@@ -568,6 +568,32 @@ async fn a_devices_write_denial_survives_an_allowing_host_reload() {
     assert_eq!(laptop.asked().await, Asked::Read);
 }
 
+/// A phone that takes the session while the prompt is on screen voids a grant,
+/// not a refusal: "always deny" is kept for the device as it was given.
+// @lat: [[server#Sessions#Clipboard Gating#Always from a remote controller]]
+#[tokio::test]
+async fn an_always_deny_given_while_a_phone_holds_the_session_is_kept() {
+    let Adopted { fixture, mut program, mut laptop, owner } =
+        adopted(prompt_for_everything()).await;
+    program.write_all(READ).await.unwrap();
+    let Asked::Prompt(request_id) = laptop.asked().await else { panic!("not prompted") };
+    let authority = Arc::clone(
+        &fixture.server.live_sessions.read().await[&fixture.left_session].handles.input_authority,
+    );
+    let phone = crate::session_control::ConnectionId(100);
+    authority.lock().unwrap().claim(phone, "phone".into(), std::time::Instant::now()).unwrap();
+    let decision = ClipboardDecision::AlwaysDeny;
+    laptop.sends(ClientMessage::ClipboardPromptResponse { request_id, decision }).await;
+    expect_empty_clipboard_replies(&mut program, 1).await;
+
+    // The phone lets go, and the host would now read the laptop unasked.
+    authority.lock().unwrap().revoke();
+    detach_client_window(owner.window_id, &fixture.server, &owner.writer, false).await;
+    reload_clipboard_policy(&fixture, allowing()).await;
+    program.write_all(READ).await.unwrap();
+    assert!(laptop.is_left_alone().await, "the clipboard was read after \"always deny\"");
+}
+
 /// The trust store cannot replace a directory with its new document. Even
 /// while the old pin stands, all grants (including burst reuse) must go.
 // @lat: [[server#Sessions#Clipboard Gating#Always from a remote controller]]

@@ -11,6 +11,7 @@ packaging assets committed under `dist/`; `just` drives everything.
 - `constitution.md` is binding — notably: no disruptive runtime action
   without authority (a live `--upgrade`/server restart needs explicit
   approval), worktree preservation, risk-based verification.
+- Commits need no `Signed-off-by` line. Do not add one or ask for one.
 - Task tracking is Beads: `bd ready`, `bd show <id>`, `bd close <id>`;
   `bd prime` when stale. Specs in `specs/`; learnings in `docs/solutions/`.
 - Architecture/protocol/test graph in `lat.md/`; search before coding,

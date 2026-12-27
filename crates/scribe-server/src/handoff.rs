@@ -710,7 +710,8 @@ pub(crate) async fn hand_off_to_peer(peer_fd: OwnedFd, sources: HandoffSources<'
     // Latch the transfer refusal BEFORE the snapshot: a transfer committed
     // after serialization would mutate state the payload no longer carries,
     // so from here until this handoff succeeds (process exit) or fails (the
-    // caller clears the latch) every transfer gets `HandoffInProgress`.
+    // caller clears the latch) every transfer gets `HandoffInProgress`. The
+    // same latch refuses a create that would register after the list is taken.
     sources.workspace_transfers.lock().await.begin_handoff();
 
     // Park the readers next, and only on this path: `serialize_state` is

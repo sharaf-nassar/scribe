@@ -585,10 +585,22 @@ class Failure implements FrbException {
   final String message;
   final String? fingerprint;
 
-  const Failure({required this.code, required this.message, this.fingerprint});
+  /// Input may have reached the session, regardless of what happened to the link.
+  final bool inputUncertain;
+
+  const Failure({
+    required this.code,
+    required this.message,
+    this.fingerprint,
+    this.inputUncertain = false,
+  });
 
   @override
-  int get hashCode => code.hashCode ^ message.hashCode ^ fingerprint.hashCode;
+  int get hashCode =>
+      code.hashCode ^
+      message.hashCode ^
+      fingerprint.hashCode ^
+      inputUncertain.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -597,7 +609,8 @@ class Failure implements FrbException {
           runtimeType == other.runtimeType &&
           code == other.code &&
           message == other.message &&
-          fingerprint == other.fingerprint;
+          fingerprint == other.fingerprint &&
+          inputUncertain == other.inputUncertain;
 }
 
 /// Why a request failed, for the app to decide what to do about it. The
@@ -625,7 +638,7 @@ enum FailureCode {
   invalidText,
   invalidSize,
 
-  /// Input may or may not have reached the session.
+  /// The computer answered that it could not confirm input.
   inputUncertain,
   image,
 

@@ -1,7 +1,7 @@
 //! Beads issue panel state, inline editing, guarded writes, and rendering.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     ops::Range,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -78,6 +78,8 @@ const BD_ISSUE_TYPES: [&str; 12] = [
     "milestone",
 ];
 const WRITE_DEADLINE: Duration = Duration::from_secs(15);
+const UNWRITABLE_MESSAGE: &str = "The issue can’t be edited here anymore, so nothing was saved.";
+const UNREAD_MESSAGE: &str = "Scribe couldn’t reload the issue, so nothing was saved.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PanelSection {
@@ -443,6 +445,10 @@ impl PanelNotice {
 
     fn active(&self) -> bool {
         self.active_at(Instant::now())
+    }
+
+    fn is_about(&self, issue_id: &str) -> bool {
+        self.subject.as_ref().is_some_and(|subject| subject.id == issue_id)
     }
 }
 
@@ -1224,6 +1230,12 @@ pub struct BeadsPanels {
     pending_requests: VecDeque<(WorkspaceId, String)>,
     pending_navigation: HashMap<WorkspaceId, String>,
     pending_writes: VecDeque<PanelWriteIntent>,
+    /// Committed edits in the order they were made, each waiting for the
+    /// issue's earlier write to settle. Their guards stay empty until then.
+    queued_edits: VecDeque<PanelWriteIntent>,
+    /// Issues whose loaded detail is out of date, and when to stop waiting for
+    /// the reread.
+    reread_deadlines: HashMap<(WorkspaceId, String), Instant>,
     in_flight_writes: HashMap<(WorkspaceId, String), PanelWriteIntent>,
     pick_rows: HashMap<WorkspaceId, PanelPickRow>,
     write_deadlines: HashMap<(WorkspaceId, String), Instant>,
@@ -1232,6 +1244,10 @@ pub struct BeadsPanels {
     expanded_comments: HashSet<(WorkspaceId, String, usize)>,
     pending_copy: Option<String>,
     notices: HashMap<WorkspaceId, PanelNotice>,
+    /// Failures another notice took the place of while they were up, oldest
+    /// first. Each is shown again once its workspace's toast is gone, so a
+    /// failure is never lost before anyone could read it.
+    held_failures: VecDeque<(WorkspaceId, PanelNotice)>,
     last_opened: Option<WorkspaceId>,
 }
 
@@ -1239,27 +1255,27 @@ impl BeadsPanels {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.detail_enabled = enabled;
         if !enabled {
-            self.write_enabled = false;
             self.open.clear();
             self.pending_requests.clear();
             self.pending_navigation.clear();
-            self.pending_writes.clear();
             self.in_flight_writes.clear();
-            self.pick_rows.clear();
+            self.reread_deadlines.clear();
             self.write_deadlines.clear();
             self.pending_board_refreshes.clear();
             self.reconcile_on_snapshot.clear();
             self.expanded_comments.clear();
             self.pending_copy = None;
             self.notices.clear();
+            self.held_failures.clear();
             self.last_opened = None;
+            self.set_write_enabled(false);
         }
     }
 
     pub fn set_write_enabled(&mut self, enabled: bool) {
         self.write_enabled = self.detail_enabled && enabled;
         if !self.write_enabled {
-            self.pending_writes.clear();
+            self.fail_unsent(|_| true, UNWRITABLE_MESSAGE);
             self.pick_rows.clear();
         }
     }
@@ -1273,7 +1289,10 @@ impl BeadsPanels {
             return;
         }
         let issue_id = card.id.clone();
-        self.notices.remove(&workspace_id);
+        // A failure stays up: it may have come too late to be seen.
+        if self.notices.get(&workspace_id).is_some_and(|shown| shown.tone != NoticeTone::Error) {
+            self.notices.remove(&workspace_id);
+        }
         self.pick_rows.remove(&workspace_id);
         self.pending_navigation.remove(&workspace_id);
         self.open.insert(workspace_id, BeadsPanel { card, lane, detail: None });
@@ -1282,6 +1301,19 @@ impl BeadsPanels {
     }
 
     pub fn update(
+        &mut self,
+        workspace_id: WorkspaceId,
+        issue_id: &str,
+        detail: Option<Box<BeadsIssueDetail>>,
+    ) {
+        self.reread_deadlines.remove(&(workspace_id, issue_id.to_owned()));
+        let guards = detail.as_deref().and_then(write_guards);
+        self.show_detail(workspace_id, issue_id, detail);
+        // Last, so a lost edit's notice outranks "Issue not found".
+        self.send_queued_edit(workspace_id, issue_id, guards);
+    }
+
+    fn show_detail(
         &mut self,
         workspace_id: WorkspaceId,
         issue_id: &str,
@@ -1324,7 +1356,7 @@ impl BeadsPanels {
     fn close_missing(&mut self, workspace_id: WorkspaceId, issue_id: &str) {
         let Some(panel) = self.open.remove(&workspace_id) else { return };
         self.pick_rows.remove(&workspace_id);
-        self.notices.insert(
+        self.post_notice(
             workspace_id,
             PanelNotice::at(NoticeTone::Info, "Issue not found", Instant::now())
                 .saying("Beads can’t find it anymore, so its panel closed.")
@@ -1372,12 +1404,83 @@ impl BeadsPanels {
         self.pending_requests.remove(index)
     }
 
-    fn queue_edit(&mut self, intent: BeadsEditIntent) -> bool {
-        if self.open.get(&intent.workspace_id).is_none_or(|panel| panel.card.id != intent.issue_id)
-        {
-            return false;
+    /// Send a committed edit, or hold it until its issue can take it. Text the
+    /// user typed is never dropped without a notice.
+    fn queue_edit(&mut self, intent: BeadsEditIntent) {
+        let BeadsEditIntent { workspace_id, issue_id, verb } = intent;
+        let key = (workspace_id, issue_id);
+        let open = self.open.get(&workspace_id);
+        let shown = open.filter(|panel| panel.card.id == key.1);
+        let loaded = shown
+            .and_then(|panel| panel.detail.as_deref())
+            .filter(|_| !self.reread_deadlines.contains_key(&key))
+            .map(write_guards);
+        // A project change closes the panel first, and the same issue id can
+        // name another issue in the next project.
+        let gone = open.is_none();
+        self.queued_edits.push_back(PanelWriteIntent {
+            workspace_id,
+            issue_id: key.1.clone(),
+            verb,
+            guards: BeadsIssueWriteGuards::default(),
+            title: shown.map(|panel| panel.title().to_owned()).unwrap_or_default(),
+        });
+        if gone || !self.write_enabled {
+            self.send_queued_edit(workspace_id, &key.1, None);
+        } else if let Some(guards) = loaded {
+            self.send_queued_edit(workspace_id, &key.1, guards);
+        } else if !self.write_unsettled(workspace_id, &key.1) {
+            self.reread_issue(workspace_id, &key.1);
         }
-        self.queue_write(intent.workspace_id, intent.verb)
+    }
+
+    /// Send the issue's oldest held edit under `guards` from fresh detail, or
+    /// report every held edit as lost when the issue takes no more writes.
+    fn send_queued_edit(
+        &mut self,
+        workspace_id: WorkspaceId,
+        issue_id: &str,
+        guards: Option<BeadsIssueWriteGuards>,
+    ) {
+        if self.write_unsettled(workspace_id, issue_id) {
+            return;
+        }
+        let held = |edit: &PanelWriteIntent| {
+            edit.workspace_id == workspace_id && edit.issue_id == issue_id
+        };
+        let Some(guards) = guards.filter(|_| self.write_enabled) else {
+            self.fail_unsent(held, UNWRITABLE_MESSAGE);
+            return;
+        };
+        let Some(index) = self.queued_edits.iter().position(held) else { return };
+        if let Some(edit) = self.queued_edits.remove(index) {
+            self.pending_writes.push_back(PanelWriteIntent { guards, ..edit });
+        }
+    }
+
+    fn has_queued_edit(&self, workspace_id: WorkspaceId, issue_id: &str) -> bool {
+        self.queued_edits
+            .iter()
+            .any(|edit| edit.workspace_id == workspace_id && edit.issue_id == issue_id)
+    }
+
+    /// Drop the unsent writes `lost` picks and say so for each.
+    fn fail_unsent(&mut self, lost: impl Fn(&PanelWriteIntent) -> bool, message: &str) {
+        let mut failed = Vec::new();
+        for held in [&mut self.pending_writes, &mut self.queued_edits] {
+            let (lost_here, kept) =
+                std::mem::take(held).into_iter().partition::<VecDeque<_>, _>(&lost);
+            *held = kept;
+            failed.extend(lost_here);
+        }
+        for write in failed {
+            self.post_notice(
+                write.workspace_id,
+                PanelNotice::at(NoticeTone::Error, failure_title(&write.verb), Instant::now())
+                    .saying(message)
+                    .about(&write.issue_id, &write.title),
+            );
+        }
     }
 
     pub fn write_status(&mut self, workspace_id: WorkspaceId, status: &str) -> bool {
@@ -1469,17 +1572,15 @@ impl BeadsPanels {
     fn queue_write(&mut self, workspace_id: WorkspaceId, verb: BeadsIssueWrite) -> bool {
         let Some(panel) = self.open.get(&workspace_id) else { return false };
         let Some(detail) = panel.detail.as_deref() else { return false };
-        if !self.write_enabled || detail.status == "closed" {
+        if !self.write_enabled {
             return false;
         }
+        let Some(guards) = write_guards(detail) else { return false };
         let intent = PanelWriteIntent {
             workspace_id,
             issue_id: panel.card.id.clone(),
             verb,
-            guards: BeadsIssueWriteGuards {
-                if_status: Some(detail.status.clone()),
-                if_assignee: Some(detail.assignee.clone().unwrap_or_default()),
-            },
+            guards,
             title: panel.title().to_owned(),
         };
         self.park_write(intent)
@@ -1496,25 +1597,22 @@ impl BeadsPanels {
         let detail = self.open.get(&drag.workspace_id).and_then(|panel| {
             (panel.card.id == drag.source.id).then_some(panel.detail.as_deref()).flatten()
         });
-        if detail.is_some_and(|detail| detail.status == "closed") {
-            return false;
-        }
         let guards = detail.map_or_else(
-            || BeadsIssueWriteGuards {
-                if_status: match drag.source_lane {
-                    BeadsIssueQueue::Ready => Some("open".into()),
-                    BeadsIssueQueue::InProgress => Some("in_progress".into()),
-                    BeadsIssueQueue::Backlog | BeadsIssueQueue::Blocked | BeadsIssueQueue::Done => {
-                        None
-                    }
-                },
-                if_assignee: None,
+            || {
+                Some(BeadsIssueWriteGuards {
+                    if_status: match drag.source_lane {
+                        BeadsIssueQueue::Ready => Some("open".into()),
+                        BeadsIssueQueue::InProgress => Some("in_progress".into()),
+                        BeadsIssueQueue::Backlog
+                        | BeadsIssueQueue::Blocked
+                        | BeadsIssueQueue::Done => None,
+                    },
+                    if_assignee: None,
+                })
             },
-            |detail| BeadsIssueWriteGuards {
-                if_status: Some(detail.status.clone()),
-                if_assignee: Some(detail.assignee.clone().unwrap_or_default()),
-            },
+            write_guards,
         );
+        let Some(guards) = guards else { return false };
         self.park_write(PanelWriteIntent {
             workspace_id: drag.workspace_id,
             issue_id: drag.source.id.clone(),
@@ -1525,17 +1623,23 @@ impl BeadsPanels {
     }
 
     fn park_write(&mut self, intent: PanelWriteIntent) -> bool {
-        let key = (intent.workspace_id, intent.issue_id.clone());
-        if self.reconcile_on_snapshot.contains(&intent.workspace_id)
-            || self.in_flight_writes.contains_key(&key)
-            || self.pending_writes.iter().any(|write| {
-                write.workspace_id == intent.workspace_id && write.issue_id == intent.issue_id
-            })
+        // A held edit came first: a close that overtook it would lose its text.
+        if self.write_unsettled(intent.workspace_id, &intent.issue_id)
+            || self.has_queued_edit(intent.workspace_id, &intent.issue_id)
         {
             return false;
         }
         self.pending_writes.push_back(intent);
         true
+    }
+
+    fn write_unsettled(&self, workspace_id: WorkspaceId, issue_id: &str) -> bool {
+        self.reconcile_on_snapshot.contains(&workspace_id)
+            || self.in_flight_writes.contains_key(&(workspace_id, issue_id.to_owned()))
+            || self
+                .pending_writes
+                .iter()
+                .any(|write| write.workspace_id == workspace_id && write.issue_id == issue_id)
     }
 
     pub fn take_write(&mut self) -> Option<PanelWriteIntent> {
@@ -1568,12 +1672,13 @@ impl BeadsPanels {
         let headline = intent
             .as_ref()
             .map_or("Couldn’t send the change", |intent| failure_title(&intent.verb));
-        self.notices.insert(
+        self.post_notice(
             workspace_id,
             PanelNotice::at(NoticeTone::Error, headline, Instant::now())
                 .saying("Scribe couldn’t reach its server, so nothing was saved.")
                 .about(issue_id, intent.as_ref().map_or("", |intent| intent.title.as_str())),
         );
+        self.reread_for_queued_edit(workspace_id, issue_id);
     }
 
     pub fn classifier_won(
@@ -1583,7 +1688,7 @@ impl BeadsPanels {
         lane: BeadsIssueQueue,
     ) {
         let lane_name = queue_name(lane);
-        self.notices.insert(
+        self.post_notice(
             workspace_id,
             PanelNotice::at(
                 NoticeTone::Info,
@@ -1622,18 +1727,25 @@ impl BeadsPanels {
             BeadsIssueWriteResult::Applied { .. }
                 if matches!(intent.verb, BeadsIssueWrite::CloseIssue) =>
             {
-                self.open.remove(&workspace_id);
+                if self.open.get(&workspace_id).is_some_and(|panel| panel.card.id == issue_id) {
+                    self.open.remove(&workspace_id);
+                }
                 let assignee = intent.guards.if_assignee.clone().unwrap_or_default();
-                self.notices
-                    .insert(workspace_id, PanelNotice::closed_at(issue_id, title, assignee, now));
+                self.post_notice(
+                    workspace_id,
+                    PanelNotice::closed_at(issue_id, title, assignee, now),
+                );
                 self.last_opened = Some(workspace_id);
             }
             BeadsIssueWriteResult::Applied { .. } => {
-                self.notices.remove(&workspace_id);
+                // Only this issue's own toast is settled by its success.
+                if self.notices.get(&workspace_id).is_some_and(|notice| notice.is_about(issue_id)) {
+                    self.notices.remove(&workspace_id);
+                }
                 self.refresh_open_issue(workspace_id, issue_id);
             }
             BeadsIssueWriteResult::PreconditionFailed => {
-                self.notices.insert(
+                self.post_notice(
                     workspace_id,
                     PanelNotice::at(NoticeTone::Warning, "Issue changed elsewhere", now)
                         .saying(
@@ -1646,7 +1758,7 @@ impl BeadsPanels {
             BeadsIssueWriteResult::Failed { reason, timed_out }
                 if timed_out || reason_names_a_timeout(&reason) =>
             {
-                self.notices.insert(
+                self.post_notice(
                     workspace_id,
                     PanelNotice::at(NoticeTone::Warning, TIMEOUT_TITLE, now)
                         .saying(TIMEOUT_MESSAGE)
@@ -1660,7 +1772,7 @@ impl BeadsPanels {
                 tracing::warn!(%workspace_id, issue_id, reason, "Beads issue write failed");
                 let message = reason_sentence(&reason)
                     .unwrap_or_else(|| "Beads reported an error, so nothing was saved.".to_owned());
-                self.notices.insert(
+                self.post_notice(
                     workspace_id,
                     PanelNotice::at(NoticeTone::Error, failure_title(&intent.verb), now)
                         .saying(message)
@@ -1668,6 +1780,7 @@ impl BeadsPanels {
                 );
             }
         }
+        self.reread_for_queued_edit(workspace_id, issue_id);
     }
 
     pub fn expire_writes(&mut self) -> bool {
@@ -1689,7 +1802,7 @@ impl BeadsPanels {
                 .get(&key)
                 .map(|intent| intent.title.clone())
                 .unwrap_or_default();
-            self.notices.insert(
+            self.post_notice(
                 *workspace_id,
                 PanelNotice::at(NoticeTone::Warning, TIMEOUT_TITLE, now)
                     .saying(TIMEOUT_MESSAGE)
@@ -1697,7 +1810,15 @@ impl BeadsPanels {
             );
             self.force_convergence(*workspace_id, issue_id);
         }
-        !expired.is_empty()
+        let unread: Vec<_> =
+            self.reread_deadlines.extract_if(|_, deadline| *deadline <= now).collect();
+        for ((workspace_id, issue_id), _) in &unread {
+            self.fail_unsent(
+                |edit| edit.workspace_id == *workspace_id && edit.issue_id == *issue_id,
+                UNREAD_MESSAGE,
+            );
+        }
+        !expired.is_empty() || !unread.is_empty()
     }
 
     fn force_convergence(&mut self, workspace_id: WorkspaceId, issue_id: &str) {
@@ -1716,6 +1837,21 @@ impl BeadsPanels {
             self.in_flight_writes.keys().map(|(workspace_id, _)| *workspace_id).collect();
         self.reconcile_on_snapshot.extend(workspaces.iter().copied());
         self.pending_board_refreshes.extend(workspaces);
+        // Whatever detail was asked for went with the old connection.
+        let mut unanswered: Vec<_> = self
+            .open
+            .iter()
+            .map(|(workspace_id, panel)| {
+                let shown = self.pending_navigation.get(workspace_id).unwrap_or(&panel.card.id);
+                (*workspace_id, shown.clone())
+            })
+            .collect();
+        unanswered.extend(
+            self.queued_edits.iter().map(|edit| (edit.workspace_id, edit.issue_id.clone())),
+        );
+        for (workspace_id, issue_id) in unanswered {
+            self.reread_issue(workspace_id, &issue_id);
+        }
     }
 
     fn reconcile_snapshot(&mut self, workspace_id: WorkspaceId, reread: bool) -> bool {
@@ -1736,17 +1872,36 @@ impl BeadsPanels {
                 self.refresh_open_issue(workspace_id, &issue_id);
             }
         }
+        // The fence covered the whole workspace, so any issue's edit may wait on it.
+        let held: Vec<_> = self
+            .queued_edits
+            .iter()
+            .filter(|edit| edit.workspace_id == workspace_id)
+            .map(|edit| edit.issue_id.clone())
+            .collect();
+        for issue_id in held {
+            self.reread_issue(workspace_id, &issue_id);
+        }
         true
     }
 
     fn refresh_open_issue(&mut self, workspace_id: WorkspaceId, issue_id: &str) {
-        if self.open.get(&workspace_id).is_some_and(|panel| panel.card.id == issue_id)
-            && !self
-                .pending_requests
-                .iter()
-                .any(|request| request.0 == workspace_id && request.1 == issue_id)
-        {
-            self.pending_requests.push_back((workspace_id, issue_id.to_owned()));
+        if self.open.get(&workspace_id).is_some_and(|panel| panel.card.id == issue_id) {
+            self.reread_issue(workspace_id, issue_id);
+        }
+    }
+
+    fn reread_for_queued_edit(&mut self, workspace_id: WorkspaceId, issue_id: &str) {
+        if self.has_queued_edit(workspace_id, issue_id) {
+            self.reread_issue(workspace_id, issue_id);
+        }
+    }
+
+    fn reread_issue(&mut self, workspace_id: WorkspaceId, issue_id: &str) {
+        let request = (workspace_id, issue_id.to_owned());
+        self.reread_deadlines.insert(request.clone(), Instant::now() + WRITE_DEADLINE);
+        if !self.pending_requests.contains(&request) {
+            self.pending_requests.push_back(request);
         }
     }
 
@@ -1832,16 +1987,21 @@ impl BeadsPanels {
     }
 
     pub fn retain_regions(&mut self, live: &HashSet<WorkspaceId>) {
+        // A failure outlives its region and expires on its own, because
+        // retiring the region is one of the ways an edit gets lost.
+        self.notices.retain(|workspace_id, notice| {
+            live.contains(workspace_id) || notice.tone == NoticeTone::Error
+        });
+        self.fail_unsent(|write| !live.contains(&write.workspace_id), UNWRITABLE_MESSAGE);
         self.open.retain(|workspace_id, _| live.contains(workspace_id));
         self.expanded_comments.retain(|(workspace_id, _, _)| live.contains(workspace_id));
         self.pending_requests.retain(|(workspace_id, _)| live.contains(workspace_id));
-        self.pending_writes.retain(|write| live.contains(&write.workspace_id));
         self.in_flight_writes.retain(|(workspace_id, _), _| live.contains(workspace_id));
         self.pick_rows.retain(|workspace_id, _| live.contains(workspace_id));
         self.write_deadlines.retain(|(workspace_id, _), _| live.contains(workspace_id));
+        self.reread_deadlines.retain(|(workspace_id, _), _| live.contains(workspace_id));
         self.pending_board_refreshes.retain(|workspace_id| live.contains(workspace_id));
         self.reconcile_on_snapshot.retain(|workspace_id| live.contains(workspace_id));
-        self.notices.retain(|workspace_id, _| live.contains(workspace_id));
         self.pending_navigation.retain(|workspace_id, _| live.contains(workspace_id));
         if self.last_opened.is_some_and(|workspace_id| !live.contains(&workspace_id)) {
             self.last_opened = self.open.keys().next().copied();
@@ -1865,6 +2025,17 @@ impl BeadsPanels {
 
     pub fn take_copy(&mut self) -> Option<String> {
         self.pending_copy.take()
+    }
+
+    /// Put `notice` up as the workspace's toast. A failure still up waits for
+    /// it to go instead of being lost.
+    fn post_notice(&mut self, workspace_id: WorkspaceId, notice: PanelNotice) {
+        if let Some(shown) = self.notices.insert(workspace_id, notice)
+            && shown.tone == NoticeTone::Error
+            && shown.active()
+        {
+            self.held_failures.push_back((workspace_id, shown));
+        }
     }
 
     fn notice_at(&self, workspace_id: WorkspaceId, now: Instant) -> Option<&PanelNotice> {
@@ -1894,6 +2065,18 @@ impl BeadsPanels {
             changed |= !live;
             live
         });
+        let held = std::mem::take(&mut self.held_failures);
+        for (workspace_id, mut failure) in held {
+            match self.notices.entry(workspace_id) {
+                Entry::Occupied(_) => self.held_failures.push_back((workspace_id, failure)),
+                Entry::Vacant(slot) => {
+                    failure.expires_at = now + NOTICE_DURATION;
+                    failure.held_since = None;
+                    slot.insert(failure);
+                    changed = true;
+                }
+            }
+        }
         changed
     }
 
@@ -1902,16 +2085,17 @@ impl BeadsPanels {
             self.reconcile_snapshot(workspace_id, false);
             self.pending_navigation.remove(&workspace_id);
             self.pick_rows.remove(&workspace_id);
-            if self.open.remove(&workspace_id).is_none() {
-                return false;
+            let closed = self.open.remove(&workspace_id).is_some();
+            if closed {
+                self.post_notice(
+                    workspace_id,
+                    PanelNotice::at(NoticeTone::Info, "Beads project not found", Instant::now())
+                        .saying("This workspace is no longer inside a Beads project, so the issue panel closed."),
+                );
+                self.last_opened = Some(workspace_id);
             }
-            self.notices.insert(
-                workspace_id,
-                PanelNotice::at(NoticeTone::Info, "Beads project not found", Instant::now())
-                    .saying("This workspace is no longer inside a Beads project, so the issue panel closed."),
-            );
-            self.last_opened = Some(workspace_id);
-            return true;
+            self.fail_unsent(|write| write.workspace_id == workspace_id, UNWRITABLE_MESSAGE);
+            return closed;
         }
         let reconciled = matches!(state, BeadsBoardState::Ready { .. })
             && self.reconcile_snapshot(workspace_id, true);
@@ -1953,6 +2137,14 @@ impl BeadsPanels {
         self.pending_requests.push_back((workspace_id, issue_id.to_owned()));
         true
     }
+}
+
+/// The guards a write to this loaded issue carries, or `None` once it is closed.
+fn write_guards(detail: &BeadsIssueDetail) -> Option<BeadsIssueWriteGuards> {
+    (detail.status != "closed").then(|| BeadsIssueWriteGuards {
+        if_status: Some(detail.status.clone()),
+        if_assignee: Some(detail.assignee.clone().unwrap_or_default()),
+    })
 }
 
 fn card_from_detail(detail: &BeadsIssueDetail) -> BeadsBoardItem {
@@ -4446,11 +4638,11 @@ mod tests {
     #[test]
     fn applied_edit_uses_guards_and_waits_for_persisted_detail() {
         let (workspace, mut panels) = loaded_writable_panels(detail());
-        assert!(panels.queue_edit(BeadsEditIntent {
+        panels.queue_edit(BeadsEditIntent {
             workspace_id: workspace,
             issue_id: "scribe-5wh1.4".into(),
             verb: BeadsIssueWrite::SetTitle { title: "Draft title".into() },
-        }));
+        });
 
         assert_eq!(
             panels.take_write(),
@@ -4481,6 +4673,151 @@ mod tests {
         persisted.title = "Persisted title".into();
         panels.update(workspace, "scribe-5wh1.4", Some(Box::new(persisted)));
         assert_eq!(loaded_detail(&panels, workspace).title, "Persisted title");
+    }
+
+    fn issue_edit(workspace_id: WorkspaceId, verb: BeadsIssueWrite) -> BeadsEditIntent {
+        BeadsEditIntent { workspace_id, issue_id: "scribe-5wh1.4".into(), verb }
+    }
+
+    // @lat: [[test#Test Harness#GPUI Beads Inline Editing#Edits behind an unfinished write wait their turn]]
+    #[test]
+    fn edits_behind_an_unfinished_write_go_out_in_order_with_fresh_guards() {
+        let (workspace, mut panels) = loaded_writable_panels(detail());
+        let comment = BeadsIssueWrite::AddComment { body: "Typed while claiming".into() };
+        let title = BeadsIssueWrite::SetTitle { title: "Typed next".into() };
+        assert!(panels.claim(workspace));
+        assert!(panels.take_write().is_some());
+        panels.queue_edit(issue_edit(workspace, comment.clone()));
+        panels.queue_edit(issue_edit(workspace, title.clone()));
+        // Closing the panel does not take the committed text with it.
+        assert!(panels.dismiss(workspace));
+
+        let mut claimed = detail();
+        claimed.status = "in_progress".into();
+        claimed.assignee = Some("claimer".into());
+        for verb in [comment, title] {
+            assert_eq!(panels.take_write(), None, "the earlier write has not settled");
+            panels.finish_write(
+                workspace,
+                "scribe-5wh1.4",
+                BeadsIssueWriteResult::Applied { generation: 9 },
+            );
+            assert_eq!(panels.take_write(), None, "the loaded guards are stale");
+            assert_eq!(panels.take_request(), Some((workspace, "scribe-5wh1.4".into())));
+            panels.update(workspace, "scribe-5wh1.4", Some(Box::new(claimed.clone())));
+            assert_eq!(
+                panels.take_write().map(|write| (write.verb, write.guards)),
+                Some((
+                    verb,
+                    BeadsIssueWriteGuards {
+                        if_status: Some("in_progress".into()),
+                        if_assignee: Some("claimer".into()),
+                    },
+                ))
+            );
+        }
+    }
+
+    // @lat: [[test#Test Harness#GPUI Beads Inline Editing#A lost edit's notice waits its turn]]
+    #[test]
+    fn a_lost_edits_notice_is_shown_before_anything_replaces_it() {
+        let (workspace, mut panels) = loaded_writable_panels(detail());
+        let comment = BeadsIssueWrite::AddComment { body: "Typed while claiming".into() };
+        let retitle = BeadsIssueWrite::SetTitle { title: "Typed next".into() };
+        assert!(panels.claim(workspace));
+        assert!(panels.take_write().is_some());
+        panels.queue_edit(issue_edit(workspace, comment));
+        panels.queue_edit(issue_edit(workspace, retitle));
+        let applied = || BeadsIssueWriteResult::Applied { generation: 9 };
+        panels.finish_write(workspace, "scribe-5wh1.4", applied());
+
+        // The panel moves on to another issue and claims it.
+        let other = BeadsBoardItem { id: "other-1".into(), title: "Other".into(), ..item() };
+        panels.open(workspace, other, BeadsIssueQueue::Ready);
+        let other_detail = BeadsIssueDetail { id: "other-1".into(), ..detail() };
+        panels.update(workspace, "other-1", Some(Box::new(other_detail)));
+        assert!(panels.claim(workspace));
+        assert!(panels.take_write().is_some());
+
+        // The first issue was closed meanwhile, so both of its edits are lost,
+        // and the other claim lands before any frame showed that.
+        let closed = BeadsIssueDetail { status: "closed".into(), ..detail() };
+        panels.update(workspace, "scribe-5wh1.4", Some(Box::new(closed)));
+        panels.finish_write(workspace, "other-1", applied());
+        let now = Instant::now();
+        let mut shown = Vec::new();
+        for later in 0..2 {
+            let at = now + (NOTICE_DURATION + Duration::from_millis(1)) * later;
+            panels.expire_notices_at(at);
+            let notice = panels.notice_at(workspace, at);
+            assert_eq!(subject_id(notice), Some("scribe-5wh1.4"), "a failure was never shown");
+            shown.extend(copy(notice).map(|(title, _)| title.to_owned()));
+        }
+        assert_eq!(shown, ["Couldn’t save the title", "Couldn’t add the comment"]);
+    }
+
+    // @lat: [[test#Test Harness#GPUI Beads Inline Editing#A lost edit's notice waits its turn]]
+    #[test]
+    fn opening_another_issue_leaves_a_failure_up() {
+        let (workspace, mut panels) = loaded_writable_panels(detail());
+        assert!(panels.claim(workspace));
+        assert!(panels.take_write().is_some());
+        let failed = BeadsIssueWriteResult::Failed { reason: "no".into(), timed_out: false };
+        panels.finish_write(workspace, "scribe-5wh1.4", failed);
+        let other = BeadsBoardItem { id: "other-1".into(), title: "Other".into(), ..item() };
+        panels.open(workspace, other, BeadsIssueQueue::Ready);
+        assert_eq!(subject_id(panels.notice_at(workspace, Instant::now())), Some("scribe-5wh1.4"));
+    }
+
+    // @lat: [[test#Test Harness#GPUI Beads Inline Editing#An edit that cannot be sent says so]]
+    #[test]
+    fn an_edit_that_can_no_longer_be_sent_shows_the_failure_notice() {
+        type Loss<'a> = &'a dyn Fn(WorkspaceId, &mut BeadsPanels);
+        let late = |workspace| {
+            issue_edit(workspace, BeadsIssueWrite::AddComment { body: "Too late".into() })
+        };
+        let settle = |workspace, panels: &mut BeadsPanels| {
+            let applied = BeadsIssueWriteResult::Applied { generation: 9 };
+            panels.finish_write(workspace, "scribe-5wh1.4", applied);
+        };
+        let losses: [Loss<'_>; 5] = [
+            &|workspace, panels| {
+                settle(workspace, panels);
+                let closed = BeadsIssueDetail { status: "closed".into(), ..detail() };
+                panels.update(workspace, "scribe-5wh1.4", Some(Box::new(closed)));
+            },
+            // The tracker never answers the reread.
+            &|workspace, panels| {
+                settle(workspace, panels);
+                assert!(panels.expire_writes_at(Instant::now() + WRITE_DEADLINE));
+            },
+            // Every frame prunes retired regions, and the notice outlives that.
+            &|_, panels| {
+                panels.retain_regions(&HashSet::new());
+                panels.retain_regions(&HashSet::new());
+            },
+            &|_, panels| panels.set_write_enabled(false),
+            // A draft committed by the blur that follows its panel going away.
+            &|workspace, panels| {
+                panels.retain_regions(&HashSet::new());
+                assert!(panels.dismiss_notice(workspace));
+                panels.queue_edit(late(workspace));
+            },
+        ];
+        for lose in losses {
+            let (workspace, mut panels) = loaded_writable_panels(detail());
+            assert!(panels.claim(workspace));
+            assert!(panels.take_write().is_some());
+            panels.queue_edit(late(workspace));
+            lose(workspace, &mut panels);
+
+            assert_eq!(
+                copy(panels.active_notice(workspace)).map(|(title, _)| title),
+                Some("Couldn’t add the comment")
+            );
+            assert_eq!(subject_id(panels.active_notice(workspace)), Some("scribe-5wh1.4"));
+            assert_eq!(panels.take_write(), None);
+        }
     }
 
     // @lat: [[test#Test Harness#GPUI Beads Inline Editing#Text fields map to typed writes]]
@@ -4531,11 +4868,11 @@ mod tests {
     fn failed_edit_retains_persisted_detail_and_shows_the_notice() {
         let now = Instant::now();
         let (workspace, mut panels) = loaded_writable_panels(detail());
-        assert!(panels.queue_edit(BeadsEditIntent {
+        panels.queue_edit(BeadsEditIntent {
             workspace_id: workspace,
             issue_id: "scribe-5wh1.4".into(),
             verb: BeadsIssueWrite::SetDescription { description: "Draft body".into() },
-        }));
+        });
         assert!(panels.take_write().is_some());
 
         panels.finish_write_at(
@@ -4687,11 +5024,11 @@ mod tests {
         );
 
         let (workspace, mut panels) = loaded_writable_panels(detail());
-        assert!(panels.queue_edit(BeadsEditIntent {
+        panels.queue_edit(BeadsEditIntent {
             workspace_id: workspace,
             issue_id: "scribe-5wh1.4".into(),
             verb: EditField::Labels.verb("server,docs".into()),
-        }));
+        });
         assert_eq!(
             panels.take_write().map(|write| (write.verb, write.guards)),
             Some((
@@ -4746,7 +5083,7 @@ mod tests {
         edit.begin(workspace, &loaded.id, EditField::Comment, "");
         edit.replace_all("Authoritative refresh owns this row");
 
-        assert!(panels.queue_edit(edit.finish().expect("changed comment")));
+        panels.queue_edit(edit.finish().expect("changed comment"));
         assert_eq!(
             panels.take_write(),
             Some(PanelWriteIntent {
@@ -4934,6 +5271,24 @@ mod tests {
 
         panels.sync_board(workspace, &snapshot);
         assert_eq!(panels.take_request(), None, "later snapshots do not replay reconciliation");
+    }
+
+    // @lat: [[test#Test Harness#GPUI Beads Inline Editing#A reconnect asks for lost detail again]]
+    #[test]
+    fn a_reconnect_asks_again_for_the_detail_each_open_panel_waits_for() {
+        let workspace = WorkspaceId::new();
+        let mut panels = BeadsPanels::default();
+        panels.set_enabled(true);
+        panels.open(workspace, item(), BeadsIssueQueue::Ready);
+        assert!(panels.take_request().is_some());
+        panels.reconnected();
+        assert_eq!(panels.take_request(), Some((workspace, "scribe-5wh1.4".into())));
+
+        assert!(panels.navigate_to_issue(workspace, "flow-node-2"));
+        assert!(panels.take_request().is_some());
+        panels.reconnected();
+        assert_eq!(panels.take_request(), Some((workspace, "flow-node-2".into())));
+        assert_eq!(panels.take_request(), None);
     }
 
     #[test]
@@ -5171,6 +5526,29 @@ mod tests {
                 },
             ))
         );
+    }
+
+    // @lat: [[test#Test Harness#GPUI Beads Inline Editing#A close leaves another issue's panel open]]
+    #[test]
+    fn an_applied_close_leaves_another_issues_panel_open() {
+        let (workspace, mut panels) = loaded_writable_panels(detail());
+        assert!(panels.close_issue(workspace));
+        assert!(panels.take_write().is_some());
+        let mut other = item();
+        other.id = "scribe-other".into();
+        panels.open(workspace, other, BeadsIssueQueue::Ready);
+
+        panels.finish_write(
+            workspace,
+            "scribe-5wh1.4",
+            BeadsIssueWriteResult::Applied { generation: 7 },
+        );
+
+        assert_eq!(
+            panels.visible(workspace).map(|panel| panel.card.id.as_str()),
+            Some("scribe-other")
+        );
+        assert!(panels.undo_available(workspace), "the closed issue still offers its Undo");
     }
 
     #[test]

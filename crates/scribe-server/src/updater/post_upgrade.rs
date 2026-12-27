@@ -350,7 +350,8 @@ mod tests {
         let dir = RuntimeDir::new("reap");
         let stage = dir.0.join("update-6bcce7cd");
         std::fs::create_dir_all(stage.join("nested")).unwrap();
-        let flags = ["update-defer-cold-restart", "update-restart-required"];
+        let flags =
+            ["update-defer-cold-restart", "update-restart-required", "update-takeover-unconfirmed"];
         for flag in flags {
             std::fs::write(dir.0.join(flag), "").unwrap();
         }
@@ -485,8 +486,9 @@ mod tests {
         assert!(error.to_string().contains("lock handoff publication"));
         assert_eq!(dir.status(), "committed 42\n");
 
-        drop(sender);
-        drop(publication);
+        // Children between fork and exec may still hold both descriptors.
+        sender.shutdown(std::net::Shutdown::Both).unwrap();
+        publication.unlock().unwrap();
         let disconnected =
             crate::handoff::acknowledge_handoff(ours.as_raw_fd(), &late, &path).unwrap_err();
         assert!(disconnected.to_string().contains("old server gave up"));

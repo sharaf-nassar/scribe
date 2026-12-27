@@ -20,6 +20,7 @@
 use std::path::{Path, PathBuf};
 
 use scribe_common::app::current_identity;
+use scribe_common::config::write_atomic;
 #[cfg(any(target_os = "macos", test))]
 use serde_json::Value;
 
@@ -145,7 +146,8 @@ pub fn repair_if_due(
     let written = stamp_path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(stamp_path, current));
+        .map_err(|error| error.to_string())
+        .and_then(|()| write_atomic(stamp_path, current.as_bytes()).map_err(|e| e.to_string()));
     written.map_err(|error| format!("failed to record {}: {error}", stamp_path.display()))?;
     Ok(true)
 }

@@ -340,7 +340,7 @@ async fn an_attach_that_resizes_nothing_does_not_change_the_cells_a_query_is_ans
 fn host_frames(
     fixture: &mut TransferFixture,
 ) -> tokio::sync::mpsc::UnboundedReceiver<ServerMessage> {
-    let (closed, _) = tokio::io::split(unix_stream_pair().0);
+    let (closed, _) = unix_stream_pair();
     let mut read = std::mem::replace(&mut fixture.client_read, closed);
     let (tx, frames) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {

@@ -1,10 +1,7 @@
 //! Recovery belongs to one remote desktop, never to the local upgrade queue.
 
 use std::convert::Infallible;
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Mutex, atomic::Ordering};
 use std::time::{Duration, SystemTime};
 
 use scribe_client::lan_dial::{LanDialError, LanDialErrorKind};
@@ -95,7 +92,6 @@ struct Prompt {
 #[derive(Default)]
 pub struct Recovery {
     prompt: Mutex<Option<Prompt>>,
-    retire_consent: AtomicBool,
 }
 
 impl Recovery {
@@ -121,25 +117,6 @@ impl Recovery {
 
     pub(super) fn view(&self) -> Option<PickerView> {
         self.prompt.lock().ok()?.as_ref().map(|prompt| prompt.overlay.view())
-    }
-
-    pub(super) fn retire(&self, shared: &Shared) {
-        if let Ok(mut bridge) = shared.clipboard.lock() {
-            *bridge = super::ClipboardBridge::default();
-        }
-        if let Ok(mut prompts) = shared.agent_prompt.lock() {
-            *prompts = super::AgentPromptSlot::default();
-        }
-        // The host has already failed these to their callers.
-        if let Ok(mut remote) = shared.remote.lock() {
-            remote.retire_actions();
-        }
-        self.retire_consent.store(true, Ordering::Release);
-        shared.generation.bump();
-    }
-
-    pub(super) fn take_retired_consent(&self) -> bool {
-        self.retire_consent.swap(false, Ordering::AcqRel)
     }
 
     // A response belongs to this prompt only. Two clicks cannot cancel the next dial.
@@ -216,7 +193,11 @@ async fn attempt<S: AsyncRead + AsyncWrite + Unpin>(
     let Some(response) = response else { return run.await };
     tokio::select! {
         biased;
-        Ok(ReconnectAction::Cancel) = response => Err(Failure::Cancelled),
+        Ok(ReconnectAction::Cancel) = response => {
+            // The stream was dropped with `run`, before it could do this.
+            super::end_stream(ctx);
+            Err(Failure::Cancelled)
+        }
         result = run => result,
     }
 }
@@ -281,7 +262,10 @@ pub async fn supervise<S: AsyncRead + AsyncWrite + Unpin>(
             number = 0;
         }
         ctx.sink.reset_remote_outbox();
-        target.recovery.retire(&ctx.shared);
+        // Plain actions too: a redial may take hours.
+        if let Ok(mut remote) = ctx.shared.remote.lock() {
+            remote.retire_actions();
+        }
         let reclaim = || redial_for_reclaim(&ctx.shared.reclaim, &mut reclaiming);
         let overlay = match next_step(target, &result, reclaim, established, number) {
             Step::Stop => return,

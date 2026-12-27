@@ -444,7 +444,8 @@ impl AttachedSinks {
     /// Whether `writer`'s connection is attached to this session: it has a
     /// sink here and the attach or create that installed it has completed.
     ///
-    /// This is the first check of every frame that addresses a session. It
+    /// This is the first check of every frame that addresses a session, but
+    /// for a close, which needs only the window (`take_for_close`). It
     /// fails for a connection whose sink was removed, so one displaced by
     /// another controller's attach, detached by a mode change or left behind
     /// by a workspace move is refused here, whatever it still remembers.

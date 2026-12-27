@@ -201,7 +201,8 @@ async fn closing_a_windows_last_session_tells_the_remotes_the_window_closed() {
 
     owner.sends(ClientMessage::CloseSession { session_id: fixture.right_session }).await;
     assert_eq!(is_in_the_window(&laptop, fixture.left_session).await, (true, true));
-    assert_eq!(standing(&told(&mut laptop).await), Vec::<String>::new());
+    // The laptop lists that tab but never showed it.
+    assert_eq!(standing(&told(&mut laptop).await), ["exited"]);
 
     owner.sends(ClientMessage::CloseSession { session_id: fixture.left_session }).await;
     assert_eq!(standing(&told(&mut laptop).await), ["ended: WindowClosed", "displaced"]);
@@ -614,6 +615,87 @@ async fn closing_the_last_two_sessions_at_once_still_tells_the_remotes() {
         owner.sends(ClientMessage::CloseSession { session_id: fixture.left_session }),
     );
     assert_eq!(standing(&told(&mut laptop).await), ["ended: WindowClosed", "displaced"]);
+}
+
+/// A closed session's exit is owed to who was in the window when the close
+/// took it out. Between that and the exit funnel the laptop leaves, keeping
+/// the sink no detach can find any more, and a newcomer joins that never saw
+/// the session. Only the owner, still there, is told, and once.
+// @lat: [[server#Sessions#PTY Reader Task]]
+#[tokio::test]
+async fn a_closed_sessions_exit_goes_only_to_who_saw_it_close_and_stayed() {
+    let Adopted { fixture, program: _program, mut laptop, mut owner } = adopted(allowing()).await;
+    let server = &fixture.server;
+    let id = fixture.left_session;
+    told(&mut laptop).await;
+    told(&mut owner).await;
+    let context = ClientDispatchContext {
+        server,
+        writer: &owner.writer,
+        window_id: owner.window_id,
+        is_remote: false,
+    };
+    let mut closed = take_for_close(&context, Some(id)).await.expect("the owner may close");
+    let handles = closed.sessions.pop().expect("the closed session").1.exit_handles();
+
+    detach_client_window(owner.window_id, server, &laptop.writer, false).await;
+    let mut newcomer = Controller::joins(&fixture, remote(), ClaimIntent::Join).await;
+    told(&mut newcomer).await;
+    let exit_context = SessionExitContext {
+        session_id: id,
+        client_writer: &handles.client_writer,
+        live_sessions: &server.live_sessions,
+        window_shares: &server.window_shares,
+        workspace_manager: &server.workspace_manager,
+    };
+    finalize_session_exit(&handles.exit_gate, exit_context, ChildExit::UNKNOWN).await;
+
+    let exits = |frames: Vec<ServerMessage>| {
+        frames.iter().filter(|frame| matches!(frame, ServerMessage::SessionExited { .. })).count()
+    };
+    assert_eq!(exits(told(&mut owner).await), 1, "the owner");
+    assert_eq!(exits(told(&mut laptop).await), 0, "the laptop that left");
+    assert_eq!(exits(told(&mut newcomer).await), 0, "the newcomer");
+}
+
+/// A shell ends by itself, and a close takes the session out of its window
+/// before the exit funnel gets there. The funnel is the only one left to tell
+/// the window, and each desktop in it is told once.
+// @lat: [[server#Sessions#PTY Reader Task]]
+#[tokio::test]
+async fn a_close_that_overtakes_an_exit_leaves_nobody_untold() {
+    let Adopted { fixture, program: _program, mut laptop, mut owner } = adopted(allowing()).await;
+    let server = &fixture.server;
+    let id = fixture.right_session;
+    told(&mut laptop).await;
+    told(&mut owner).await;
+    let handles = server.live_sessions.read().await[&id].exit_handles();
+    let context = SessionExitContext {
+        session_id: id,
+        client_writer: &handles.client_writer,
+        live_sessions: &server.live_sessions,
+        window_shares: &server.window_shares,
+        workspace_manager: &server.workspace_manager,
+    };
+    let mut exit = Box::pin(finalize_session_exit(&handles.exit_gate, context, ChildExit::UNKNOWN));
+    {
+        // What `take_for_close` does, under the guard the funnel waits for.
+        let mut sessions = server.live_sessions.write().await;
+        assert!(futures_util::poll!(&mut exit).is_pending());
+        sessions.remove(&id);
+        let mut manager = server.workspace_manager.write().await;
+        manager.remove_session(id);
+        manager.remove_session_from_window(id);
+        let shares = server.window_shares.read().await;
+        let everyone = shares[&owner.window_id].participants.keys().copied().collect();
+        handles.exit_gate.note_owed_exit(owner.window_id, everyone);
+    }
+    exit.await;
+    for desktop in [&mut laptop, &mut owner] {
+        let frames = told(desktop).await;
+        let exits = frames.iter().filter(|f| matches!(f, ServerMessage::SessionExited { .. }));
+        assert_eq!(exits.count(), 1);
+    }
 }
 
 #[tokio::test]

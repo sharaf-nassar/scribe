@@ -446,6 +446,7 @@ async fn run_server_loop(
     let cfg = config.get();
     let live_sessions = ipc_server::new_live_session_registry();
     let workspace_transfers = workspace_transfer::restored_transfer_gate(restored_transfer_ledger);
+    let handoff_latch = workspace_transfers.lock().await.handoff_latch();
     let window_shares = ipc_server::new_window_shares();
     let git_ref_watcher =
         Arc::new(git_ref_watcher::GitRefWatcherControl::new(github_ci::github_ci_enabled()));
@@ -544,6 +545,7 @@ async fn run_server_loop(
         agent_api: agent_api::AgentApiState::new(cfg.agent_api.clone()),
         recovered_sessions: Arc::new(std::sync::Mutex::new(recovered_sessions)),
         workspace_transfers: Arc::clone(&workspace_transfers),
+        handoff_latch,
         mirror_streams: Arc::default(),
     };
 

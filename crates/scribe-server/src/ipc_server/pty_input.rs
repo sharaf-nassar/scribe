@@ -9,7 +9,8 @@
 //!    and held to the last byte, so a control change or another participant's
 //!    input cannot cut a paste. The PTY writer is taken second.
 //! 2. **Encode under both.** A paste is bracketed when the program asked for
-//!    it, and a focus report is dropped when the program did not.
+//!    it, with its control characters blanked so that it cannot close its own
+//!    brackets, and a focus report is dropped when the program did not.
 //! 3. **Ask again before the first byte.** The caller's entitlement is asked
 //!    once, and on every attempt to start the write so are the caller's
 //!    permit and the session's input authority at the generation the input
@@ -53,6 +54,7 @@
 
 use super::{Arc, Cow, FOCUS_GAINED, FOCUS_LOST, MAX_KEY_INPUT_BYTES, Mutex, WriteHalf};
 use crate::session_exit::SessionExitGate;
+use scribe_common::paste::bracketed_paste_text;
 use std::future::Future;
 use std::io;
 use std::task::{Context, Poll, ready};
@@ -113,7 +115,7 @@ async fn encode<'a>(handles: &LegacyInputHandles, data: LegacyInputData<'a>) -> 
             if bracketed {
                 let mut bytes = Vec::with_capacity(text.len() + 12);
                 bytes.extend_from_slice(b"\x1b[200~");
-                bytes.extend_from_slice(text.as_bytes());
+                bytes.extend_from_slice(bracketed_paste_text(text).as_bytes());
                 bytes.extend_from_slice(b"\x1b[201~");
                 Cow::Owned(bytes)
             } else {

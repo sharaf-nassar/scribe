@@ -856,6 +856,7 @@ mod env_changed_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn baseline_then_delta_records_state() {
         let env_store = Arc::new(EnvStoreState::default());
+        env_store.seed_last_enabled(true);
         let session = SessionId::new();
         let window = WindowId::new();
 
@@ -953,6 +954,7 @@ mod env_changed_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn delta_before_baseline_dropped() {
         let env_store = Arc::new(EnvStoreState::default());
+        env_store.seed_last_enabled(true);
         let session = SessionId::new();
         let window = WindowId::new();
 
@@ -981,6 +983,7 @@ mod env_changed_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn missing_envelope_id_skips_schedule_persist() {
         let env_store = Arc::new(EnvStoreState::default());
+        env_store.seed_last_enabled(true);
         let session = SessionId::new();
         let window = WindowId::new();
 
@@ -1035,6 +1038,7 @@ mod env_changed_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn excluded_names_are_filtered_before_fold() {
         let env_store = Arc::new(EnvStoreState::default());
+        env_store.seed_last_enabled(true);
         let session = SessionId::new();
         let window = WindowId::new();
 

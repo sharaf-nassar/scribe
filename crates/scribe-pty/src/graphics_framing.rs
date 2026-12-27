@@ -1082,6 +1082,8 @@ enum FramerStateSnapshot {
 pub struct PartialFramingState {
     offset: u64,
     state: PartialFramerState,
+    #[serde(default)]
+    utf8_remaining: u8,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -1117,6 +1119,58 @@ impl PartialFramingState {
         !matches!(self.state, PartialFramerState::Ground)
     }
 
+    /// Bytes retained for the open string, which the handoff payload carries.
+    #[must_use]
+    pub fn retained(&self) -> &[u8] {
+        match &self.state {
+            PartialFramerState::Ground => &[],
+            PartialFramerState::Candidate { bytes, .. } => bytes,
+            PartialFramerState::Active { body, .. } => body,
+        }
+    }
+
+    /// Replace the held bytes with the state the framer enters when a string
+    /// outgrows its limit, so whoever restores this swallows the rest of the
+    /// string up to its terminator and shows none of it. A Sixel header still
+    /// being read becomes that skip as well, as it does at the framer's limit.
+    pub fn discard_held_bytes(&mut self) {
+        let over_limit =
+            (GraphicsFailureCategory::QuotaExceeded, Some(GraphicsLimit::ControlString));
+        match &mut self.state {
+            PartialFramerState::Active {
+                body,
+                failure,
+                kitty_payload_started,
+                kitty_payload_bytes,
+                ..
+            } => {
+                body.clear();
+                failure.get_or_insert(over_limit);
+                // With the header gone, a reply would go to some other image.
+                *kitty_payload_started = false;
+                *kitty_payload_bytes = 0;
+            }
+            PartialFramerState::Candidate {
+                start,
+                kind: CandidateKind::DcsHeader { form, scanner },
+                bytes,
+            } => {
+                let introducer_len = if *form == StringForm::SevenBit { 2 } else { 1 };
+                self.state = PartialFramerState::Active {
+                    start: *start,
+                    kind: ActiveKind::Sixel { form: *form, parameters: scanner.finish() },
+                    body: Vec::new(),
+                    control_bytes: bytes.len().saturating_sub(introducer_len),
+                    pending_escape: false,
+                    kitty_payload_started: false,
+                    kitty_payload_bytes: 0,
+                    failure: Some(over_limit),
+                };
+            }
+            PartialFramerState::Ground | PartialFramerState::Candidate { .. } => {}
+        }
+    }
+
     /// Stream bytes the open string has consumed, for payload-free evidence.
     ///
     /// Measured from the string's start offset rather than by adding retained
@@ -1144,6 +1198,7 @@ impl PartialFramingState {
 
 struct FramerTransaction {
     offset: u64,
+    utf8_remaining: u8,
     snapshot: FramerStateSnapshot,
     owned_original: Option<FramerState>,
 }
@@ -1169,6 +1224,8 @@ fn rollback_state_buffer(
 pub struct GraphicsFramer {
     state: FramerState,
     offset: u64,
+    /// Bytes the UTF-8 character open in ground state still lacks.
+    utf8_remaining: u8,
     max_control_string_bytes: usize,
     storage_budget: Arc<GraphicsStorageBudget>,
     transaction: Option<FramerTransaction>,
@@ -1204,6 +1261,7 @@ impl GraphicsFramer {
         Self {
             state: FramerState::Ground,
             offset: 0,
+            utf8_remaining: 0,
             max_control_string_bytes,
             storage_budget,
             transaction: None,
@@ -1233,6 +1291,7 @@ impl GraphicsFramer {
         Ok(Self {
             state,
             offset: self.offset,
+            utf8_remaining: self.utf8_remaining,
             max_control_string_bytes: self.max_control_string_bytes,
             storage_budget: Arc::clone(&self.storage_budget),
             transaction: None,
@@ -1299,6 +1358,7 @@ impl GraphicsFramer {
     pub fn rollback_staged(&mut self) -> Result<(), GraphicsStorageRejection> {
         let Some(mut transaction) = self.transaction.take() else { return Ok(()) };
         self.offset = transaction.offset;
+        self.utf8_remaining = transaction.utf8_remaining;
         if let Some(mut original) = transaction.owned_original.take() {
             rollback_state_buffer(&mut original, &transaction.snapshot)?;
             self.state = original;
@@ -1367,8 +1427,12 @@ impl GraphicsFramer {
                 }
             }
         };
-        self.transaction =
-            Some(FramerTransaction { offset: self.offset, snapshot, owned_original: None });
+        self.transaction = Some(FramerTransaction {
+            offset: self.offset,
+            utf8_remaining: self.utf8_remaining,
+            snapshot,
+            owned_original: None,
+        });
         Ok(())
     }
 
@@ -1448,7 +1512,7 @@ impl GraphicsFramer {
                 failure: active.failure,
             },
         };
-        PartialFramingState { offset: self.offset, state }
+        PartialFramingState { offset: self.offset, state, utf8_remaining: self.utf8_remaining }
     }
 
     /// Reinstate an exported cursor and held control string on a fresh framer.
@@ -1502,6 +1566,7 @@ impl GraphicsFramer {
             }),
         };
         self.offset = state.offset;
+        self.utf8_remaining = state.utf8_remaining;
         Ok(())
     }
 
@@ -1514,6 +1579,7 @@ impl GraphicsFramer {
     pub fn discard(&mut self) {
         self.transaction = None;
         self.state = FramerState::Ground;
+        self.utf8_remaining = 0;
     }
 
     /// End the stream, rejecting an incomplete image string without payload.
@@ -1633,12 +1699,23 @@ impl GraphicsFramer {
     }
 
     fn process_ground(
-        &self,
+        &mut self,
         position: u64,
         byte: u8,
         output: &mut EventOutput,
     ) -> Result<FramerState, GraphicsStorageRejection> {
+        // UTF-8 continuation bytes share the C1 values, and the terminal
+        // decodes UTF-8 first, so inside a character they are text.
+        let continues = self.utf8_remaining > 0 && (0x80..=0xbf).contains(&byte);
+        self.utf8_remaining = match byte {
+            _ if continues => self.utf8_remaining.saturating_sub(1),
+            0xc2..=0xdf => 1,
+            0xe0..=0xef => 2,
+            0xf0..=0xf4 => 3,
+            _ => 0,
+        };
         let (kind, special) = match byte {
+            _ if continues => (CandidateKind::Escape, false),
             ESC => (CandidateKind::Escape, true),
             C1_DCS => (
                 CandidateKind::DcsHeader {
@@ -1892,6 +1969,9 @@ impl GraphicsFramer {
             if active.failure.is_none() {
                 active.failure = Some((GraphicsFailureCategory::MalformedFraming, None));
             }
+            // The terminator that follows belongs to whatever interrupted this
+            // string, so its header must not be read back for a reply.
+            active.kitty_payload_started = false;
             if byte == ESC {
                 active.pending_escape = true;
                 return Ok(FramerState::Active(active));
@@ -1971,7 +2051,7 @@ impl GraphicsFramer {
             let mut failure =
                 Self::active_failure(&active, end, GraphicsFailureCategory::MalformedFraming);
             // Discarding excess payload leaves the complete header in the bounded prefix.
-            if matches!(active.kind, ActiveKind::Kitty)
+            if failure.limit == Some(GraphicsLimit::KittyChunkPayload)
                 && terminator_form == StringForm::SevenBit
                 && active.kitty_payload_started
             {
@@ -2131,8 +2211,9 @@ fn is_sixel_mode_prefix(bytes: &[u8]) -> bool {
         .any(|candidate| candidate.starts_with(bytes))
 }
 
+/// Whether ground must read `byte` itself: an introducer or part of a character.
 fn is_ground_control(byte: u8) -> bool {
-    matches!(byte, ESC | C1_DCS | C1_CSI | C1_APC)
+    byte == ESC || byte >= 0x80
 }
 
 fn parse_sixel_mode_bytes(bytes: &[u8]) -> Option<(SixelMode, bool)> {
@@ -2566,6 +2647,61 @@ mod tests {
             assert_eq!(failure.limit, Some(GraphicsLimit::KittyChunkPayload));
             let chunk = KittyChunkHint { continuation: false, more: true };
             assert_eq!(failure.kitty_chunk, Some(chunk));
+        }
+    }
+
+    fn test_framer() -> GraphicsFramer {
+        let budget = GraphicsStorageBudget::new(
+            StorageProcess::new(u64::MAX),
+            u64::MAX,
+            0,
+            StorageValidation::default(),
+        );
+        GraphicsFramer::with_storage_budget(MAX_CONTROL_STRING_BYTES, budget)
+    }
+
+    /// Continuation bytes 0x90, 0x9B and 0x9F are text, wherever a read or an
+    /// upgrade cuts the character they belong to.
+    // @lat: [[terminal-images#Terminal Images#Bounded Framing and Parsing]]
+    #[test]
+    fn utf8_text_never_opens_an_image_string() {
+        for text in ["\u{539f}G", "gro\u{df}G", "\u{1f610}q", "\u{6db}?80h", "\x1b[\u{539f}G"] {
+            let stream = format!("{text}\x1b_Ga=T,f=24,s=1,v=1,i=7;AQID\x1b\\");
+            for cut in 0..=stream.len() {
+                let (head, tail) = stream.as_bytes().split_at(cut);
+                let mut sender = test_framer();
+                let mut events: Vec<_> = sender.push(head).unwrap().into_iter().collect();
+                let mut successor = test_framer();
+                successor.restore_partial(&sender.export_partial()).unwrap();
+                events.extend(successor.push(tail).unwrap());
+                let shown: Vec<u8> = events
+                    .iter()
+                    .filter_map(GraphicsEvent::terminal_bytes)
+                    .flatten()
+                    .copied()
+                    .collect();
+                assert_eq!(shown, text.as_bytes(), "{text:?} cut at {cut}");
+                let images: Vec<_> =
+                    events.iter().filter(|event| !matches!(event, GraphicsEvent::Raw(_))).collect();
+                assert!(
+                    matches!(images.as_slice(), [GraphicsEvent::Kitty { .. }]),
+                    "{text:?} cut at {cut}: {images:?}"
+                );
+            }
+        }
+    }
+
+    /// Text before a real C1 introducer, complete or cut off, does not hide it.
+    // @lat: [[terminal-images#Terminal Images#Bounded Framing and Parsing]]
+    #[test]
+    fn a_c1_introducer_after_a_finished_or_broken_character_still_opens_a_string() {
+        for text in [b"\xc3\xa9".as_slice(), b"\xe5a", b"\xe5\x8e\x1b[m", b"\xf0\xc3\xa9"] {
+            let mut framer = test_framer();
+            let events = framer.push(&[text, b"\x90q~\x9c"].concat()).unwrap();
+            assert!(
+                matches!(events.as_slice().last(), Some(GraphicsEvent::Sixel { .. })),
+                "{text:x?}: {events:?}"
+            );
         }
     }
 

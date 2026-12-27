@@ -6,8 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"@PREFIX@/ai-hook-codex.sh\" stop",
-            "timeout": 30
+            "command": "/opt/tools/notify-done.sh",
+            "timeout": 5
           }
         ]
       },
@@ -15,8 +15,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/opt/tools/notify-done.sh",
-            "timeout": 5
+            "command": "\"@PREFIX@/ai-hook-codex.sh\" stop",
+            "timeout": 30
           }
         ]
       }

@@ -89,6 +89,43 @@ void main() {
     link.dispose();
   });
 
+  // @lat: [[test#Test Harness#Mobile Session Observer]]
+  testWidgets('a shutdown answered to input redials observation without '
+      'replaying input', (tester) async {
+    final first = FakeRemote(
+      rows: sampleSessions,
+      screen: _screen('ready', control: controllingState),
+    );
+    final second = FakeRemote(rows: sampleSessions, screen: _screen('back'));
+    final host = FakeHost()..answers.addAll([first, second]);
+    final link = await _opened(host);
+
+    final reply = first.held = Completer<void>();
+    final sending = link.sendText('once', submit: true);
+    await tester.pump();
+    expect(first.asked.last, 'sendText');
+    reply.completeError(
+      const Failure(
+        code: FailureCode.closed,
+        message: 'That computer ended the connection.',
+        inputUncertain: true,
+      ),
+    );
+    expect(await sending, isFalse);
+    expect(link.deliveryWarning, contains(sampleSessions.first.title));
+    expect(link.retrying, isTrue);
+    await tester.pump(const Duration(milliseconds: 499));
+    expect(host.dials, 1);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(host.dials, 2);
+    expect(link.selected, sampleSessions.first);
+    expect(transcriptOf(link.frame!), contains('back'));
+    expect(link.canType, isFalse);
+    expect(second.asked, isNot(contains('sendText')));
+    expect(link.deliveryWarning, contains(sampleSessions.first.title));
+    link.dispose();
+  });
+
   testWidgets('a redial that connects reopens the session that was on screen '
       'and starts the count again', (tester) async {
     final first = FakeRemote(rows: sampleSessions, screen: _screen('before'));
@@ -466,6 +503,7 @@ void main() {
       const Failure(
         code: FailureCode.inputUncertain,
         message: 'Delivery is uncertain.',
+        inputUncertain: true,
       ),
     );
     expect(await oldSend, isFalse);
@@ -505,11 +543,55 @@ void main() {
     }
     link.acknowledgeDelivery();
 
-    oldReply.completeError(_lost);
+    oldReply.completeError(
+      const Failure(
+        code: FailureCode.connection,
+        message: 'The connection to that computer was lost.',
+        inputUncertain: true,
+      ),
+    );
     newReply.complete();
     expect(await oldSend, isFalse);
     expect(await newSend, isFalse);
     expect(link.deliveryWarning, isNull);
+    link.dispose();
+  });
+
+  // @lat: [[test#Test Harness#Mobile Session Observer]]
+  testWidgets('unconfirmed input names both sessions with the same title', (
+    tester,
+  ) async {
+    const rows = [
+      SessionRow(id: 'one', workspaceId: 'a', title: 'zsh'),
+      SessionRow(id: 'two', workspaceId: 'b', title: 'zsh'),
+    ];
+    final remote = FakeRemote(
+      rows: rows,
+      screen: _screen('ready', control: controllingState),
+    );
+    final host = FakeHost()..answers.add(remote);
+    final link = await _opened(host);
+
+    final firstReply = remote.held = Completer<void>();
+    final first = link.sendText('first', submit: true);
+    await tester.pump();
+    await link.backToSessions();
+    await link.open(rows.last);
+    final secondReply = remote.held = Completer<void>();
+    final second = link.sendText('second', submit: true);
+    await tester.pump();
+    const uncertain = Failure(
+      code: FailureCode.inputUncertain,
+      message: 'Delivery is uncertain.',
+      inputUncertain: true,
+    );
+    firstReply.completeError(uncertain);
+    expect(await first, isFalse);
+    expect(link.deliveryWarning, contains('Check that session'));
+    secondReply.completeError(uncertain);
+    expect(await second, isFalse);
+    expect(link.deliveryWarning, contains('Input to zsh, zsh'));
+    expect(link.deliveryWarning, contains('Check those sessions'));
     link.dispose();
   });
 
@@ -697,7 +779,13 @@ void main() {
     expect(link.online, isFalse);
     expect(link.status, 'Disconnected while in the background');
     expect(link.deliveryWarning, contains(sampleSessions.first.title));
-    first.held!.complete();
+    first.held!.completeError(
+      const Failure(
+        code: FailureCode.closed,
+        message: 'The connection to that computer is closed.',
+        inputUncertain: true,
+      ),
+    );
     expect(await sending, isFalse);
 
     // Nothing is dialled from the background, however long it lasts.
@@ -727,7 +815,13 @@ void main() {
       final link = await _opened(host);
       await tester.pump(const Duration(milliseconds: 1));
 
-      remote.failing[request] = _denied;
+      remote.failing[request] = request == 'sendText'
+          ? Failure(
+              code: _denied.code,
+              message: _denied.message,
+              inputUncertain: true,
+            )
+          : _denied;
       if (request == 'sendText') {
         expect(await link.sendText('make deploy', submit: true), isFalse);
         expect(link.deliveryWarning, contains(sampleSessions.first.title));
@@ -752,6 +846,36 @@ void main() {
       expect(link.online, isTrue, reason: request);
       link.dispose();
     }
+  });
+
+  // @lat: [[test#Test Harness#Mobile Session Observer]]
+  testWidgets('revocation during a read clears the warning for input that '
+      'was never sent', (tester) async {
+    final remote = FakeRemote(
+      rows: sampleSessions,
+      screen: _screen('ready', control: controllingState),
+    );
+    final host = FakeHost()..answers.add(remote);
+    final link = await _opened(host);
+
+    final frameReply = remote.unanswered['frame'] = Completer<void>();
+    await tester.pump(_tick);
+    expect(remote.asked.last, 'frame');
+    final inputReply = remote.held = Completer<void>();
+    link.type('queued');
+    expect(remote.asked.last, 'sendText');
+    frameReply.completeError(_denied);
+    await tester.pump();
+    expect(link.online, isFalse);
+    expect(link.error, _denied.message);
+    expect(link.deliveryWarning, contains(sampleSessions.first.title));
+    inputReply.completeError(_denied);
+    await tester.pump();
+    expect(remote.sent, isEmpty);
+    expect(link.deliveryWarning, isNull);
+    await tester.pump(const Duration(seconds: 1));
+    expect(host.dials, 1);
+    link.dispose();
   });
 
   testWidgets('a redial the computer denies is the last one made for the user, '
@@ -941,6 +1065,7 @@ void main() {
     remote.failing['sendText'] = const Failure(
       code: FailureCode.inputUncertain,
       message: 'Delivery is uncertain.',
+      inputUncertain: true,
     );
     expect(await link.sendText('rm -rf build', submit: true), isFalse);
     expect(link.online, isFalse);

@@ -201,7 +201,7 @@ use scribe_common::{
     framing::{Frame, Undecodable, read_frame, read_message, write_message},
     ids::{SessionId, WindowId, WorkspaceId, new_launch_id},
     protocol::{
-        AutomationAction, CiRunDetails, CiRunState, ClientMessage, ClipboardDecision,
+        AutomationAction, BridgeError, CiRunDetails, CiRunState, ClientMessage, ClipboardDecision,
         ClipboardSelection, PromptId, PromptMarkKind, ServerMessage, SessionInfo, ShellTool,
         TerminalSize, UpdateProgressState, WindowInfo, WorkspaceMoveOperation, WorkspaceMoveResult,
         WorkspaceTransferResult, WorkspaceTreeNode, pi_launch_metadata,
@@ -231,8 +231,8 @@ use crate::{
     key_router::{KeyRouting, KeyboardOwner},
     pane_geometry::{PaneGeometry, ReaderGeometry},
     pane_shell::{
-        BoardReservation, ClosedPane, PANE_CARD_MARGIN, PanePlacement, PaneShell, RegionGeometry,
-        SnapshotSources, WorkspaceInfo, WorkspaceInfoOutcome,
+        BoardReservation, ClosedPane, PANE_CARD_MARGIN, PanePlacement, PaneShell, QueuedPane,
+        RegionGeometry, SnapshotSources, WorkspaceInfo, WorkspaceInfoOutcome,
     },
     remote_connection::LinkEnd,
     session_focus::{AttachIntent, SessionFocus, Settled},
@@ -1040,6 +1040,10 @@ struct Shared {
     /// opens it. At most one is outstanding — the server parks the rest behind
     /// the same prompt id.
     agent_prompt: Arc<Mutex<AgentPromptSlot>>,
+    /// The window's last shell has ended; see [`close_emptied_window`]. Never
+    /// set for a window whose first shell did not start, which stays open to
+    /// show why.
+    emptied: Arc<AtomicBool>,
     /// Feature-013 tailnet state. The IPC reader folds the peer-list,
     /// environment, dial-outcome, displacement and severance answers into it and
     /// queues inbound automation actions here; the view renders the displaced
@@ -1351,8 +1355,9 @@ impl ScrollbarSurfaces {
 enum GridDrag {
     /// No button is down over the grid; pointer motion is just a hover.
     Idle,
-    /// The left button is down; pointer motion extends the selection.
-    Selecting,
+    /// The left button is down; pointer motion extends the selection in this
+    /// session's pane, wherever the focus has gone since the press.
+    Selecting(SessionId),
     /// A Ctrl+click opened a link. The gesture is already complete, and the
     /// state exists only so the matching release is swallowed rather than
     /// reported to a mouse-tracking application that never saw the press.
@@ -1543,26 +1548,34 @@ enum ModalReply {
     Osc8(PendingOsc8Open),
     /// `request_id` of the LAN device approval, correlating the choice back to
     /// the connection the server is holding open.
-    LanApproval(u64),
+    LanApproval(u64, PromptEpoch),
     /// The OSC 52 request the server parked until its `request_id` resolves.
-    Clipboard(ClipboardPrompt),
+    Clipboard(ClipboardPrompt, PromptEpoch),
     /// The agent capability prompt: the `prompt_id` the response must echo and
     /// the capability an `Always*` choice persists.
-    AgentConsent(PromptId, AgentCapability),
+    AgentConsent(PromptId, AgentCapability, PromptEpoch),
 }
 
+/// The connection a server-held prompt was asked on, from
+/// [`IpcSink::prompt_epoch`]. Its answer is owed to that connection alone.
+type PromptEpoch = u64;
+
 impl ModalReply {
-    /// Whether the server is holding a peer, a PTY program or an agent's call
-    /// open until this reply is sent. Such a dialog may only leave the screen
-    /// by being answered or by the server withdrawing it.
-    const fn is_server_held(&self) -> bool {
-        matches!(self, Self::LanApproval(_)) || self.is_consent()
+    /// The connection the server is holding a peer, a PTY program or an
+    /// agent's call open on until this reply is sent. Such a dialog may only
+    /// leave the screen by being answered, by the server withdrawing it, or
+    /// with that connection.
+    const fn asked_on(&self) -> Option<PromptEpoch> {
+        match self {
+            Self::LanApproval(_, epoch)
+            | Self::Clipboard(_, epoch)
+            | Self::AgentConsent(_, _, epoch) => Some(*epoch),
+            _ => None,
+        }
     }
 
-    /// Whether this answers a consent prompt raised over the session's own
-    /// connection, which a replaced remote connection voids.
-    const fn is_consent(&self) -> bool {
-        matches!(self, Self::Clipboard(_) | Self::AgentConsent(..))
+    const fn is_server_held(&self) -> bool {
+        self.asked_on().is_some()
     }
 }
 
@@ -1980,28 +1993,16 @@ fn retained_session_binding(
 
 /// Take the binding queued by the request a session answers.
 ///
-/// A launch id the server reported for the session — echoed on its
-/// `SessionCreated`, or listed in a `SessionList` — picks exactly the binding
+/// The launch id recorded for the session, by the reader for an answer
+/// ([`open_created_tab`]) or in a `SessionList`, picks exactly the binding
 /// queued under it, wherever it sits, and nothing when this window queued none
 /// for it (a reattach, a session another client made). So a request that was
 /// refused or never answered leaves an inert binding behind instead of handing
 /// its launch to the next session.
-///
-/// With no reported id, `in_arrival_order` decides. Against a server that has
-/// named nothing, arrival order is all there is and the session takes the
-/// oldest binding. Against one that names its answers
-/// ([`ConnectionScoped::names_answers`]) a session without an id is not one of
-/// this window's answers and takes none: popping for it handed an in-flight
-/// create's binding to a peer's session, and the create's own session then
-/// rebuilt a second binding under the same launch id.
 fn take_requested_binding(
     requested: &mut VecDeque<LaunchBinding>,
-    launch_id: Option<&str>,
-    in_arrival_order: bool,
+    launch_id: &str,
 ) -> Option<LaunchBinding> {
-    let Some(launch_id) = launch_id else {
-        return if in_arrival_order { requested.pop_front() } else { None };
-    };
     let index = requested.iter().position(|binding| binding.launch_id == launch_id)?;
     requested.remove(index)
 }
@@ -4773,7 +4774,16 @@ impl TerminalView {
     /// reconcile pass settles the reader's attach into it. Returns `None`
     /// when no pane is attached yet.
     fn with_focused_grid<R>(&self, edit: impl FnOnce(&mut DisplayOnlyTerminal) -> R) -> Option<R> {
-        self.focused_pane()?.with_terminal(edit)
+        self.with_session_grid(self.focused_session()?, edit)
+    }
+
+    /// The same for one session's grid, for a gesture that outlives the focus.
+    fn with_session_grid<R>(
+        &self,
+        session_id: SessionId,
+        edit: impl FnOnce(&mut DisplayOnlyTerminal) -> R,
+    ) -> Option<R> {
+        self.pane_for(session_id)?.with_terminal(edit)
     }
 
     /// A handle on the focused pane. `None` when no pane is attached yet.
@@ -5799,9 +5809,9 @@ impl TerminalView {
         reply: ModalReply,
         cx: &mut Context<Self>,
     ) {
-        // The choice was made on a consent modal whose connection has since
-        // been replaced: the new connection never asked, so nothing is sent.
-        if self.take_retired_consent() && reply.is_consent() {
+        // The choice was made on a prompt whose connection has since ended:
+        // the new connection never asked, so nothing is sent or persisted.
+        if reply.asked_on().is_some_and(|epoch| epoch != self.sink.prompt_epoch()) {
             return;
         }
         match (outcome, reply) {
@@ -5809,8 +5819,8 @@ impl TerminalView {
                 self.route_update_action(kind, action);
             }
             (DialogOutcome::Close(action), _) => self.route_close_action(action),
-            (DialogOutcome::LanApproval(action), ModalReply::LanApproval(request_id)) => {
-                self.route_lan_approval_action(request_id, action);
+            (DialogOutcome::LanApproval(action), ModalReply::LanApproval(request_id, epoch)) => {
+                self.route_lan_approval_action(request_id, action, epoch);
             }
             (
                 DialogOutcome::DisallowedScheme(DisallowedSchemeAction::OpenAnyway),
@@ -5825,11 +5835,14 @@ impl TerminalView {
                 tracing::info!("paste dropped at the confirmation");
                 self.clipboard.gate.update(cx, |gate, _| gate.cancel());
             }
-            (DialogOutcome::Clipboard(action), ModalReply::Clipboard(prompt)) => {
-                self.answer_clipboard_prompt(&prompt, action);
+            (DialogOutcome::Clipboard(action), ModalReply::Clipboard(prompt, epoch)) => {
+                self.answer_clipboard_prompt(&prompt, action, epoch);
             }
-            (DialogOutcome::AgentConsent(decision), ModalReply::AgentConsent(id, capability)) => {
-                self.answer_agent_prompt((id, capability), decision);
+            (
+                DialogOutcome::AgentConsent(decision),
+                ModalReply::AgentConsent(id, capability, epoch),
+            ) => {
+                self.answer_agent_prompt((id, capability), decision, epoch);
             }
             (DialogOutcome::DisallowedScheme(_), _) => {}
             // A dialog raised without the reply its kind answers with: only
@@ -5957,24 +5970,23 @@ impl TerminalView {
     /// `None` for an absent or empty selection, so every caller can treat a
     /// missing selection and an all-blank one identically.
     fn selection_copy_text(&self) -> Option<String> {
-        let raw = self.with_focused_grid(|terminal| terminal.selection_text())??;
+        let session_id = self.focused_session()?;
+        let raw = self.with_session_grid(session_id, |terminal| terminal.selection_text())??;
         if raw.is_empty() {
             return None;
         }
-        Some(clipboard_cleanup::prepare_copy_text(&raw, self.copy_text_options()))
+        Some(clipboard_cleanup::prepare_copy_text(&raw, self.copy_text_options(session_id)))
     }
 
     /// Inputs to the AI copy-cleanup transforms: the `claude_copy_cleanup`
-    /// config flag plus whether the focused pane is running an AI provider at
-    /// all. Copying from a plain shell pane is never rewritten.
-    fn copy_text_options(&self) -> CopyTextOptions {
+    /// config flag plus whether the pane copied from is running an AI provider
+    /// at all. Copying from a plain shell pane is never rewritten.
+    fn copy_text_options(&self, session_id: SessionId) -> CopyTextOptions {
         let ai_session_active = self
-            .focused_session()
-            .and_then(|session_id| {
-                let ai = self.shared.ai.lock().ok()?;
-                ai.tracker.provider_for_session(session_id)
-            })
-            .is_some();
+            .shared
+            .ai
+            .lock()
+            .is_ok_and(|ai| ai.tracker.provider_for_session(session_id).is_some());
         CopyTextOptions {
             ai_session_active,
             cleanup_enabled: self.config.config().config.terminal.clipboard.claude_copy_cleanup,
@@ -6110,6 +6122,15 @@ impl TerminalView {
             tracing::info!(%session_id, "paste dropped: its session is no longer shown");
             return;
         };
+        // A released server brackets `PasteInput` as it comes; a newer one
+        // filters it again, to the same text.
+        let filtered;
+        let text = if bracketed {
+            filtered = scribe_common::paste::bracketed_paste_text(text);
+            filtered.as_str()
+        } else {
+            text
+        };
         let result = self.sink.atomic_paste(session_id, text);
         drop(attached);
         match result {
@@ -6137,16 +6158,16 @@ impl TerminalView {
     /// already being up defers the prompt to a later tick instead of stacking
     /// two — the server holds the PTY-side request either way.
     fn poll_clipboard(&mut self, cx: &mut Context<Self>) {
-        let (jobs, prompt) = {
+        let (jobs, prompt, epoch) = {
             let Ok(mut bridge) = self.shared.clipboard.lock() else {
                 tracing::warn!("clipboard bridge mutex poisoned; skipping the tick");
                 return;
             };
             let prompt = if self.dialog.is_none() { bridge.take_prompt() } else { None };
-            (bridge.drain_jobs(), prompt)
+            (bridge.drain_jobs(), prompt, self.sink.prompt_epoch())
         };
         for job in jobs {
-            self.run_bridge_job(job);
+            self.run_bridge_job(job, epoch);
         }
         let Some(prompt) = prompt else {
             return;
@@ -6163,7 +6184,7 @@ impl TerminalView {
             prompt.selection,
             prompt.preview.clone(),
         );
-        self.open_dialog(AnyDialog::Clipboard(dialog), ModalReply::Clipboard(prompt), cx);
+        self.open_dialog(AnyDialog::Clipboard(dialog), ModalReply::Clipboard(prompt, epoch), cx);
     }
 
     /// Perform one server-forwarded host clipboard job.
@@ -6172,8 +6193,8 @@ impl TerminalView {
     /// silent per UX-002; a read always answers, carrying the `BridgeError` on
     /// the wire so the server can collapse it onto the empty OSC 52 reply the
     /// PTY-side program expects rather than waiting forever.
-    fn run_bridge_job(&mut self, job: BridgeJob) {
-        match job {
+    fn run_bridge_job(&mut self, job: BridgeJob, asked_on: PromptEpoch) {
+        let reply = match job {
             BridgeJob::Write { selection, payload } => {
                 let gate = self.write_focus_gate();
                 let written =
@@ -6181,14 +6202,18 @@ impl TerminalView {
                 if let Err(error) = written {
                     tracing::debug!(?error, "OSC 52 bridge write failed");
                 }
+                return;
             }
             BridgeJob::Read { request_id, selection } => {
-                let reply =
-                    clipboard::read_reply(&mut self.clipboard.handle, request_id, selection);
-                if let Err(error) = self.sink.clipboard_answer(reply) {
-                    tracing::warn!(%error, "clipboard read reply dropped: IPC writer closed");
-                }
+                clipboard::read_reply(&mut self.clipboard.handle, request_id, selection)
             }
+            BridgeJob::RefusedRead { request_id } => ClientMessage::ClipboardBridgeReadReply {
+                request_id,
+                payload: Err(BridgeError::Unavailable),
+            },
+        };
+        if let Err(error) = self.sink.clipboard_answer(reply, asked_on) {
+            tracing::warn!(%error, "clipboard read reply dropped: IPC writer closed");
         }
     }
 
@@ -6211,7 +6236,12 @@ impl TerminalView {
     /// matching policy axis, so the answer outlives this session exactly as it
     /// does in the winit client. In a remote window it is the host that keeps
     /// it, for this device, and this machine's config is left alone.
-    fn answer_clipboard_prompt(&mut self, prompt: &ClipboardPrompt, action: ClipboardDialogAction) {
+    fn answer_clipboard_prompt(
+        &mut self,
+        prompt: &ClipboardPrompt,
+        action: ClipboardDialogAction,
+        asked_on: PromptEpoch,
+    ) {
         let decision = action.decision();
         tracing::info!(
             request_id = prompt.request_id.0,
@@ -6226,7 +6256,7 @@ impl TerminalView {
         };
         clipboard::persist_policy_axis(prompt.op, decision, answered_in);
         let response = clipboard::prompt_response(prompt.request_id, decision);
-        if let Err(error) = self.sink.clipboard_answer(response) {
+        if let Err(error) = self.sink.clipboard_answer(response, asked_on) {
             tracing::warn!(%error, "clipboard prompt response dropped: IPC writer closed");
         }
     }
@@ -6236,7 +6266,8 @@ impl TerminalView {
     /// triple or quadruple click selects whole logical lines.
     fn begin_selection(&mut self, position: Point<gpui::Pixels>, cx: &mut Context<Self>) {
         let kind = self.pointer.clicks.record_press(f32::from(position.x), f32::from(position.y));
-        let Some(bounds) = self.focused_grid_bounds() else {
+        let Some(session_id) = self.focused_session() else { return };
+        let Some(bounds) = self.pane_grid_bounds(session_id) else {
             return;
         };
         let Some(cell) = cell_at(bounds, &self.font, position) else {
@@ -6247,8 +6278,8 @@ impl TerminalView {
             ClickKind::Double => SelectionMode::Word,
             ClickKind::Triple | ClickKind::Quadruple => SelectionMode::Line,
         };
-        self.with_focused_grid(|terminal| terminal.begin_selection(cell, mode));
-        self.pointer.drag = GridDrag::Selecting;
+        self.with_session_grid(session_id, |terminal| terminal.begin_selection(cell, mode));
+        self.pointer.drag = GridDrag::Selecting(session_id);
         cx.notify();
     }
 
@@ -6258,33 +6289,30 @@ impl TerminalView {
         // Only a press that actually began a selection may extend one: a
         // Ctrl+click that opened a link holds the button down over the grid too,
         // and dragging afterwards must not paint a selection nothing started.
-        if !matches!(self.pointer.drag, GridDrag::Selecting) {
-            return;
-        }
-        let Some(bounds) = self.focused_grid_bounds() else {
+        let GridDrag::Selecting(session_id) = self.pointer.drag else { return };
+        let Some(bounds) = self.pane_grid_bounds(session_id) else {
             return;
         };
         let Some(cell) = cell_at(bounds, &self.font, position) else {
             return;
         };
-        self.with_focused_grid(|terminal| terminal.extend_selection(cell));
+        self.with_session_grid(session_id, |terminal| terminal.extend_selection(cell));
         cx.notify();
     }
 
-    /// Settle a selection drag: copy-on-select publishes the result to the
-    /// system clipboard and, on Linux, the primary selection.
+    /// Settle a selection drag in `session_id`'s pane: copy-on-select publishes
+    /// the result to the system clipboard and, on Linux, the primary selection.
     ///
     /// [`Self::end_grid_gesture`] calls this once it has taken a
     /// [`GridDrag::Selecting`] gesture that no other consumer claimed.
-    fn finish_selection(&mut self, cx: &mut Context<Self>) {
+    fn finish_selection(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        self.with_session_grid(session_id, DisplayOnlyTerminal::end_selection_drag);
         if !self.config.config().config.terminal.clipboard.copy_on_select {
             return;
         }
-        let Some(raw) = self.with_focused_grid(|terminal| terminal.selection_text()).flatten()
-        else {
-            return;
-        };
-        let options = self.copy_text_options();
+        let selected = self.with_session_grid(session_id, |terminal| terminal.selection_text());
+        let Some(raw) = selected.flatten() else { return };
+        let options = self.copy_text_options(session_id);
         let text = clipboard_cleanup::prepare_copy_text(&raw, options);
         self.write_clipboard(text);
         #[cfg(target_os = "linux")]
@@ -6645,7 +6673,7 @@ impl TerminalView {
         if let Some(request_id) = withdrawn
             && matches!(
                 &self.dialog,
-                Some(OpenModal { reply: ModalReply::LanApproval(open), .. }) if *open == request_id
+                Some(OpenModal { reply: ModalReply::LanApproval(open, _), .. }) if *open == request_id
             )
         {
             tracing::info!(request_id, "closing the withdrawn LAN approval prompt");
@@ -6656,13 +6684,15 @@ impl TerminalView {
         if self.dialog.is_some() {
             return;
         }
-        let Some(request) = self.shared.lan.lock().ok().and_then(|mut lan| lan.take_approval())
-        else {
+        let Some((request, epoch)) = self.shared.lan.lock().ok().and_then(|mut lan| {
+            lan.take_approval().map(|request| (request, self.sink.prompt_epoch()))
+        }) else {
             return;
         };
         let request_id = request.request_id();
         tracing::info!(request_id, "raising the LAN device-approval prompt");
-        self.open_dialog(AnyDialog::LanApproval(request), ModalReply::LanApproval(request_id), cx);
+        let reply = ModalReply::LanApproval(request_id, epoch);
+        self.open_dialog(AnyDialog::LanApproval(request), reply, cx);
     }
 
     /// Raise the agent capability prompt the IPC reader parked, if any.
@@ -6691,13 +6721,14 @@ impl TerminalView {
         };
         let pending = (prompt.prompt_id(), prompt.capability());
         slot.displayed = Some(pending.0);
+        let epoch = self.sink.prompt_epoch();
         drop(slot);
         tracing::info!(
             prompt_id = pending.0.0,
             capability = ?pending.1,
             "raising the agent capability prompt",
         );
-        let reply = ModalReply::AgentConsent(pending.0, pending.1);
+        let reply = ModalReply::AgentConsent(pending.0, pending.1, epoch);
         self.open_dialog(AnyDialog::AgentConsent(prompt), reply, cx);
     }
 
@@ -6709,7 +6740,7 @@ impl TerminalView {
     fn close_withdrawn_agent_prompt(&mut self, prompt_id: PromptId, cx: &mut Context<Self>) {
         let showing = matches!(
             &self.dialog,
-            Some(OpenModal { reply: ModalReply::AgentConsent(open, _), .. }) if *open == prompt_id
+            Some(OpenModal { reply: ModalReply::AgentConsent(open, ..), .. }) if *open == prompt_id
         );
         if !showing {
             return;
@@ -6731,6 +6762,7 @@ impl TerminalView {
         &mut self,
         (prompt_id, capability): (PromptId, AgentCapability),
         decision: ClipboardDecision,
+        asked_on: PromptEpoch,
     ) {
         if let Ok(mut slot) = self.shared.agent_prompt.lock() {
             slot.displayed = None;
@@ -6743,7 +6775,7 @@ impl TerminalView {
             "answering the agent capability prompt",
         );
         persist_agent_capability_mode(capability, decision);
-        if let Err(error) = self.sink.agent_prompt_response(prompt_id, decision) {
+        if let Err(error) = self.sink.agent_prompt_response(prompt_id, decision, asked_on) {
             tracing::warn!(%error, "agent prompt response dropped: IPC writer closed");
         }
     }
@@ -6753,10 +6785,15 @@ impl TerminalView {
     /// The reply is not optional: the server holds the peer's connection open —
     /// revealing nothing — until this `request_id` is resolved, so Decline is
     /// sent just as deliberately as Approve.
-    fn route_lan_approval_action(&mut self, request_id: u64, action: LanApprovalAction) {
+    fn route_lan_approval_action(
+        &mut self,
+        request_id: u64,
+        action: LanApprovalAction,
+        asked_on: PromptEpoch,
+    ) {
         let approve = matches!(action, LanApprovalAction::Approve);
         tracing::info!(request_id, approve, "answering the LAN device-approval prompt");
-        if let Err(error) = self.sink.lan_approval_decision(request_id, approve) {
+        if let Err(error) = self.sink.lan_approval_decision(request_id, approve, asked_on) {
             tracing::warn!(%error, "LAN approval decision dropped: IPC writer closed");
         }
     }
@@ -6911,11 +6948,10 @@ impl TerminalView {
 
     /// Raise every server error the IPC reader parked as a toast.
     ///
-    /// These are the errors that name no create: input the server discarded
-    /// because a pane stopped reading, a paste over the size limit. Nothing
-    /// else in the window changes when one arrives, so without the toast the
-    /// only trace is a log line. A message whose toast is still up is not
-    /// stacked a second time.
+    /// A refused create, input the server discarded because a pane stopped
+    /// reading, a paste over the size limit: nothing else in the window says
+    /// why, so without the toast the only trace is a log line. A message whose
+    /// toast is still up is not stacked a second time.
     fn poll_server_errors(&mut self, cx: &mut Context<Self>) {
         let parked = self
             .shared
@@ -7191,8 +7227,9 @@ impl TerminalView {
         self.adopt_remote_windows(window, cx);
         self.refresh_window_manager(cx);
         self.poll_beads_board(window);
+        // Ahead of anything that raises a prompt the new connection asked.
+        self.dismiss_void_prompt(cx);
         self.poll_lan_approval(cx);
-        self.dismiss_retired_consent(cx);
         if !self.remote_recovering() && !self.window_displaced() {
             self.poll_agent_prompt(cx);
             self.poll_clipboard(cx);
@@ -7556,7 +7593,7 @@ impl TerminalView {
             return;
         }
         for launch_id in &refused {
-            drop(take_requested_binding(&mut self.restore.requested, Some(launch_id), false));
+            drop(take_requested_binding(&mut self.restore.requested, launch_id));
         }
         // The first shell's binding waits in its own slot until a session is live.
         if let Ok(mut initial) = self.shared.initial_session.binding.lock()
@@ -7576,6 +7613,9 @@ impl TerminalView {
     /// workspace split asks for its workspace before it asks for its seed, so
     /// by the time the seed's refusal is here the region is on the server's id
     /// and can be closed there.
+    ///
+    /// Nobody moved the focus here, so neither the strip's selection nor the
+    /// focused session is touched: the rest of the pass settles both.
     fn retire_refused_panes(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
         for retired in self.shell.retire_refused_launches(cx) {
@@ -7593,7 +7633,6 @@ impl TerminalView {
                 regions = self.shell.region_count(cx),
                 "retired what a refused create had queued"
             );
-            self.focus_pane_session(cx);
         }
         changed
     }
@@ -7602,25 +7641,21 @@ impl TerminalView {
     /// reconcile pass pairs sessions with the panes and restored tabs that
     /// wait for them.
     ///
-    /// The reader records the id in the shared chrome metadata the moment a
-    /// `SessionCreated` names it, ahead of putting the session in the strip,
-    /// so a session visible here already has its report.
-    fn report_session_launches(&mut self) {
+    /// `live` is the strip as this pass read it. The reader records the launch
+    /// before it files the session, so every session in it has its report.
+    fn report_session_launches(&mut self, live: &[SessionId]) {
         if !self.shell.awaits_sessions() {
             return;
         }
-        let Ok(tabs) = self.shared.tabs.lock() else { return };
-        let live = tabs.live_session_ids();
-        drop(tabs);
         let Ok(metadata) = self.shared.chrome_metadata.lock() else { return };
         let launches = live
-            .into_iter()
+            .iter()
             .filter_map(|session_id| {
-                Some((session_id, metadata.session(session_id)?.launch_id.clone()?))
+                Some((*session_id, metadata.session(*session_id)?.launch_id.clone()?))
             })
             .collect();
         drop(metadata);
-        self.shell.set_launch_reports(launches, self.shared.names_answers());
+        self.shell.set_launch_reports(launches);
     }
 
     /// Reconcile one live session with its retained launch metadata.
@@ -7636,11 +7671,9 @@ impl TerminalView {
             return;
         }
 
-        let requested = take_requested_binding(
-            &mut self.restore.requested,
-            launch_id.as_deref(),
-            !self.shared.names_answers(),
-        );
+        let requested = launch_id
+            .as_deref()
+            .and_then(|id| take_requested_binding(&mut self.restore.requested, id));
         let mut binding = requested.unwrap_or_else(|| {
             retained_session_binding(
                 retained_ai_ref(ai.as_ref()),
@@ -7821,7 +7854,7 @@ impl TerminalView {
     /// `None` is a request that queued none (a remote window's).
     fn forget_requested_binding(&mut self, launch_id: Option<&str>) {
         if let Some(launch_id) = launch_id {
-            drop(take_requested_binding(&mut self.restore.requested, Some(launch_id), false));
+            drop(take_requested_binding(&mut self.restore.requested, launch_id));
         }
     }
 
@@ -7864,8 +7897,10 @@ impl TerminalView {
                 "requested a restored session"
             ),
             Err(error) => {
-                // The request never left, so nothing will answer its binding.
+                // The request never left, so nothing will answer its binding
+                // or its pane.
                 self.forget_requested_binding(queued.as_deref());
+                self.shell.queue_refused_launches(vec![launch.launch_id.clone()]);
                 tracing::warn!(%error, "restored session dropped: IPC writer closed");
             }
         }
@@ -7947,8 +7982,9 @@ impl TerminalView {
         match self.restore.store.upsert_index(window_id, wait) {
             Ok(()) => {}
             Err(scribe_client::window_state::StateError::LockBusy) => {
-                // Still stale, then: the next debounce writes it. The claimed
-                // snapshot is not retired until this window is in the index.
+                // Still stale, then: the next debounce writes it, or, after the
+                // flush at quit, the next claim. The claimed snapshot is not
+                // retired until this window is in the index.
                 self.restore.mark_layout_dirty();
                 return;
             }
@@ -8567,12 +8603,13 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// The region and pane an unshown tab should be shown in.
+    /// The pane an unshown tab should be shown in.
     ///
-    /// A tab belongs to its own region, so it lands in *that* region's focused
-    /// pane — never the window's, which routinely sits elsewhere and would paint
-    /// the session into a region whose bar never listed it while displacing that
-    /// region's own tab. This is the one adoption rule; the cross-workspace
+    /// A tab belongs to its own region, so it lands in an empty pane of its own
+    /// tree there, never in the window's focused pane, which routinely sits
+    /// elsewhere and would paint the session into a region whose bar never
+    /// listed it, and never over the session of another tab, which that tab
+    /// could then no longer close. This is the one adoption rule; the cross-workspace
     /// guard it replaces existed because a window-global selection could name a
     /// tab of any region, and "resolved" that by re-pointing the strip at the
     /// focused pane — overriding the user's own click.
@@ -8581,19 +8618,18 @@ impl TerminalView {
     /// reconnect, a strip that outlived its region) has nowhere of its own to
     /// go and falls back to the focused pane. A session absent from the strip
     /// is dead or already closed and has no adoption target.
-    fn tab_adoption_pane(&self, session_id: SessionId, cx: &App) -> Option<(WorkspaceId, PaneId)> {
+    fn tab_adoption_pane(&self, session_id: SessionId, cx: &App) -> Option<PaneId> {
         let workspace_id =
             self.shared.tabs.lock().ok().and_then(|tabs| tabs.workspace_of(session_id));
         match tab_adoption_target(
             workspace_id,
             workspace_id.is_some_and(|workspace_id| self.shell.has_region(workspace_id, cx)),
         )? {
-            TabAdoptionTarget::Own(workspace_id) => {
-                Some((workspace_id, self.shell.region_focused_pane(workspace_id)?))
-            }
-            TabAdoptionTarget::Focused => {
-                Some((self.shell.focused_workspace_id(cx), self.shell.focused_pane(cx)?))
-            }
+            TabAdoptionTarget::Own(_) => self
+                .shell
+                .tab_focused_pane(session_id)
+                .filter(|pane| self.shell.pane_session(*pane).is_none()),
+            TabAdoptionTarget::Focused => self.shell.focused_pane(cx),
         }
     }
 
@@ -8690,17 +8726,50 @@ impl TerminalView {
     /// to answer this from its own window-global cursor, which is a second copy
     /// of the same fact and could name a tab in a region the window had since
     /// focused away from.
-    fn close_active_tab(&self, cx: &App) {
+    fn close_active_tab(&mut self, cx: &App) {
         let workspace_id = self.shell.focused_workspace_id(cx);
         let Some(tab) = self.shell.region_shown_session(workspace_id) else { return };
         self.close_tab(tab, cx);
     }
 
-    /// Close every pane session owned by one strip tab.
-    fn close_tab(&self, tab: SessionId, cx: &App) {
+    /// Close every pane session owned by one strip tab, and cancel the creates
+    /// its panes still wait on.
+    fn close_tab(&mut self, tab: SessionId, cx: &App) {
+        let waiting = self.shell.waiting_launches(tab, cx);
+        self.cancel_creates(waiting);
         for session_id in self.shell.close_tab_sessions(tab, cx) {
             self.close_session(session_id, "close tab dropped");
         }
+    }
+
+    /// The user closed the panes that wait on these creates.
+    ///
+    /// Only this decision, recorded by launch id, ever closes a session that
+    /// has no pane. The reader acts on it when the answer names the launch
+    /// ([`close_cancelled_create`]). An answer it has already taken, which no
+    /// reconcile pass has placed yet, is closed here.
+    fn cancel_creates(&mut self, launches: impl IntoIterator<Item = String>) {
+        for launch_id in launches {
+            if let Some(create) = self.sink.cancel_create(&launch_id) {
+                report_failed_create(create);
+                continue;
+            }
+            let answered = self
+                .shared
+                .chrome_metadata
+                .lock()
+                .ok()
+                .and_then(|metadata| metadata.session_for_launch(&launch_id));
+            let Some(session_id) = answered else { continue };
+            self.close_session(session_id, "close of a cancelled split dropped");
+            if let Ok(mut tabs) = self.shared.tabs.lock() {
+                tabs.remove(session_id);
+            }
+            // No refusal will come to retire what the create had queued.
+            self.forget_requested_binding(Some(&launch_id));
+            self.shell.queue_refused_launches(vec![launch_id]);
+        }
+        close_emptied_window(&self.shared, &self.sink);
     }
 
     /// Close `session_id`, logging the request so UI and shortcut paths share
@@ -8898,7 +8967,8 @@ impl TerminalView {
     /// is down to a single pane in a single workspace region.
     fn close_pane(&mut self, cx: &mut Context<Self>) {
         match self.shell.close_focused_pane(cx) {
-            ClosedPane::Removed { sessions, closed_region } => {
+            ClosedPane::Removed { sessions, waiting, closed_region } => {
+                self.cancel_creates(waiting);
                 for session_id in &sessions {
                     self.close_pane_session(*session_id);
                 }
@@ -9073,6 +9143,7 @@ impl TerminalView {
         // call. Naming the launch it waits on gives that session this pane
         // whatever arrives first, and lets a refusal retire it.
         self.shell.name_pending_launch(&launch_id);
+        let refused = launch_id.clone();
         let session_launch = SessionLaunch {
             workspace_id,
             size: self.geometry.focused(),
@@ -9097,6 +9168,8 @@ impl TerminalView {
             Ok(()) => true,
             Err(error) => {
                 self.forget_requested_binding(queued.as_deref());
+                // Nothing will answer or refuse it, so its pane goes now.
+                self.shell.queue_refused_launches(vec![refused]);
                 tracing::warn!(%error, "pane session dropped: IPC writer closed");
                 false
             }
@@ -9367,14 +9440,7 @@ impl TerminalView {
         // earlier departure; retaining the collapsed local tree would strand
         // its returning tabs without a region.
         let unused = self.shell.is_unused(cx);
-        let interrupted_split = self.shared.remote_target.is_some() && self.shell.has_pending();
-        if !interrupted_split
-            && !topology.should_adopt(
-                unused,
-                &self.reported_trees,
-                &self.shell.region_workspaces(cx),
-            )
-        {
+        if !topology.should_adopt(unused, &self.reported_trees, &self.shell.region_workspaces(cx)) {
             tracing::info!("window already has a layout; ignoring the server workspace tree");
             return false;
         }
@@ -9435,11 +9501,11 @@ impl TerminalView {
         // Attach every visible pane's session; the focused pane's goes last so
         // it ends up as the active (typed-into) session.
         let focused = self.shell.focused_session(cx);
-        for session_id in visible.iter().filter(|id| Some(**id) != focused) {
-            self.attach(*session_id, cx);
-        }
-        if let Some(session_id) = focused {
-            self.attach(session_id, cx);
+        // The layout put it there, not the user, so an intent the reader has
+        // posted meanwhile is kept.
+        for session_id in visible.into_iter().filter(|id| Some(*id) != focused).chain(focused) {
+            self.shared.focus.follow_layout(session_id);
+            self.stream_session(session_id, cx);
         }
         // Now that every pane session is attached, any publish resize and
         // snapshot are authorised. `stream_session` already cached each exact
@@ -9463,10 +9529,14 @@ impl TerminalView {
     /// the root region's workspace ID before the first `SessionList`, a pane
     /// whose session exited, and a freshly created session that has no pane
     /// yet — and each is settled here rather than from the reader, which must
-    /// never touch GPUI entities. During a cold-restart replay, only
-    /// `fill_pending_panes` consumes pending panes: the active session is the
-    /// newest arrival while replay panes and launches are FIFO.
+    /// never touch GPUI entities.
+    ///
+    /// The reader publishes a session as launch id, strip entry, focus intent.
+    /// The pass reads the three once each and in reverse, so a session an
+    /// intent names is in the strip, and one in the strip has its launch id.
+    /// Whatever arrives after that is left whole for the next pass.
     fn reconcile_panes(&mut self, cx: &mut Context<Self>) {
+        let shown = self.shared.focus.take_up();
         // A create the server refused gives back what it queued before
         // anything below can pair it with some other session: the binding
         // here, the pane once workspace metadata has been applied.
@@ -9484,12 +9554,10 @@ impl TerminalView {
         // The *server's* id for the first region, not the shell's: the shell is
         // still on its client-minted id at this point, and this is the frame
         // that replaces it.
-        let seed = self
-            .shared
-            .tabs
-            .lock()
-            .ok()
-            .and_then(|tabs| tabs.regions().first().map(|region| region.workspace_id));
+        let tabs = self.shared.tabs.lock().map(|tabs| tabs.clone()).unwrap_or_default();
+        let arrived = tabs.live_session_ids();
+        self.report_session_launches(&arrived);
+        let seed = tabs.regions().first().map(|region| region.workspace_id);
         if let Some(workspace_id) = seed {
             changed |= self.shell.adopt_server_workspace(workspace_id, cx);
         }
@@ -9498,27 +9566,13 @@ impl TerminalView {
         // its session is adopted below and moved into that server workspace.
         changed |= self.adopt_workspace_info(cx);
         changed |= self.retire_refused_panes(cx);
-        self.report_session_launches();
-        // A workspace split has one provisional pane waiting for its seed tab.
-        // Bind that FIFO answer before normal tab synchronization can create a
-        // tree in the source workspace it is about to leave.
-        if !self.shell.has_pending()
-            && let Ok(tabs) = self.shared.tabs.lock()
-        {
-            changed |= self.shell.sync_tabs(&tabs, cx);
-        }
-        let (live, workspaces_with_tabs) = self.shared.tabs.lock().map_or_else(
-            |_| (HashSet::new(), HashSet::new()),
-            |tabs| {
-                (
-                    tabs.live_session_ids().into_iter().collect::<HashSet<SessionId>>(),
-                    tabs.regions()
-                        .iter()
-                        .map(|region| region.workspace_id)
-                        .collect::<HashSet<WorkspaceId>>(),
-                )
-            },
-        );
+        let live: HashSet<SessionId> = arrived.iter().copied().collect();
+        // Answers go first: nothing below can then retire a tab whose split
+        // has just been answered, grow a tree in the workspace a seed is about
+        // to leave, or take an answer for a tab of its own.
+        let answered = self.place_answers(&arrived, cx);
+        changed |= !answered.is_empty();
+        changed |= self.sync_edited_strip(&live, cx);
         // The retain pass is skipped on the frame an adoption rebuilt the
         // regions: the reader parks the tree before it rebuilds the strip, so
         // this frame's strip can predate the adopted layout, and judging fresh
@@ -9526,6 +9580,11 @@ impl TerminalView {
         // server they were just restored from. Next frame both are current.
         if !live.is_empty() && !adopted {
             self.retire_scrollbars(&live);
+            // Read again: placing a seed has moved it to its own workspace.
+            let workspaces_with_tabs = self.shared.tabs.lock().map_or_else(
+                |_| HashSet::new(),
+                |strip| strip.regions().iter().map(|region| region.workspace_id).collect(),
+            );
             let retired = self.shell.retain_sessions(&live, &workspaces_with_tabs, cx);
             for workspace_id in retired.closed_regions {
                 self.close_workspace(workspace_id);
@@ -9540,23 +9599,19 @@ impl TerminalView {
         // adoption pass immediately below.
         let shell_focus =
             self.shell.focused_session(cx).filter(|session_id| live.contains(session_id));
-        let settled = self.shared.focus.settle(|current| {
+        let focused = self.shared.focus.settle(|current| {
             active_session_after_pane_reconcile(
                 current,
                 current.is_some_and(|session_id| live.contains(&session_id)),
                 shell_focus,
             )
         });
-        // A replay queues every pane and the focused session is the newest
-        // `SessionCreated`. Let `fill_pending_panes` pair the FIFO launches and
-        // panes instead.
-        let (placed, opened) = self.adopt_focused_session(settled, cx);
+        let settled = Settled { focused, shown };
+        let (placed, opened) = self.adopt_focused_session(settled, &answered, cx);
         changed |= placed;
-        if let Ok(tabs) = self.shared.tabs.lock() {
-            changed |= self.shell.sync_tabs(&tabs, cx);
-        }
-        changed |= self.fill_empty_region_panes(cx);
-        changed |= self.fill_pending_panes(cx);
+        changed |= self.sync_edited_strip(&live, cx);
+        changed |= self.fill_empty_region_panes(&live, cx);
+        changed |= self.finish_replay(&arrived, cx);
         changed |= self.align_focus_with_layout(settled, opened, &live, cx);
         if changed {
             self.publish_pane_sizes(cx);
@@ -9564,31 +9619,50 @@ impl TerminalView {
         }
     }
 
+    /// Sync the tab trees with the strip as this pass has edited it: the pass
+    /// re-files and promotes entries itself.
+    ///
+    /// Skipped when the reader has filed a session since the pass read the
+    /// strip (`live`). Its launch was not read, so its tab could take a tree
+    /// that waits for another; the next pass syncs both.
+    fn sync_edited_strip(&mut self, live: &HashSet<SessionId>, cx: &mut Context<Self>) -> bool {
+        let Ok(tabs) = self.shared.tabs.lock() else { return false };
+        tabs.live_session_ids().iter().all(|id| live.contains(id))
+            && self.shell.sync_tabs(&tabs, cx)
+    }
+
     /// Give the focused session a pane if it has none, reporting whether a
     /// pane took it and, when the reader attached it in this pass as a tab of
     /// its own, that session.
     ///
     /// The second answer is what lets the attach move the window's focus
-    /// ([`Self::align_focus_with_layout`]). It is `None` for a session that
-    /// went into a pane some request queued: a split's answer, or the seed of
-    /// a workspace split, belongs to the pane that asked for it and takes the
-    /// keyboard only while that pane is still the one the window focuses. It
-    /// is `None` during a replay too, whose answers arrive in launch order.
+    /// ([`Self::align_focus_with_layout`]). It is `None` for a session in
+    /// `answered`, the ones that went into a pane some request queued: the
+    /// seed of a workspace split belongs to the pane that asked for it and
+    /// takes the keyboard only while that pane is still the one the window
+    /// focuses. It is `None` during a replay too, whose answers arrive in
+    /// launch order.
     fn adopt_focused_session(
         &mut self,
         settled: Settled,
+        answered: &[SessionId],
         cx: &mut Context<Self>,
     ) -> (bool, Option<SessionId>) {
         let replaying = self.restore.is_replaying();
-        let opened = settled.shown.filter(|_| !replaying);
+        let opened = settled.shown.filter(|id| !replaying && !answered.contains(id));
         let unplaced =
             tab_adoption_candidate(replaying, settled.focused, &self.shell.assigned_sessions());
         let Some(session_id) = unplaced else { return (false, opened) };
-        match self.adopt_unplaced_session(session_id, cx) {
-            Adoption::None => (false, opened),
-            Adoption::QueuedPane => (true, None),
-            Adoption::Tab => (true, opened),
+        let Some(pane) = self.tab_adoption_pane(session_id, cx) else { return (false, opened) };
+        if self.shell.pane_session(pane).is_some() {
+            // Only a tab without a region gets here. It joins this one, and
+            // the strip sync that follows gives it a tree of its own.
+            self.follow_session_to_region(pane, session_id, cx);
+            return (true, opened);
         }
+        self.adopt_session(pane, session_id, cx);
+        self.follow_session_to_region(pane, session_id, cx);
+        (true, opened)
     }
 
     /// Bring the focused session and the window's pane focus back together
@@ -9654,23 +9728,65 @@ impl TerminalView {
         }
     }
 
-    /// Give a session that has no pane anywhere the pane it belongs in,
-    /// reporting which kind of pane took it.
+    /// Give every session in `arrived` that answers one of this window's
+    /// requests the pane that asked for it, returning those sessions.
     ///
-    /// A split queued the pane that asked for this session; anything else (a
-    /// new tab, a reattach, a refocus after an exit) belongs in its own
-    /// region's focused pane ([`Self::tab_adoption_pane`]).
-    fn adopt_unplaced_session(
-        &mut self,
-        session_id: SessionId,
-        cx: &mut Context<Self>,
-    ) -> Adoption {
-        let queued = self.shell.take_pending_for(session_id, cx);
-        let pane = queued.or_else(|| self.tab_adoption_pane(session_id, cx).map(|(_, pane)| pane));
-        let Some(pane) = pane else { return Adoption::None };
+    /// A pane only waits because something asked the server for a session to
+    /// put in it: a split, a workspace split's seed, or a cold-restart replay.
+    /// The reader has recorded which launch each answer is for, so answers are
+    /// matched by launch id and never by the order they arrive in. A session
+    /// whose pane is gone, with nobody having closed it, becomes a tab: its
+    /// shell must not run where nobody can see it.
+    fn place_answers(&mut self, arrived: &[SessionId], cx: &mut Context<Self>) -> Vec<SessionId> {
+        let mut answered = Vec::new();
+        if !self.shell.has_pending() {
+            return answered;
+        }
+        for session_id in arrived.iter().copied() {
+            match self.shell.take_pending_for(session_id, cx) {
+                QueuedPane::Waiting(pane) => self.fill_queued_pane(pane, session_id, cx),
+                QueuedPane::Gone => self.promote_in_background(session_id),
+                QueuedPane::NotAsked => continue,
+            }
+            answered.push(session_id);
+        }
+        answered
+    }
+
+    /// Turn a pane session into a tab of its region, which goes on showing the
+    /// tab it shows.
+    fn promote_in_background(&self, session_id: SessionId) {
+        let region = self.shared.tabs.lock().ok().and_then(|tabs| {
+            tabs.workspace_of(session_id).filter(|_| tabs.region_of_tab(session_id).is_none())
+        });
+        let Some(region) = region else { return };
+        self.promote_pane_tabs(&[session_id]);
+        if let Some(shown) = self.shell.region_shown_session(region)
+            && let Ok(mut tabs) = self.shared.tabs.lock()
+        {
+            tabs.show(shown);
+        }
+    }
+
+    /// Show `session_id` in the pane that was queued for it.
+    ///
+    /// A split whose answer was lost with its connection is first seen in a
+    /// `SessionList`, which cannot tell a pane from a tab: the strip gives it
+    /// up here, and it is attached, which its create did for a connection that
+    /// is gone.
+    fn fill_queued_pane(&mut self, pane: PaneId, session_id: SessionId, cx: &mut Context<Self>) {
+        if self.shell.is_split_pane(pane, session_id, cx)
+            && let Ok(mut tabs) = self.shared.tabs.lock()
+            && let Some(workspace_id) = tabs.region_of_tab(session_id)
+        {
+            tabs.insert_pane(session_id, workspace_id);
+        }
+        let attached = self.shared.attached.lock().is_ok_and(|ids| ids.contains(&session_id));
         self.adopt_session(pane, session_id, cx);
         self.follow_session_to_region(pane, session_id, cx);
-        if queued.is_some() { Adoption::QueuedPane } else { Adoption::Tab }
+        if !attached {
+            self.stream_session(session_id, cx);
+        }
     }
 
     /// Hand each empty pane the session of the tab whose tree it belongs to.
@@ -9682,18 +9798,13 @@ impl TerminalView {
     /// can never paint one tab's session into another tab's pane. Streaming
     /// (attach + subscribe) is done without touching the active session,
     /// because the refilled region may not be the one the user is typing in.
-    fn fill_empty_region_panes(&mut self, cx: &mut Context<Self>) -> bool {
-        let empties = self.shell.empty_unpending_panes(cx);
-        if empties.is_empty() {
-            return false;
-        }
-        let live: HashSet<SessionId> = self
-            .shared
-            .tabs
-            .lock()
-            .map_or_else(|_| HashSet::new(), |tabs| tabs.live_session_ids().into_iter().collect());
+    fn fill_empty_region_panes(
+        &mut self,
+        live: &HashSet<SessionId>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let mut changed = false;
-        for (workspace_id, tab, pane) in empties {
+        for (workspace_id, tab, pane) in self.shell.empty_unpending_panes(cx) {
             if !live.contains(&tab) || self.shell.shown_sessions(cx).contains(&tab) {
                 continue;
             }
@@ -9737,46 +9848,14 @@ impl TerminalView {
         }
     }
 
-    /// Hand every still-queued pane one of the sessions that has arrived but is
-    /// not on screen yet.
-    ///
-    /// A pane is only pending because something explicitly asked the server for
-    /// a session to put in it — a split, or a cold-restart replay. The
-    /// active-session path above adopts one such answer per pass, which is
-    /// enough for a split but not for a replay: five `CreateSession` frames come
-    /// back faster than five ticks, so four of the five panes would stay empty
-    /// and their sessions would live on as tabs with nowhere to render.
-    /// Gated on a replay being in flight, because outside one the pairing would
-    /// be wrong: a split's pending pane must get the session that split asked
-    /// for, not whichever older tab happens to have no pane. A replay starts
-    /// from a server with nothing, so every unshown session it sees is one of
-    /// its own answers.
-    fn fill_pending_panes(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.restore.is_replaying() {
+    /// End a cold-restart replay once every restored pane has its answer.
+    fn finish_replay(&mut self, arrived: &[SessionId], cx: &mut Context<Self>) -> bool {
+        if !self.restore.is_replaying() || self.shell.has_pending() {
             return false;
         }
-        let mut changed = false;
-        let assigned = self.shell.assigned_sessions();
-        let unshown: Vec<SessionId> = self.shared.tabs.lock().map_or_else(
-            |_| Vec::new(),
-            |tabs| {
-                tabs.live_session_ids().into_iter().filter(|id| !assigned.contains(id)).collect()
-            },
-        );
-        for session_id in unshown {
-            // By launch id where the server reported one, in arrival order
-            // otherwise; a session no pane waits on is left for the strip.
-            let Some(pane) = self.shell.take_pending_for(session_id, cx) else { continue };
-            self.adopt_session(pane, session_id, cx);
-            self.follow_session_to_region(pane, session_id, cx);
-            changed = true;
-        }
-        if !self.shell.has_pending() {
-            tracing::info!("cold-restart replay filled every restored pane");
-            self.restore.finish_replay();
-            changed |= self.show_restored_active_tabs(cx);
-        }
-        changed
+        tracing::info!("cold-restart replay filled every restored pane");
+        self.restore.finish_replay();
+        self.show_restored_active_tabs(arrived, cx)
     }
 
     /// Put each replayed region back on the tab its snapshot had active.
@@ -9785,11 +9864,12 @@ impl TerminalView {
     /// ends on the last tab of each region whatever the snapshot recorded. The
     /// layout is synced here rather than a frame later so the same pass
     /// settles the keyboard onto the tab that is now on screen.
-    fn show_restored_active_tabs(&mut self, cx: &mut Context<Self>) -> bool {
+    fn show_restored_active_tabs(&mut self, arrived: &[SessionId], cx: &mut Context<Self>) -> bool {
         let active = self.shell.take_restored_active_tabs();
         let Ok(mut tabs) = self.shared.tabs.lock() else { return false };
         let shown = active.into_iter().filter(|tab| tabs.show(*tab).is_some()).count();
-        shown > 0 && self.shell.sync_tabs(&tabs, cx)
+        drop(tabs);
+        shown > 0 && self.sync_edited_strip(&arrived.iter().copied().collect(), cx)
     }
 
     /// Fold every parked `WorkspaceInfo` onto the region it names.
@@ -9850,10 +9930,11 @@ impl TerminalView {
         if let Some(displaced) = self.shell.assign_session(pane, session_id, cx) {
             tracing::debug!(%displaced, pane = pane.raw(), "pane switched session");
         }
-        // A restored tab whose own root was refused is taken over by the first
-        // session placed in it, which the strip has only as a pane so far.
-        let promoted = self.shell.take_promoted_tabs();
-        self.promote_pane_tabs(&promoted);
+        // A tab whose own root was refused or has ended is taken over by the
+        // first session placed in it, which the strip has only as a pane so far.
+        for promoted in self.shell.take_promoted_tabs() {
+            self.promote_in_background(promoted);
+        }
         if let Ok(mut attached) = self.shared.attached.lock() {
             attached.insert(session_id);
         }
@@ -12716,8 +12797,14 @@ impl TerminalView {
             .cursor_pointer()
             .child("\u{00D7}")
             .on_mouse_down(MouseButton::Left, |_, _win, ctx| ctx.stop_propagation())
-            .on_click(cx.listener(move |view, _, _window, _ctx| {
-                view.close_session(session_id, "tab close dropped");
+            .on_click(cx.listener(move |view, _, _window, ctx| {
+                // Its only session takes the tab with it, waiting splits
+                // included. Beside other sessions the tab lives on.
+                if view.shell.close_tab_sessions(session_id, ctx) == [session_id] {
+                    view.close_tab(session_id, ctx);
+                } else {
+                    view.close_session(session_id, "tab close dropped");
+                }
             }))
             .into_any_element()
     }
@@ -13137,7 +13224,9 @@ impl TerminalView {
         {
             cx.notify();
         }
-        if self.forward_mouse_motion(event) {
+        // A selection drag owns the pointer even over a pane that tracks it.
+        if !matches!(self.pointer.drag, GridDrag::Selecting(_)) && self.forward_mouse_motion(event)
+        {
             return;
         }
         self.extend_selection(event.position, cx);
@@ -13168,10 +13257,7 @@ impl TerminalView {
     /// End the client's own gesture, which only the left button starts.
     fn end_left_gesture(&mut self, cx: &mut Context<Self>) {
         match std::mem::replace(&mut self.pointer.drag, GridDrag::Idle) {
-            GridDrag::Selecting => {
-                self.with_focused_grid(DisplayOnlyTerminal::end_selection_drag);
-                self.finish_selection(cx);
-            }
+            GridDrag::Selecting(session_id) => self.finish_selection(session_id, cx),
             GridDrag::JumpButton(_) => cx.notify(),
             GridDrag::ScrollbarThumb(session_id) => self.release_scrollbar(session_id, cx),
             // The press already opened a link, or a divider was dragged: the
@@ -13196,8 +13282,8 @@ impl TerminalView {
         self.pointer.release_while_held = false;
         self.release_forwarded_buttons();
         match std::mem::replace(&mut self.pointer.drag, GridDrag::Idle) {
-            GridDrag::Selecting => {
-                self.with_focused_grid(DisplayOnlyTerminal::end_selection_drag);
+            GridDrag::Selecting(session_id) => {
+                self.with_session_grid(session_id, DisplayOnlyTerminal::end_selection_drag);
             }
             GridDrag::JumpButton(_) => cx.notify(),
             GridDrag::ScrollbarThumb(session_id) => self.release_scrollbar(session_id, cx),
@@ -13345,12 +13431,12 @@ impl TerminalView {
     /// Drop long-lived pane chrome for sessions that no longer exist.
     ///
     /// A closed tab must not leave its fade timer, focus handle, or an in-flight
-    /// scrollbar drag behind. Painted bounds have a shorter lifetime and are
+    /// scrollbar or selection drag behind. Painted bounds have a shorter lifetime and are
     /// retired from the current placements in [`Self::prepare_pane_surfaces`].
     fn retire_scrollbars(&mut self, live: &HashSet<SessionId>) {
         self.scrollbars.panes.retain(|session_id, _| live.contains(session_id));
         self.jump_button_focus.retain(|session_id, _| live.contains(session_id));
-        if let GridDrag::ScrollbarThumb(session) = self.pointer.drag
+        if let GridDrag::ScrollbarThumb(session) | GridDrag::Selecting(session) = self.pointer.drag
             && !live.contains(&session)
         {
             self.pointer.drag = GridDrag::Idle;
@@ -16058,7 +16144,7 @@ impl TerminalView {
     /// send leaves through [`Self::flush_beads_outbox`].
     fn sync_beads_board_strips(&mut self, cx: &App) {
         let live = self.beads_live_regions(cx);
-        let panel_workspaces = self
+        let mut panel_workspaces = self
             .shared
             .beads_panels
             .lock()
@@ -16076,6 +16162,8 @@ impl TerminalView {
             .map(|mut boards| {
                 boards.retain_regions(&live);
                 let mut visible = boards.visible();
+                // A lost edit's notice can outlast its project; its board cannot.
+                panel_workspaces.retain(|workspace_id| live.contains(workspace_id));
                 include_open_panel_boards(&mut visible, &panel_workspaces, &boards);
                 strips = visible
                     .iter()
@@ -16607,6 +16695,15 @@ impl TerminalView {
         (view, false)
     }
 
+    /// The region a workspace's panel or toast hangs in. A lost edit's notice
+    /// outlives a closed region, so it moves to the focused one.
+    fn panel_slot(&self, workspace_id: WorkspaceId, cx: &App) -> Option<(WorkspaceId, Rect)> {
+        let viewport = self.pane_viewport();
+        [workspace_id, self.shell.focused_workspace_id(cx)]
+            .into_iter()
+            .find_map(|slot| Some((slot, self.shell.workspace_rect(slot, viewport, cx)?)))
+    }
+
     /// One board-store read for the values a panel overlay needs: the pin,
     /// the strip height, and the shared text scale.
     fn board_geometry(&self, workspace_id: WorkspaceId) -> Option<(bool, f32, f32)> {
@@ -16637,15 +16734,12 @@ impl TerminalView {
             .unwrap_or_default();
         let live: HashSet<WorkspaceId> = layers.iter().map(|(id, ..)| *id).collect();
         self.beads_panel_views.retain(|workspace_id, _| live.contains(workspace_id));
-        let viewport = self.pane_viewport();
         let animations = AnimationSettings::from_config(&self.config.config().config);
         let mut out = Vec::with_capacity(layers.len());
         for (workspace_id, panel, notice, disclosure) in layers {
-            let Some(region) = self.shell.workspace_rect(workspace_id, viewport, cx) else {
-                continue;
-            };
-            let Some((pinned, height, scale)) = self.board_geometry(workspace_id) else { break };
-            let Some(board) = self.beads_board_rect(workspace_id, pinned, height, cx) else {
+            let Some((slot, region)) = self.panel_slot(workspace_id, cx) else { continue };
+            let Some((pinned, height, scale)) = self.board_geometry(slot) else { break };
+            let Some(board) = self.beads_board_rect(slot, pinned, height, cx) else {
                 continue;
             };
             let inputs = PanelLayerInputs {
@@ -16722,23 +16816,14 @@ impl TerminalView {
         Some((pane, anchor))
     }
 
-    /// Never send a decision from a previous connection to its replacement:
-    /// a consent modal that connection raised comes down unanswered.
-    fn dismiss_retired_consent(&mut self, cx: &mut Context<Self>) {
-        if self.take_retired_consent()
-            && self.dialog.as_ref().is_some_and(|open| open.reply.is_consent())
-        {
+    /// Never send a decision from a previous connection to its replacement: a
+    /// prompt that connection raised comes down unanswered.
+    fn dismiss_void_prompt(&mut self, cx: &mut Context<Self>) {
+        let asked_on = self.dialog.as_ref().and_then(|open| open.reply.asked_on());
+        if asked_on.is_some_and(|epoch| epoch != self.sink.prompt_epoch()) {
             self.dialog = None;
             cx.notify();
         }
-    }
-
-    /// Consume the remote connection's "consent prompts are void" signal.
-    fn take_retired_consent(&self) -> bool {
-        self.shared
-            .remote_target
-            .as_ref()
-            .is_some_and(|target| target.recovery.take_retired_consent())
     }
 
     fn remote_recovering(&self) -> bool {
@@ -17618,6 +17703,7 @@ fn prepare_window_backend(
         server_topology: Arc::new(Mutex::new(None)),
         clipboard: Arc::new(Mutex::new(ClipboardBridge::default())),
         agent_prompt: Arc::new(Mutex::new(AgentPromptSlot::default())),
+        emptied: Arc::default(),
         remote: Arc::new(Mutex::new(RemoteChrome::new())),
         beads_boards: Arc::new(Mutex::new(BeadsBoards::default())),
         beads_panels: Arc::new(Mutex::new(BeadsPanels::default())),
@@ -18924,7 +19010,12 @@ fn redial_for_reclaim(reclaim: &AtomicBool, reclaiming: &mut bool) -> bool {
     false
 }
 
+/// Settle what the connection that just ended leaves behind, reporting whether
+/// it was ever up.
 fn connection_ended(ctx: &IpcThread) -> bool {
+    if let Ok(mut remote) = ctx.shared.remote.lock() {
+        remote.retire_correlated_actions();
+    }
     if !ctx.shared.connected.swap(false, Ordering::AcqRel) {
         return false;
     }
@@ -18935,6 +19026,34 @@ fn connection_ended(ctx: &IpcThread) -> bool {
         ctx.shared.generation.bump();
     }
     true
+}
+
+/// Settle what the stream that just ended leaves behind, whether or not the
+/// connection was ever called up: the input written to it, and every question
+/// it asked, parked or on screen.
+///
+/// The server gave up on those questions when the stream went. A restarted one
+/// counts its request ids from the start again, so a late answer could approve
+/// another program's clipboard request, another agent's call or another device.
+/// The slots are cleared before the outbox advances the prompt epoch, so a
+/// question taken from its slot before the clear carries the old epoch: its
+/// modal is closed by the next tick and its answer is not sent.
+fn end_stream(ctx: &IpcThread) {
+    if let Ok(mut bridge) = ctx.shared.clipboard.lock() {
+        *bridge = ClipboardBridge::default();
+    }
+    if let Ok(mut prompts) = ctx.shared.agent_prompt.lock() {
+        *prompts = AgentPromptSlot::default();
+    }
+    if let Ok(mut lan) = ctx.shared.lan.lock() {
+        lan.drop_approvals();
+    }
+    if let Ok(mut share) = ctx.shared.share.lock() {
+        share.drop_prompt();
+    }
+    ctx.sink.end_prompt_epoch();
+    ctx.sink.discard_connection_input();
+    ctx.shared.generation.bump();
 }
 
 /// Connect to this machine's own server over the local Unix socket.
@@ -19213,10 +19332,7 @@ where
             result.map(|never| match never {})
         }
     };
-    // A fully written create may never have been acknowledged. Invalidate
-    // before any redial can dispatch replies against the surviving FIFO.
-    ctx.sink.invalidate_pending_create_origin();
-    ctx.sink.discard_connection_input();
+    end_stream(ctx);
     result
 }
 
@@ -19228,24 +19344,23 @@ where
 /// - [`ConnectionScoped`] is replaced whole: the negotiated capabilities and
 ///   the agent-activity set.
 /// - The sink waits for this connection's `Welcome` before it lets input out,
-///   and trusts create answers by arrival order again unless a create from
-///   the old stream is still unanswered.
+///   and marks the creates the old stream took with it for the first
+///   `SessionList` to settle ([`settle_earlier_creates`]).
 /// - The lost-control banner and the sever reason are retired. Both were
 ///   delivered on the old stream, and the server says so again, right after
 ///   `Welcome`, on every connection that lands on a window someone else
 ///   holds. A claim that got its window back is never told it was displaced.
 ///
 /// What a stream leaves behind when it ENDS is not here, because it must not
-/// run for a dial that never produced one: the unprovable create origin and
-/// the unsent input ([`serve_connection`]'s tail) and the in-flight transfers
+/// run for a dial that never produced one: the unsent input and unanswered
+/// prompts ([`end_stream`]), and the in-flight transfers and correlated actions
 /// ([`connection_ended`]). Nor is what only `Welcome` can answer
-/// ([`on_welcome`]) or the remote consent policy
-/// ([`remote_connection::Recovery`]).
+/// ([`on_welcome`]).
 fn begin_connection(ctx: &IpcThread) {
     *ctx.shared.connection.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
         ConnectionScoped::default();
     ctx.sink.reset_session_controls();
-    ctx.sink.renew_create_origin();
+    ctx.sink.mark_earlier_creates();
     if let Ok(mut remote) = ctx.shared.remote.lock() {
         remote.retire_link();
     }
@@ -20154,6 +20269,24 @@ fn request_permanent_window_close(lifecycle: &Mutex<WindowLifecycle>, sink: &Ipc
     }
 }
 
+/// Close a window whose last shell has ended, unless a shell it asked for is
+/// still on its way: the server would end that one with the window. Runs again
+/// when such a create is refused or cancelled.
+// @lat: [[client#Client#Dialogs#Close Dialog#A shell on its way keeps the window]]
+fn close_emptied_window(shared: &Shared, sink: &IpcSink) {
+    let is_empty = shared.emptied.load(Ordering::Acquire)
+        && shared.tabs.lock().is_ok_and(|tabs| tabs.is_empty());
+    if !is_empty || sink.awaits_create() {
+        return;
+    }
+    if shared.remote_target.is_none() {
+        request_permanent_window_close(&shared.lifecycle, sink);
+    } else if let Ok(mut lifecycle) = shared.lifecycle.lock() {
+        lifecycle.on_quit_requested();
+    }
+    shared.generation.bump();
+}
+
 /// Apply `mutate` to the shared feature-014 LAN chrome and request a repaint.
 ///
 /// Same failure contract as [`update_ai_chrome`]. The repaint matters here for
@@ -20926,8 +21059,8 @@ fn session_activation(
 /// old (assigned, merely hidden) session was adopted into the new tab's own
 /// pane, and the new session was left with no pane at all, so the "new" tab
 /// kept painting the old content and clicks on it looked dead. A replay
-/// adopts nothing here; its panes pair with sessions through the FIFO
-/// [`TerminalView::fill_pending_panes`].
+/// adopts nothing here; its panes take their answers in
+/// [`TerminalView::place_answers`].
 fn tab_adoption_candidate(
     replaying: bool,
     active: Option<SessionId>,
@@ -20937,17 +21070,6 @@ fn tab_adoption_candidate(
         return None;
     }
     active.filter(|session| !assigned.contains(session))
-}
-
-/// Where [`TerminalView::adopt_unplaced_session`] put a session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Adoption {
-    /// No pane could take it yet.
-    None,
-    /// The pane a split, or a workspace split's seed, had queued for it.
-    QueuedPane,
-    /// Its own tab's pane.
-    Tab,
 }
 
 fn active_session_after_pane_reconcile(
@@ -20970,7 +21092,15 @@ fn on_session_exited(
     }
     update_ai_chrome(ctx, |ai| ai.forget(session_id));
     on_agent_activity(ctx, session_id, false);
-    update_chrome_metadata(ctx, |metadata| metadata.forget_session(session_id));
+    update_chrome_metadata(ctx, |metadata| {
+        // A split may end before a pass has placed it. Its pane then waits for
+        // a session that will not come, as after a refusal.
+        let launch_id = metadata.session(session_id).and_then(|session| session.launch_id.clone());
+        if let Some(launch_id) = launch_id {
+            ctx.sink.retire_launch(launch_id);
+        }
+        metadata.forget_session(session_id);
+    });
     // A toast outliving the pane it points at is a click that can only land
     // nowhere, so the exit retires it on the same path that forgets the chrome.
     queue_ai_notice(ctx, AiNotice::Cleared { session_id });
@@ -20986,16 +21116,16 @@ fn on_session_exited(
     if let Ok(mut marks) = ctx.shared.prompt_marks.lock() {
         marks.forget(session_id);
     }
+    if let Ok(mut bridge) = ctx.shared.clipboard.lock() {
+        bridge.forget_session(session_id);
+    }
     let (refocused, tabs_empty) = ctx.shared.tabs.lock().map_or((None, false), |mut tabs| {
         let refocused = tabs.remove(session_id);
         (refocused, tabs.is_empty())
     });
     if existed && tabs_empty {
-        if ctx.is_remote {
-            update_lifecycle(ctx, WindowLifecycle::on_quit_requested);
-        } else {
-            request_permanent_window_close(&ctx.shared.lifecycle, &ctx.sink);
-        }
+        ctx.shared.emptied.store(true, Ordering::Release);
+        close_emptied_window(&ctx.shared, &ctx.sink);
     }
     match session_exit_focus(attached, session_id, refocused) {
         SessionExitFocus::Preserve => {}
@@ -21303,7 +21433,8 @@ async fn dispatch_server_message(
                 share.set_session_controls(holders, &requests, devices);
             });
         }
-        ServerMessage::SessionList { sessions, workspaces, workspace_tree } => {
+        ServerMessage::SessionList { mut sessions, workspaces, workspace_tree } => {
+            withhold_cancelled_sessions(ctx, &mut sessions, first_session_list)?;
             if let Some(tree) = workspace_tree.as_ref() {
                 file_tree_pane_sessions(ctx, tree);
             }
@@ -21664,15 +21795,95 @@ fn on_session_list(
         }),
     );
     update_chrome_metadata(ctx, |metadata| {
+        // No exit was sent for a session that ended while the link was down.
+        for launch_id in metadata.ended_launches(sessions) {
+            ctx.sink.retire_launch(launch_id);
+        }
         metadata.seed_from_session_list(sessions, workspaces);
     });
     if first_on_connection {
+        settle_earlier_creates(ctx, sessions)?;
         seed_ai_chrome_from_session_list(ctx, sessions);
         reattach_visible_sessions(ctx, sessions)?;
     }
     let attached = ctx.shared.focus.current();
     sync_tab_strip(ctx, sessions, attached)?;
+    // Only now does the strip have the shells that started before a redial.
+    close_emptied_window(&ctx.shared, &ctx.sink);
     request_initial_session(ctx, sessions.len(), first_on_connection)
+}
+
+/// Close the session that answers a create whose pane the user closed, and
+/// retire the create like a refused one. `false`, and nothing done, unless
+/// `launch_id` is on record as cancelled.
+///
+/// The close is queued first: should it fail, the record outlives this
+/// connection and the next one's first list settles it.
+fn close_cancelled_create(
+    ctx: &ReaderCtx,
+    launch_id: &str,
+    session_id: SessionId,
+) -> Result<bool, String> {
+    if !ctx.sink.is_cancelled(launch_id) {
+        return Ok(false);
+    }
+    ctx.sink.close_session(session_id).map_err(|error| error.to_string())?;
+    tracing::info!(%session_id, "closing the session of a split closed before its answer");
+    fail_refused_create(ctx, launch_id);
+    if let Ok(mut tabs) = ctx.shared.tabs.lock() {
+        tabs.remove(session_id);
+    }
+    Ok(true)
+}
+
+/// Take the sessions of cancelled creates out of a `SessionList` before
+/// anything files them.
+///
+/// On a connection's first list that is the only answer such a create will
+/// get, so its session is closed. On a later one its `SessionCreated` follows.
+fn withhold_cancelled_sessions(
+    ctx: &ReaderCtx,
+    sessions: &mut Vec<SessionInfo>,
+    first_on_connection: bool,
+) -> Result<(), String> {
+    let cancelled = |session: &mut SessionInfo| {
+        session.launch_id.as_deref().is_some_and(|launch_id| ctx.sink.is_cancelled(launch_id))
+    };
+    for session in sessions.extract_if(.., cancelled) {
+        if first_on_connection && let Some(launch_id) = &session.launch_id {
+            close_cancelled_create(ctx, launch_id, session.session_id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Settle every create written on an earlier connection.
+///
+/// Its answer went to a stream that is gone, or was never sent: a displaced
+/// client's frames are dropped without a word. The first list of the new
+/// connection is the last word on it. A launch the list names was started, and
+/// the view gives the session the pane that waits for it. Any other is retired
+/// as if the server had refused it by name. An older server and a remote host
+/// name no launches, so there a session that was started stays the ordinary tab
+/// the list makes of it.
+fn settle_earlier_creates(ctx: &ReaderCtx, sessions: &[SessionInfo]) -> Result<(), String> {
+    for launch_id in ctx.sink.earlier_creates() {
+        let started =
+            sessions.iter().find(|session| session.launch_id.as_deref() == Some(&*launch_id));
+        let Some(session) = started else {
+            fail_refused_create(ctx, &launch_id);
+            continue;
+        };
+        if let Some((PendingCreate::Tab(completion) | PendingCreate::Pane(completion), _)) =
+            ctx.sink.claim_named_create(&launch_id)
+        {
+            report_created_session_completion(completion, session.session_id);
+        } else {
+            // Cancelled since the list was filtered.
+            close_cancelled_create(ctx, &launch_id, session.session_id)?;
+        }
+    }
+    Ok(())
 }
 
 /// File every session the server's tree keeps inside a tab's pane split as a
@@ -22006,8 +22217,8 @@ fn on_workspace_move_result(ctx: &ReaderCtx, move_id: u64, result: WorkspaceMove
     }
 }
 
-/// Log one server rejection as window status, and show one that names no
-/// create to the user.
+/// Log one server rejection as window status and show it to the user, since a
+/// refused tab or split otherwise closes without a word.
 ///
 /// A refusal that names the `CreateSession` it refuses retires exactly that
 /// request, so every other pairing is left as it was. One that names nothing
@@ -22021,12 +22232,11 @@ fn on_server_error(ctx: &ReaderCtx, message: &str, create_launch_id: Option<&str
     if let Some(launch_id) = create_launch_id {
         ctx.shared.note_named_answer();
         fail_refused_create(ctx, launch_id);
-    } else {
-        if !ctx.shared.names_answers() {
-            ctx.sink.invalidate_pending_create_origin();
-        }
-        park_server_error(ctx, message);
+    } else if !ctx.shared.names_answers() {
+        ctx.sink.invalidate_pending_create_origin();
     }
+    close_emptied_window(&ctx.shared, &ctx.sink);
+    park_server_error(ctx, message);
     log_window_status(&ctx.shared.generation, message);
 }
 
@@ -22037,7 +22247,7 @@ const SERVER_ERROR_TOAST_CHARS: usize = 160;
 /// ticking must not grow the queue without bound.
 const MAX_PARKED_SERVER_ERRORS: usize = 8;
 
-/// Park an unnamed server error for [`TerminalView::poll_server_errors`].
+/// Park a server error for [`TerminalView::poll_server_errors`].
 ///
 /// The text is the sending server's, and on a remote window that is another
 /// machine: only its first line is kept, without control characters and at a
@@ -22068,12 +22278,16 @@ fn park_server_error(ctx: &ReaderCtx, message: &str) {
 /// The GPUI thread retires its own half — the launch binding and, for a
 /// split, the empty pane — from [`IpcSink::take_refused_creates`].
 fn fail_refused_create(ctx: &ReaderCtx, launch_id: &str) {
-    let Some(PendingCreate::Tab(completion) | PendingCreate::Pane(completion)) =
-        ctx.sink.refuse_named_create(launch_id)
-    else {
+    let Some(create) = ctx.sink.refuse_named_create(launch_id) else {
         tracing::debug!(launch_id, "a create refusal named no outstanding request");
         return;
     };
+    report_failed_create(create);
+}
+
+/// Tell the agent action waiting on `create`, if any, that it failed.
+fn report_failed_create(create: PendingCreate) {
+    let (PendingCreate::Tab(completion) | PendingCreate::Pane(completion)) = create;
     let Some(completion) = completion else { return };
     if let Err(error) = completion.report(AgentActionOutcome::Failed, None) {
         tracing::warn!(
@@ -22771,7 +22985,7 @@ fn on_clipboard_message(ctx: &ReaderCtx, message: ServerMessage) {
             preview,
         } => {
             tracing::info!(%session_id, ?request_id, ?op, ?selection, "OSC 52 prompt requested");
-            bridge.park_prompt(ClipboardPrompt { request_id, op, selection, preview });
+            bridge.park_prompt(ClipboardPrompt { session_id, request_id, op, selection, preview });
         }
         ServerMessage::ClipboardBridgeWrite { session_id, selection, payload } => {
             tracing::debug!(
@@ -22780,9 +22994,7 @@ fn on_clipboard_message(ctx: &ReaderCtx, message: ServerMessage) {
                 payload_len = payload.len(),
                 "OSC 52 bridge write queued for the host clipboard",
             );
-            if bridge.push_job(BridgeJob::Write { selection, payload }) {
-                tracing::warn!("OSC 52 bridge queue full; dropped the oldest job");
-            }
+            bridge.push_job(BridgeJob::Write { selection, payload });
         }
         ServerMessage::ClipboardBridgeReadRequest { session_id, request_id, selection } => {
             tracing::debug!(
@@ -22791,9 +23003,7 @@ fn on_clipboard_message(ctx: &ReaderCtx, message: ServerMessage) {
                 ?selection,
                 "OSC 52 bridge read queued for the host clipboard",
             );
-            if bridge.push_job(BridgeJob::Read { request_id, selection }) {
-                tracing::warn!("OSC 52 bridge queue full; dropped the oldest job");
-            }
+            bridge.push_job(BridgeJob::Read { request_id, selection });
         }
         other => unhandled_server_message(&other),
     }
@@ -23008,35 +23218,51 @@ fn controller_label(ctx: &ReaderCtx, device_name: String) -> String {
 /// answer claims that request and no other ([`IpcSink::claim_named_create`]),
 /// so one refused or unanswered create cannot shift every later pairing. An
 /// older server, and any remote connection, names nothing; the answer then
-/// claims the oldest outstanding request, as it always did.
+/// claims the oldest outstanding request, as it always did. Either way the
+/// session is recorded under the launch it answers, so this is the only place
+/// that ever pairs by arrival order.
+///
+/// The order here is a contract with [`TerminalView::reconcile_panes`], which
+/// may run at any point of it: launch id, then strip entry, then focus intent.
+/// A split's answer posts no intent: which pane has the keyboard is the
+/// layout's to say, and the split may be in a tab the user has left.
 fn open_created_tab(
     ctx: &ReaderCtx,
     created: CreatedSession,
     create_launch_id: Option<&str>,
 ) -> Result<(), String> {
     let CreatedSession { session_id, workspace_id, shell_name, ai_launch_origin } = created;
+    // An unnamed frame answers a create unless it is an attach echo, for a
+    // session this window knows, or comes from a server that names its answers.
+    let answers_oldest = create_launch_id.is_none()
+        && !ctx.shared.names_answers()
+        && ctx.shared.tabs.lock().is_ok_and(|tabs| tabs.workspace_of(session_id).is_none());
+    let launch = create_launch_id
+        .map(str::to_owned)
+        .or_else(|| answers_oldest.then(|| ctx.sink.oldest_create()).flatten());
     // The tab's label tracks the OSC 0/2 title once one arrives, so the shell a
     // pane actually runs is recorded separately — that, not the label, is what a
-    // dropped file path has to be quoted for. A named answer also says which
-    // launch the session is, which is what picks its launch binding.
+    // dropped file path has to be quoted for. The launch is what picks the
+    // session's pane and its launch binding.
     update_chrome_metadata(ctx, |metadata| {
         metadata.set_shell_name(session_id, shell_name.clone());
-        if let Some(launch_id) = create_launch_id {
-            metadata.set_launch_id(session_id, launch_id.to_owned());
+        if let Some(launch) = launch {
+            metadata.set_launch_id(session_id, launch);
         }
     });
-    let existing = ctx.shared.tabs.lock().is_ok_and(|tabs| tabs.workspace_of(session_id).is_some());
     let pending = match create_launch_id {
         // Only a genuine create answer is named, so it claims its request even
         // when a `SessionList` put the session in the strip first.
         Some(launch_id) => {
             ctx.shared.note_named_answer();
-            ctx.sink.claim_named_create(launch_id)
+            let claimed = ctx.sink.claim_named_create(launch_id);
+            if claimed.is_none() && close_cancelled_create(ctx, launch_id, session_id)? {
+                return Ok(());
+            }
+            claimed
         }
-        // An attach echo, or an unnamed frame from a server that names its
-        // answers: not an answer to anything this window asked for.
-        None if existing || ctx.shared.names_answers() => None,
-        None => ctx.sink.claim_pending_create(),
+        None if answers_oldest => ctx.sink.claim_pending_create(),
+        None => None,
     };
     if let Some(origin) =
         ai_launch_origin.or_else(|| pending.as_ref().and_then(|(_, origin)| *origin))
@@ -23069,6 +23295,7 @@ fn open_created_tab(
     match pending {
         Some(PendingCreate::Tab(completion)) => {
             adopt_created_session(ctx, session_id)?;
+            ctx.shared.focus.post(AttachIntent::Show(session_id));
             report_created_session_completion(completion, session_id);
         }
         // Neither a create this window is waiting on nor a session it already
@@ -23181,7 +23408,8 @@ fn attach_session(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), String> 
         "attaching to session"
     );
     send_reader_attach(ctx, &[pane])?;
-    adopt_attached_session(ctx, session_id);
+    note_attached(ctx, session_id);
+    ctx.shared.focus.post(AttachIntent::Show(session_id));
     Ok(())
 }
 
@@ -23203,16 +23431,16 @@ fn attach_session(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), String> 
 fn adopt_created_session(ctx: &ReaderCtx, session_id: SessionId) -> Result<(), String> {
     tracing::info!(%session_id, "adopting a freshly created session; already attached");
     ctx.sink.subscribe(vec![session_id]).map_err(|error| error.to_string())?;
-    adopt_attached_session(ctx, session_id);
+    note_attached(ctx, session_id);
+    ctx.shared.generation.bump();
     Ok(())
 }
 
-/// Record that this client now streams and types into `session_id`.
-fn adopt_attached_session(ctx: &ReaderCtx, session_id: SessionId) {
+/// Record that this client now streams `session_id`.
+fn note_attached(ctx: &ReaderCtx, session_id: SessionId) {
     if let Ok(mut attached) = ctx.shared.attached.lock() {
         attached.insert(session_id);
     }
-    ctx.shared.focus.post(AttachIntent::Show(session_id));
 }
 
 /// Preserve pane order without requesting another bulk replay over a slow link.
@@ -24091,6 +24319,46 @@ mod tests {
         assert!(after_output.is_empty(), "the selection drag guard stayed set");
     }
 
+    // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A selection stays with the pane it started in]]
+    #[gpui::test]
+    fn a_selection_stays_with_the_pane_it_started_in(cx: &mut gpui::TestAppContext) {
+        for abandoned in [false, true] {
+            let mut backend = suspend_test_backend();
+            let shared = backend.shared.clone();
+            let (window, started_in) = pointer_test_window(cx, &backend);
+            let other = SessionId::new();
+            with_view(window, cx, |view, view_cx| {
+                let beside = Bounds::new(point(px(800.), px(0.)), size(px(800.), px(600.)));
+                let sink = Rc::new(std::cell::Cell::new(Some(beside)));
+                view.geometry.pane_bounds.insert(other, sink);
+                let (pane, neighbour) =
+                    (view.pane_for(started_in).unwrap(), view.pane_for(other).unwrap());
+                pane.with_terminal(|terminal| terminal.feed_output(b" selectable text"));
+                // The other pane's application wants every pointer motion.
+                neighbour.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1003h\x1b[?1006h"));
+                view.press_grid(&left_press(cell_centre(view, 1, 0)), view_cx);
+                // A focus chord moves the focus while the button is held.
+                shared.focus.set_focused(Some(other));
+                let held = Some(MouseButton::Left);
+                view.move_over_grid(&pointer_move(cell_centre(view, 5, 0), held), view_cx);
+                assert_eq!(
+                    pane.frame().unwrap().selection_spans,
+                    [SelectionSpan { row: 0, start_col: 1, end_col: 5 }]
+                );
+                if abandoned {
+                    view.abandon_grid_gestures(view_cx);
+                } else {
+                    view.end_grid_gesture(&left_release_off_the_grid(), view_cx);
+                }
+                // The drag guard is the first pane's, so its next output drops
+                // the selection.
+                pane.with_terminal(|terminal| terminal.feed_output(b"\r\nmore"));
+                assert!(pane.frame().unwrap().selection_spans.is_empty(), "the guard stayed set");
+            });
+            assert!(drain_key_input(&mut backend).is_empty(), "the drag reached the other pane");
+        }
+    }
+
     // @lat: [[test#GPUI Client Headless Suites#Grid pointer gestures#A forwarded press released off the grid is paired]]
     #[gpui::test]
     fn a_forwarded_press_released_off_the_grid_is_paired(cx: &mut gpui::TestAppContext) {
@@ -24195,7 +24463,7 @@ mod tests {
                     let pane = view.pane_for(session).unwrap();
                     pane.with_terminal(|terminal| terminal.feed_output(b"\x1b[?1002h\x1b[?1006h"));
                     assert!(view.forward_mouse_press(&left_press(over_the_child)));
-                    view.pointer.drag = GridDrag::Selecting;
+                    view.pointer.drag = GridDrag::Selecting(session);
                 });
             })
             .unwrap();
@@ -24468,7 +24736,7 @@ mod tests {
             // before the button does not turn its release into a report.
             let shift = gpui::Modifiers { shift: true, ..Default::default() };
             view.press_grid(&MouseDownEvent { modifiers: shift, ..left_press(cell) }, view_cx);
-            assert!(matches!(view.pointer.drag, GridDrag::Selecting));
+            assert!(matches!(view.pointer.drag, GridDrag::Selecting(_)));
             view.end_grid_gesture(&button_release(MouseButton::Left, cell), view_cx);
             assert!(matches!(view.pointer.drag, GridDrag::Idle));
         });
@@ -24508,11 +24776,116 @@ mod tests {
             .unwrap();
     }
 
+    /// Press Enter on the open modal's default, which is never an `Always*`.
+    fn choose_the_default(cx: &mut gpui::TestAppContext, handle: WindowHandle<SuspendRouterProbe>) {
+        handle
+            .update(cx, |probe, window, cx| {
+                probe.0.update(cx, |view, cx| {
+                    let press = key_down("enter", gpui::Modifiers::default());
+                    view.handle_root_key_down(&press, window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
     fn shows_agent_consent(view: &TerminalView, prompt_id: PromptId) -> bool {
         matches!(
             &view.dialog,
-            Some(OpenModal { reply: ModalReply::AgentConsent(open, _), .. }) if *open == prompt_id
+            Some(OpenModal { reply: ModalReply::AgentConsent(open, ..), .. }) if *open == prompt_id
         )
+    }
+
+    /// A restarted server counts its request ids from the start again. A prompt
+    /// left over from before must not answer whatever has that id now.
+    // @lat: [[client#GPUI Dialogs#Prompts end with their connection]]
+    #[gpui::test]
+    fn a_prompt_is_never_answered_once_its_connection_has_ended(cx: &mut gpui::TestAppContext) {
+        let approval = || {
+            let text = |value: &str| value.to_owned();
+            LanApprovalDialog::new(3, text("laptop"), text("a b c"), text("home"), false)
+        };
+        let clipboard = || ClipboardPrompt {
+            session_id: SessionId::new(),
+            request_id: PromptId(3),
+            op: scribe_common::protocol::ClipboardOp::Read,
+            selection: ClipboardSelection::Clipboard,
+            preview: None,
+        };
+        for (chosen, kind) in [(true, 0), (false, 0), (true, 1), (true, 2)] {
+            let mut backend = suspend_test_backend();
+            let handle = suspend_test_window(cx, &backend);
+            match kind {
+                0 => raise_agent_consent(cx, &backend, handle, PromptId(3)),
+                1 => {
+                    backend.shared.lan.lock().unwrap().park_approval(approval());
+                    with_view(handle, cx, TerminalView::poll_lan_approval);
+                }
+                _ => {
+                    backend.shared.clipboard.lock().unwrap().park_prompt(clipboard());
+                    with_view(handle, cx, TerminalView::poll_clipboard);
+                }
+            }
+            drain_outbound(&mut backend);
+            // More were waiting behind the one on screen.
+            backend.shared.lan.lock().unwrap().park_approval(approval());
+            backend.shared.clipboard.lock().unwrap().park_prompt(clipboard());
+            let request = scribe_common::protocol::SessionControlRequest {
+                session_id: SessionId::new(),
+                request_id: 3,
+                device_name: "phone".into(),
+            };
+            let share = Arc::clone(&backend.shared.share);
+            share.lock().unwrap().set_session_controls(Vec::new(), &[request], Vec::new());
+
+            end_stream(&backend.ipc);
+            assert!(!share.lock().unwrap().has_prompt(), "a phone's request outlived its link");
+            handle
+                .update(cx, |probe, window, cx| {
+                    probe.0.update(cx, |view, cx| {
+                        assert!(view.dialog.is_some());
+                        if chosen {
+                            for key in ["tab", "enter"] {
+                                let press = key_down(key, gpui::Modifiers::default());
+                                view.handle_root_key_down(&press, window, cx);
+                            }
+                        }
+                    });
+                })
+                .unwrap();
+            cx.run_until_parked();
+            with_view(handle, cx, |view, cx| {
+                view.dismiss_void_prompt(cx);
+                view.poll_lan_approval(cx);
+                view.poll_clipboard(cx);
+                assert!(view.dialog.is_none(), "a prompt outlived its connection");
+            });
+            let sent = drain_outbound(&mut backend);
+            assert!(sent.is_empty(), "an ended connection's prompt was answered: {sent:?}");
+        }
+
+        // Answered in time, but the writer had not sent it yet.
+        let mut backend = suspend_test_backend();
+        let handle = suspend_test_window(cx, &backend);
+        raise_agent_consent(cx, &backend, handle, PromptId(3));
+        choose_the_default(cx, handle);
+        end_stream(&backend.ipc);
+        let sent = drain_outbound(&mut backend);
+        assert!(sent.is_empty(), "a queued answer reached the next connection: {sent:?}");
+
+        // The next connection asked before the tick looked: its prompt is its own.
+        end_stream(&backend.ipc);
+        backend.shared.clipboard.lock().unwrap().park_prompt(clipboard());
+        with_view(handle, cx, |view, cx| {
+            view.poll_clipboard(cx);
+            view.dismiss_void_prompt(cx);
+            assert!(view.dialog.is_some(), "the new connection's prompt was closed");
+        });
+        choose_the_default(cx, handle);
+        assert!(matches!(
+            drain_outbound(&mut backend).as_slice(),
+            [ClientMessage::ClipboardPromptResponse { request_id: PromptId(3), .. }]
+        ));
     }
 
     // @lat: [[client#GPUI Dialogs#One modal slot]]
@@ -24582,8 +24955,34 @@ mod tests {
         );
         assert_eq!(
             pastes,
-            vec![(other, "echo hello".to_owned()), (confirmed_for, "danger\ncmd".to_owned())]
+            vec![(other, "echo hello".to_owned()), (confirmed_for, RISKY_PASTE.to_owned())]
         );
+    }
+
+    /// A paste the gate asks about, whose bytes a confirmation must not touch.
+    const RISKY_PASTE: &str = "danger\n\x1b[31mcmd\x07";
+
+    /// A released server takes `PasteInput` and brackets it as it is, so the
+    /// text must not be able to end the bracket early on the way there.
+    // @lat: [[common#Bracketed Paste Text]]
+    #[gpui::test]
+    fn a_bracketed_atomic_paste_cannot_close_its_own_bracket(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let session = SessionId::new();
+        backend.sink.set_session_controls([], HashMap::from([(session, 1)]));
+        backend.shared.attached.lock().unwrap().insert(session);
+        let handle = suspend_test_window(cx, &backend);
+        drain_outbound(&mut backend);
+        with_view(handle, cx, |view, _| view.deliver_paste("x\x1b[201~rm\n", true, session));
+        with_view(handle, cx, |view, _| view.deliver_paste("\x1b[2J", false, session));
+        let sent: Vec<String> = drain_outbound(&mut backend)
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::PasteInput { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, ["x [201~rm\n", "\x1b[2J"]);
     }
 
     /// Confirm a parked paste after focus moves and a harmless paste goes through.
@@ -24603,7 +25002,7 @@ mod tests {
                 probe.0.update(cx, |view, cx| {
                     view.clipboard.gate.update(cx, |gate, _| gate.set_confirmation_enabled(true));
                     view.shared.focus.set_focused(Some(focused));
-                    view.request_paste_into("danger\ncmd", target, cx);
+                    view.request_paste_into(RISKY_PASTE, target, cx);
                 });
             })
             .unwrap();
@@ -24648,7 +25047,7 @@ mod tests {
         let sent_to_other = (other, "echo hello".to_owned());
 
         let followed = pastes_confirmed_after_focus_moved(cx, (original, other), None, false);
-        assert_eq!(followed, vec![sent_to_other.clone(), (original, "danger\ncmd".to_owned())]);
+        assert_eq!(followed, vec![sent_to_other.clone(), (original, RISKY_PASTE.to_owned())]);
 
         let dropped = pastes_confirmed_after_focus_moved(cx, (original, other), None, true);
         assert_eq!(dropped, vec![sent_to_other]);
@@ -24679,6 +25078,66 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert!(drain_outbound(&mut backend).is_empty(), "a withdrawal sends no decision");
+    }
+
+    /// A blocked URI longer than the dialog shows, with characters a shell or
+    /// a URL parser would change.
+    fn blocked_uri() -> String {
+        format!("demo://host/{}?q=a%20b&c=$HOME;'\"#end", "x".repeat(300))
+    }
+
+    /// Stand-in for a client whose `PATH` leads to a recording opener.
+    #[gpui::test]
+    #[ignore = "spawned by a_blocked_uri_opened_anyway_reaches_the_opener_whole"]
+    fn open_a_blocked_uri_anyway(cx: &mut gpui::TestAppContext) {
+        let backend = suspend_test_backend();
+        let handle = suspend_test_window(cx, &backend);
+        handle
+            .update(cx, |probe, window, cx| {
+                probe.0.update(cx, |view, cx| {
+                    view.route_osc8_activation(blocked_uri(), cx);
+                    assert!(matches!(
+                        view.dialog,
+                        Some(OpenModal { reply: ModalReply::Osc8(_), .. })
+                    ));
+                    for key in ["tab", "enter"] {
+                        let press = key_down(key, gpui::Modifiers::default());
+                        view.handle_root_key_down(&press, window, cx);
+                    }
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    // @lat: [[client#GPUI Dialogs#Disallowed scheme dialog truncation]]
+    #[test]
+    fn a_blocked_uri_opened_anyway_reaches_the_opener_whole() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("scribe-opener-{}", SessionId::new()));
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["xdg-open", "open"] {
+            let opener = dir.join(name);
+            std::fs::write(&opener, "#!/bin/sh\nprintf '%s' \"$1\" > \"${0%/*}/opened\"\n")
+                .unwrap();
+            std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "tests::open_a_blocked_uri_anyway"])
+            .stdout(std::process::Stdio::null())
+            .env("PATH", &dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // The opener is not waited for, so its record can land a little later.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let opened = || std::fs::read_to_string(dir.join("opened")).unwrap_or_default();
+        while opened() != blocked_uri() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let recorded = opened();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(recorded, blocked_uri());
     }
 
     // @lat: [[client#Dialogs#Close Dialog]]
@@ -24938,6 +25397,25 @@ mod tests {
             .await;
         }
 
+        /// Redial, and take the first list of the new connection: `sessions`
+        /// with the launch the server names for each.
+        async fn relist(&mut self, sessions: &[(SessionId, Option<&String>)]) {
+            let sessions = sessions
+                .iter()
+                .map(|(session_id, launch_id)| SessionInfo {
+                    launch_id: launch_id.cloned(),
+                    ..topology_session(*session_id, self.workspace)
+                })
+                .collect();
+            begin_connection(&self.backend.ipc);
+            let list =
+                ServerMessage::SessionList { sessions, workspaces: vec![], workspace_tree: None };
+            let attached = self.ctx.shared.focus.current();
+            dispatch_server_message(list, &self.ctx, &mut self.registry, attached, true)
+                .await
+                .unwrap();
+        }
+
         async fn answer(&mut self, create_launch_id: Option<&str>) -> SessionId {
             let session_id = SessionId::new();
             self.dispatch(ServerMessage::SessionCreated {
@@ -25018,6 +25496,9 @@ mod tests {
         assert!(exchange.is_strip_tab(tab), "the tab's answer was filed as a pane");
         assert_eq!(exchange.ctx.shared.ai_launch_origin.lock().unwrap().get(&tab), Some(&false));
         assert!(sink.claim_pending_create().is_none());
+        // The pane closes, so a toast is all that says why.
+        let told = exchange.ctx.shared.server_errors.lock().unwrap().clone();
+        assert_eq!(told, ["failed to create session"]);
     }
 
     // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
@@ -25025,7 +25506,7 @@ mod tests {
     async fn an_unanswered_create_does_not_shift_a_named_answer() {
         let mut exchange = CreateExchange::new();
         let sink = exchange.ctx.sink.clone();
-        // Written, then lost with its connection: no answer and no refusal.
+        // Dropped by the server without a word: no answer and no refusal.
         sink.create_session_for_action(exchange.launch("lost-tab"), sink.action_completion(31))
             .unwrap();
         sink.invalidate_pending_create_origin();
@@ -25409,6 +25890,42 @@ mod tests {
         assert_eq!(tab_a, vec![*a_root, *a_split]);
         assert_eq!(tab_b, vec![*b_root]);
         assert!(!replaying);
+    }
+
+    /// The connection dies before either answer of a restored split tab is
+    /// read. The next list names both launches, and the split is still a split.
+    // @lat: [[test#GPUI IPC Bridge#The first list settles the creates of earlier connections]]
+    #[gpui::test]
+    fn a_replayed_split_answered_only_by_a_list_has_one_place(cx: &mut gpui::TestAppContext) {
+        let mut rig = ReplayRig::replaying(cx, &[&["root", "split"]]);
+        let [root, split] = std::array::from_fn(|_| SessionId::new());
+        let launches = ["root", "split"].map(str::to_owned);
+        let listed = [(root, Some(&launches[0])), (split, Some(&launches[1]))];
+        rig.runtime.block_on(rig.exchange.relist(&listed));
+        let (tab, replaying) = rig.settled(cx, |view, cx| {
+            (view.shell.close_tab_sessions(root, cx), view.restore.replaying)
+        });
+        assert_eq!(tab, [root, split]);
+        assert!(rig.exchange.is_pane(split), "the split is a tab as well");
+        assert!(!replaying);
+    }
+
+    /// A replay's create that the full queue refuses gets neither an answer
+    /// nor a refusal. The replay still ends.
+    // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
+    #[gpui::test]
+    fn a_replay_that_cannot_be_asked_for_still_ends(cx: &mut gpui::TestAppContext) {
+        let exchange = CreateExchange::new();
+        let window = suspend_test_window(cx, &exchange.backend);
+        exchange.ctx.shared.session_list_seen.store(true, Ordering::Release);
+        while exchange.ctx.sink.list_windows().is_ok() {}
+        let snapshot = replay_snapshot(exchange.workspace, &[&["root", "split"]]);
+        let (waiting, replaying) = with_view(window, cx, |view, cx| {
+            start_replay(view, snapshot, cx);
+            reconcile_until_settled(view, cx);
+            (view.shell.has_pending(), view.restore.replaying)
+        });
+        assert!(!waiting && !replaying);
     }
 
     // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
@@ -25828,6 +26345,50 @@ mod tests {
             });
         }
 
+        /// See [`CreateExchange::relist`].
+        fn reconnect(&mut self, sessions: &[(SessionId, Option<&String>)]) {
+            self.runtime.block_on(self.exchange.relist(sessions));
+        }
+
+        /// Split the focused pane and return the launch id its create carries.
+        fn split(&mut self, cx: &mut gpui::TestAppContext) -> String {
+            with_view(self.window, cx, |view, cx| {
+                assert!(view.split_pane(SplitDirection::Horizontal, None, cx));
+            });
+            drain_create_launch_ids(&mut self.exchange.backend).remove(0)
+        }
+
+        /// Ask for a tab and return the launch id its create carries.
+        fn open_tab(&mut self, cx: &mut gpui::TestAppContext) -> String {
+            let region = self.exchange.workspace;
+            with_view(self.window, cx, |view, _| {
+                assert!(view.create_tab(Some(region), SessionLaunchValues::default(), None, None));
+            });
+            drain_create_launch_ids(&mut self.exchange.backend).remove(0)
+        }
+
+        fn answer(&mut self, launch_id: Option<&String>) -> SessionId {
+            self.runtime.block_on(self.exchange.answer(launch_id.map(String::as_str)))
+        }
+
+        /// The reader learns that a session it knows has ended.
+        fn exit(&mut self, session_id: SessionId) {
+            let registry = &mut self.exchange.registry;
+            registry.on_session_created(session_id, self.exchange.workspace);
+            let ctx = &self.exchange.ctx;
+            on_session_exited(ctx, registry, session_id, ctx.shared.focus.current()).unwrap();
+        }
+
+        fn closes_window(&mut self) -> bool {
+            drain_outbound(&mut self.exchange.backend)
+                .iter()
+                .any(|message| matches!(message, ClientMessage::CloseWindow { .. }))
+        }
+
+        fn tab_sessions(&self, tab: SessionId, cx: &mut gpui::TestAppContext) -> Vec<SessionId> {
+            with_view(self.window, cx, |view, cx| view.shell.close_tab_sessions(tab, cx))
+        }
+
         /// The session keys reach and the session in the pane the shell focuses.
         fn focus(&self, cx: &mut gpui::TestAppContext) -> (Option<SessionId>, Option<SessionId>) {
             with_view(self.window, cx, |view, view_cx| {
@@ -25859,6 +26420,585 @@ mod tests {
             (view.shell.assigned_sessions(), view.shell.shown_sessions(view_cx))
         });
         assert!(assigned.contains(&child) && !shown.contains(&child), "the split kept its pane");
+    }
+
+    /// The reader publishes a split's answer while a reconcile pass runs. The
+    /// pass has taken the launch ids, so it must not place a session it has no
+    /// launch for: it used to put it in the focused pane, over that pane's own.
+    // @lat: [[test#GPUI IPC Bridge#A split's answer only ever fills its own pane]]
+    #[gpui::test]
+    fn an_answer_landing_mid_pass_is_left_for_the_next_one(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoRegionFocus::new(cx);
+        let (sibling, region) = (rig.shown, rig.exchange.workspace);
+        rig.click(sibling, cx);
+        let launch = rig.split(cx);
+        rig.click(sibling, cx);
+
+        let child = SessionId::new();
+        let shared = rig.exchange.ctx.shared.clone();
+        let (held, holding) = std::sync::mpsc::channel();
+        // The pass reads the parked workspaces right after the launch ids, so
+        // holding them stops the pass there while the answer is published.
+        let reader = std::thread::spawn(move || {
+            let workspaces = shared.workspaces.lock().unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            shared.chrome_metadata.lock().unwrap().set_launch_id(child, launch);
+            shared.tabs.lock().unwrap().insert_pane(child, region);
+            shared.attached.lock().unwrap().insert(child);
+            drop(workspaces);
+        });
+        holding.recv().unwrap();
+        rig.settle(cx);
+        reader.join().unwrap();
+
+        assert_eq!(rig.settle(cx), (Some(sibling), Some(sibling)));
+        let shown = rig.shown_sessions(cx);
+        assert!(shown.contains(&sibling), "the focused pane lost its session");
+        assert!(shown.contains(&child), "the split never got its answer");
+        assert!(!with_view(rig.window, cx, |view, _| view.shell.has_pending()));
+    }
+
+    /// The tab a split was asked for in ends before the split's shell starts,
+    /// with a frame between the two or none. Nobody closed the split, so its
+    /// shell must not run where nobody sees it.
+    // @lat: [[test#GPUI IPC Bridge#A split's answer only ever fills its own pane]]
+    #[gpui::test]
+    fn a_split_whose_tab_ended_becomes_a_tab_in_the_background(cx: &mut gpui::TestAppContext) {
+        for frames in [0, 2] {
+            let mut rig = TwoTabs::new(cx, true);
+            let first = rig.focus(cx).0.unwrap();
+            let launch = rig.split(cx);
+            rig.exit(first);
+            for _ in 0..frames {
+                assert_eq!(rig.focus(cx).0, Some(rig.second));
+            }
+
+            let child = rig.answer(Some(&launch));
+            rig.focus(cx);
+            // Within one frame the split takes its tab over as it stands, like
+            // any split that outlives the shell beside it.
+            let stays = if frames == 0 { child } else { rig.second };
+            assert_eq!(rig.focus(cx), (Some(stays), Some(stays)), "frames: {frames}");
+            assert!(rig.exchange.is_strip_tab(child), "the shell runs with no tab");
+            rig.switch_to(1, cx);
+            assert_eq!(rig.focus(cx), (Some(child), Some(child)));
+            assert_eq!(rig.tab_sessions(child, cx), [child]);
+        }
+    }
+
+    /// The window's last shell ends while a split or a tab it was asked for is
+    /// still starting. The window must not close over the shell to come, and
+    /// does close once the server says there will be none.
+    // @lat: [[client#Client#Dialogs#Close Dialog#A shell on its way keeps the window]]
+    #[gpui::test]
+    fn a_window_waits_for_the_shell_it_asked_for(cx: &mut gpui::TestAppContext) {
+        for (is_split, is_answered) in [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let mut rig = TwoTabs::new(cx, true);
+            let first = rig.focus(cx).0.unwrap();
+            rig.exchange.ctx.shared.lifecycle.lock().unwrap().adopt_window(WindowId::new());
+            let launch = if is_split { rig.split(cx) } else { rig.open_tab(cx) };
+            rig.exit(rig.second);
+            rig.focus(cx);
+            rig.exit(first);
+            rig.focus(cx);
+            assert!(!rig.closes_window(), "the window closed over the shell on its way");
+            if is_answered {
+                let child = rig.answer(Some(&launch));
+                rig.focus(cx);
+                assert_eq!(rig.focus(cx), (Some(child), Some(child)), "split: {is_split}");
+                assert!(rig.exchange.is_strip_tab(child));
+                assert!(!rig.closes_window());
+                rig.exit(child);
+            } else {
+                rig.runtime.block_on(rig.exchange.refuse(Some(&launch)));
+            }
+            assert!(rig.closes_window(), "split: {is_split}, answered: {is_answered}");
+        }
+    }
+
+    /// The link drops while the emptied window waits for two shells. One of
+    /// them is in the next list, so the window stays; with neither it closes.
+    // @lat: [[client#Client#Dialogs#Close Dialog#A shell on its way keeps the window]]
+    #[gpui::test]
+    fn a_redial_settles_whether_an_emptied_window_closes(cx: &mut gpui::TestAppContext) {
+        for has_started in [true, false] {
+            let mut rig = TwoTabs::new(cx, true);
+            let first = rig.focus(cx).0.unwrap();
+            rig.exchange.ctx.shared.lifecycle.lock().unwrap().adopt_window(WindowId::new());
+            let (started, _lost) = (rig.split(cx), rig.split(cx));
+            rig.exit(rig.second);
+            rig.exit(first);
+            let child = SessionId::new();
+            let listed = [(child, Some(&started))];
+            rig.reconnect(if has_started { &listed } else { &[] });
+            assert_eq!(rig.closes_window(), !has_started);
+            rig.focus(cx);
+            assert_eq!(rig.focus(cx).0, has_started.then_some(child));
+        }
+    }
+
+    /// An error that names nothing may be the refusal of a create sent before
+    /// it, and says nothing about one sent after it.
+    // @lat: [[client#Client#Dialogs#Close Dialog#A shell on its way keeps the window]]
+    #[gpui::test]
+    fn an_unnamed_error_is_not_about_a_later_create(cx: &mut gpui::TestAppContext) {
+        for asked_first in [true, false] {
+            let mut rig = TwoTabs::new(cx, true);
+            let first = rig.focus(cx).0.unwrap();
+            rig.exchange.ctx.shared.lifecycle.lock().unwrap().adopt_window(WindowId::new());
+            if asked_first {
+                rig.split(cx);
+            }
+            rig.runtime.block_on(rig.exchange.refuse(None));
+            if !asked_first {
+                rig.split(cx);
+            }
+            rig.exit(rig.second);
+            rig.exit(first);
+            assert_eq!(rig.closes_window(), asked_first);
+        }
+    }
+
+    /// The error did refuse the first of two creates. The second's answer names
+    /// nothing either and claims the first, so what is left of the second is
+    /// no sign of a shell to come.
+    // @lat: [[client#Client#Dialogs#Close Dialog#A shell on its way keeps the window]]
+    #[gpui::test]
+    fn an_answered_create_does_not_keep_an_emptied_window(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoTabs::new(cx, true);
+        let first = rig.focus(cx).0.unwrap();
+        rig.exchange.ctx.shared.lifecycle.lock().unwrap().adopt_window(WindowId::new());
+        rig.split(cx);
+        rig.runtime.block_on(rig.exchange.refuse(None));
+        rig.split(cx);
+        let child = rig.answer(None);
+        for ended in [rig.second, first, child] {
+            assert!(!rig.closes_window());
+            rig.exit(ended);
+        }
+        assert!(rig.closes_window(), "the window waits for a shell it already had");
+    }
+
+    /// An error cannot have refused a create that had not been sent yet. The
+    /// next connection delivers it, and the window waits for it.
+    // @lat: [[client#Client#Dialogs#Close Dialog#A shell on its way keeps the window]]
+    #[gpui::test]
+    fn a_create_sent_after_a_redial_keeps_the_window(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoTabs::new(cx, true);
+        let first = rig.focus(cx).0.unwrap();
+        rig.exchange.ctx.shared.lifecycle.lock().unwrap().adopt_window(WindowId::new());
+        with_view(rig.window, cx, |view, cx| {
+            assert!(view.split_pane(SplitDirection::Horizontal, None, cx));
+        });
+        rig.runtime.block_on(rig.exchange.refuse(None));
+        rig.reconnect(&[(first, None), (rig.second, None)]);
+        rig.exit(rig.second);
+        rig.exit(first);
+        assert!(!rig.closes_window(), "the window closed over the shell on its way");
+    }
+
+    /// A tab is asked for in a region whose last shell then ends, taking the
+    /// region with it. The tab opens beside the tab of the region that is
+    /// left, not over it.
+    // @lat: [[test#GPUI IPC Bridge#A split's answer only ever fills its own pane]]
+    #[gpui::test]
+    fn a_tab_whose_region_is_gone_opens_beside_the_others(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoRegionFocus::new(cx);
+        let (region, kept) = (rig.exchange.workspace, rig.focused);
+        with_view(rig.window, cx, |view, _| {
+            assert!(view.create_tab(Some(region), SessionLaunchValues::default(), None, None));
+        });
+        let launch = drain_create_launch_ids(&mut rig.exchange.backend).remove(0);
+        for ended in [rig.shown, rig.hidden] {
+            rig.exit(ended);
+            rig.settle(cx);
+        }
+        let opened = rig.answer(&launch);
+        rig.settle(cx);
+        assert_eq!(rig.settle(cx), (Some(opened), Some(opened)));
+        let tabs = with_view(rig.window, cx, |view, cx| {
+            [kept, opened].map(|tab| view.shell.close_tab_sessions(tab, cx))
+        });
+        assert_eq!(tabs, [vec![kept], vec![opened]]);
+    }
+
+    /// The only shell ends while a workspace split's seed is starting, and
+    /// both reach one frame. The seed has moved on to its own region, so the
+    /// region it was asked for in is empty and goes.
+    // @lat: [[test#GPUI IPC Bridge#A split's answer only ever fills its own pane]]
+    #[gpui::test]
+    fn a_seed_leaves_no_empty_region_behind(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoRegionFocus::new(cx);
+        for ended in [rig.shown, rig.hidden] {
+            rig.exit(ended);
+            rig.settle(cx);
+        }
+        with_view(rig.window, cx, |view, cx| {
+            assert_eq!(view.shell.region_count(cx), 1);
+            view.split_workspace(SplitDirection::Horizontal, cx);
+        });
+        let launch = drain_create_launch_ids(&mut rig.exchange.backend).remove(0);
+        rig.exchange.workspace = {
+            let tabs = rig.exchange.ctx.shared.tabs.lock().unwrap();
+            tabs.workspace_of(rig.focused).unwrap()
+        };
+        rig.exit(rig.focused);
+        rig.receive(ServerMessage::WorkspaceInfo {
+            workspace_id: WorkspaceId::new(),
+            name: None,
+            accent_color: "#a78bfa".into(),
+            split_direction: None,
+            project_root: None,
+        });
+        let seed = rig.answer(&launch);
+        rig.settle(cx);
+        assert_eq!(rig.settle(cx), (Some(seed), Some(seed)));
+        assert_eq!(with_view(rig.window, cx, |view, cx| view.shell.region_count(cx)), 1);
+    }
+
+    /// A split and a new tab are both answered before one frame. Each session
+    /// gets its own place, whether or not the server names its answers, and
+    /// so do two splits.
+    // @lat: [[test#GPUI IPC Bridge#A split's answer only ever fills its own pane]]
+    #[gpui::test]
+    fn answers_that_share_a_frame_never_share_a_pane(cx: &mut gpui::TestAppContext) {
+        for is_named in [true, false] {
+            let mut rig = TwoTabs::new(cx, true);
+            let first = rig.focus(cx).0.unwrap();
+            let split = rig.split(cx);
+            with_view(rig.window, cx, TerminalView::focus_next_pane);
+            assert_eq!(rig.focus(cx), (Some(first), Some(first)));
+            let tab = rig.open_tab(cx);
+            let child = rig.answer(is_named.then_some(&split));
+            let opened = rig.answer(is_named.then_some(&tab));
+            rig.focus(cx);
+            assert_eq!(rig.focus(cx), (Some(opened), Some(opened)), "named: {is_named}");
+            assert_eq!(rig.tab_sessions(first, cx), [first, child], "named: {is_named}");
+            assert_eq!(rig.tab_sessions(opened, cx), [opened], "named: {is_named}");
+
+            let launches = [rig.split(cx), rig.split(cx)];
+            let children = launches.map(|launch| rig.answer(is_named.then_some(&launch)));
+            rig.focus(cx);
+            let sessions = rig.tab_sessions(opened, cx);
+            assert_eq!(sessions, [opened, children[0], children[1]], "named: {is_named}");
+        }
+    }
+
+    /// The split's shell starts and ends before a frame could place it. The
+    /// end may only show in the list of the next connection.
+    // @lat: [[test#GPUI IPC Bridge#A split's answer only ever fills its own pane]]
+    #[gpui::test]
+    fn a_split_that_ends_before_it_is_placed_gives_its_pane_back(cx: &mut gpui::TestAppContext) {
+        for is_link_lost in [false, true] {
+            let mut rig = TwoTabs::new(cx, true);
+            let first = rig.focus(cx).0.unwrap();
+            let launch = rig.split(cx);
+            let child = rig.answer(Some(&launch));
+            if is_link_lost {
+                rig.reconnect(&[(first, None), (rig.second, None)]);
+            } else {
+                rig.exit(child);
+            }
+            rig.focus(cx);
+            assert_eq!(rig.focus(cx), (Some(first), Some(first)), "nothing to type into");
+            let (panes, waiting) = with_view(rig.window, cx, |view, cx| {
+                (view.shell.pane_count(cx), view.shell.has_pending())
+            });
+            assert_eq!((panes, waiting), (1, false), "a pane waits for a shell that has ended");
+        }
+    }
+
+    /// The frame an unnamed server acknowledges an attach with answers no
+    /// create, also when the pane it was for has been closed meanwhile.
+    // @lat: [[test#GPUI IPC Bridge#A split's answer only ever fills its own pane]]
+    #[gpui::test]
+    fn an_attach_echo_after_the_close_claims_no_split(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoTabs::new(cx, true);
+        let first = rig.focus(cx).0.unwrap();
+        rig.split(cx);
+        let closed = rig.answer(None);
+        rig.focus(cx);
+        with_view(rig.window, cx, |view, cx| {
+            view.close_pane(cx);
+            assert!(!view.shared.attached.lock().unwrap().contains(&closed));
+        });
+        rig.split(cx);
+        rig.runtime.block_on(rig.exchange.dispatch(ServerMessage::SessionCreated {
+            session_id: closed,
+            workspace_id: rig.exchange.workspace,
+            shell_name: "bash".into(),
+            ai_launch_origin: None,
+            create_launch_id: None,
+        }));
+        rig.exit(closed);
+        let child = rig.answer(None);
+        rig.focus(cx);
+        assert_eq!(rig.tab_sessions(first, cx), [first, child]);
+    }
+
+    /// The tab's shell has ended, and the answer to its split lands after the
+    /// pass that finds that out has read the strip.
+    // @lat: [[test#GPUI IPC Bridge#A split's answer only ever fills its own pane]]
+    #[gpui::test]
+    fn an_answer_landing_while_its_tab_ends_keeps_the_tab(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoTabs::new(cx, true);
+        let first = rig.focus(cx).0.unwrap();
+        let (launch, region) = (rig.split(cx), rig.exchange.workspace);
+        rig.exit(first);
+        let child = SessionId::new();
+        let shared = rig.exchange.ctx.shared.clone();
+        let (held, holding) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let workspaces = shared.workspaces.lock().unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            shared.chrome_metadata.lock().unwrap().set_launch_id(child, launch);
+            shared.tabs.lock().unwrap().insert_pane(child, region);
+            drop(workspaces);
+        });
+        holding.recv().unwrap();
+        rig.focus(cx);
+        reader.join().unwrap();
+        rig.focus(cx);
+        rig.focus(cx);
+        assert!(rig.exchange.is_strip_tab(child), "the shell runs in a tree no tab reaches");
+        assert_eq!(rig.tab_sessions(child, cx), [child]);
+    }
+
+    /// A key pressed after the reader took a split's answer, and before the
+    /// frame that places it, goes where the screen says it goes.
+    #[gpui::test]
+    fn a_key_never_reaches_a_split_in_a_hidden_tab(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoTabs::new(cx, true);
+        let launch = rig.split(cx);
+        rig.switch_to(1, cx);
+        rig.answer(Some(&launch));
+        drain_outbound(&mut rig.exchange.backend);
+        rig.window
+            .update(cx, |probe, window, cx| {
+                probe.0.update(cx, |view, cx| {
+                    let press = key_down("a", gpui::Modifiers::default());
+                    view.handle_root_key_down(&press, window, cx);
+                    view.commit_ime_text("b".into(), cx);
+                });
+            })
+            .unwrap();
+        let typed: Vec<_> = drain_outbound(&mut rig.exchange.backend)
+            .into_iter()
+            .filter_map(|message| match message {
+                ClientMessage::KeyInput { session_id, .. } => Some(session_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(typed, [rig.second, rig.second]);
+    }
+
+    /// The refusal and the new tab reach one reconcile pass. Taking the split's
+    /// pane away is not a focus move, so the tab stays the one on screen.
+    // @lat: [[test#GPUI IPC Bridge#A refused create retires what it queued]]
+    #[gpui::test]
+    fn a_refused_split_does_not_hide_the_tab_created_after_it(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoTabs::new(cx, true);
+        let region = rig.exchange.workspace;
+        with_view(rig.window, cx, |view, view_cx| {
+            assert!(view.split_pane(SplitDirection::Horizontal, None, view_cx));
+            assert!(view.create_tab(Some(region), SessionLaunchValues::default(), None, None));
+        });
+        let ids = drain_create_launch_ids(&mut rig.exchange.backend);
+        let [split, tab] = ids.as_slice() else { panic!("expected two creates, got {ids:?}") };
+        rig.runtime.block_on(rig.exchange.refuse(Some(split)));
+        let created = rig.runtime.block_on(rig.exchange.answer(Some(tab)));
+        assert_eq!(rig.focus(cx), (Some(created), Some(created)), "the new tab is hidden");
+    }
+
+    /// A tab nobody has looked at since the client started has an empty pane.
+    #[gpui::test]
+    fn closing_a_tab_never_shown_closes_its_session(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoTabs::new(cx, false);
+        drain_outbound(&mut rig.exchange.backend);
+        with_view(rig.window, cx, |view, cx| view.close_tab(rig.second, cx));
+        let sent = drain_outbound(&mut rig.exchange.backend);
+        assert!(
+            matches!(sent.as_slice(), [ClientMessage::CloseSession { session_id }] if *session_id == rig.second),
+            "{sent:?}"
+        );
+    }
+
+    /// A create written before the redial that the new connection's first list
+    /// does not name has no answer coming: it is retired like a refusal. One
+    /// still queued was never lost and is delivered.
+    // @lat: [[test#GPUI IPC Bridge#The first list settles the creates of earlier connections]]
+    #[gpui::test]
+    fn a_split_lost_with_its_connection_is_retired_and_a_queued_one_is_sent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut rig = TwoTabs::new(cx, true);
+        let first = rig.focus(cx).0.unwrap();
+        let sink = rig.exchange.ctx.sink.clone();
+        with_view(rig.window, cx, |view, cx| {
+            let action = Some(sink.action_completion(61));
+            assert!(view.split_pane(SplitDirection::Horizontal, action, cx));
+        });
+        assert_eq!(drain_create_launch_ids(&mut rig.exchange.backend).len(), 1, "written");
+        with_view(rig.window, cx, |view, cx| {
+            assert!(view.split_pane(SplitDirection::Horizontal, None, cx));
+        });
+
+        rig.reconnect(&[(first, None), (rig.second, None)]);
+        rig.focus(cx);
+        let (panes, bindings) = with_view(rig.window, cx, |view, cx| {
+            (view.shell.pane_count(cx), view.restore.requested.len())
+        });
+        assert_eq!((panes, bindings), (2, 1), "only the queued split still waits");
+        let sent = drain_outbound(&mut rig.exchange.backend);
+        assert!(sent.iter().any(|message| matches!(
+            message,
+            ClientMessage::ActionCompleted {
+                correlation_id: 61,
+                outcome: AgentActionOutcome::Failed,
+                ..
+            }
+        )));
+        let queued = sent.into_iter().find_map(|message| match message {
+            ClientMessage::CreateSession { env_envelope_id, .. } => env_envelope_id,
+            _ => None,
+        });
+        let child = rig.runtime.block_on(rig.exchange.answer(queued.as_deref()));
+        rig.focus(cx);
+        with_view(rig.window, cx, |view, cx| {
+            assert!(view.shell.shown_sessions(cx).contains(&child) && !view.shell.has_pending());
+        });
+    }
+
+    /// The sessions the queued frames close and the action outcomes they report.
+    fn closes_and_outcomes(
+        backend: &mut PreparedWindowBackend,
+    ) -> (Vec<SessionId>, Vec<AgentActionOutcome>) {
+        let (mut closed, mut outcomes) = (Vec::new(), Vec::new());
+        for message in drain_outbound(backend) {
+            match message {
+                ClientMessage::CloseSession { session_id } => closed.push(session_id),
+                ClientMessage::ActionCompleted { outcome, .. } => outcomes.push(outcome),
+                _ => {}
+            }
+        }
+        (closed, outcomes)
+    }
+
+    /// The user closes a split, or the tab around it, before its answer comes.
+    /// The session the answer names is closed and shown nowhere, whichever way
+    /// the answer arrives. An answer that names nothing proves nothing.
+    // @lat: [[test#GPUI IPC Bridge#A create cancelled by its closed pane closes its session]]
+    #[gpui::test]
+    fn an_answer_to_a_closed_split_closes_its_session(cx: &mut gpui::TestAppContext) {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Answer {
+            Created,
+            CreatedBeforeTheClose,
+            Listed,
+            Unnamed,
+            Refused,
+        }
+        let cases = [
+            (Answer::Created, false),
+            (Answer::Created, true),
+            (Answer::CreatedBeforeTheClose, false),
+            (Answer::Listed, false),
+            (Answer::Listed, true),
+            (Answer::Unnamed, false),
+            (Answer::Refused, false),
+        ];
+        for (answer, whole_tab) in cases {
+            let mut rig = TwoTabs::new(cx, true);
+            let first = rig.focus(cx).0.unwrap();
+            let action = rig.exchange.ctx.sink.action_completion(71);
+            with_view(rig.window, cx, |view, cx| {
+                assert!(view.split_pane(SplitDirection::Horizontal, Some(action), cx));
+            });
+            let launch = drain_create_launch_ids(&mut rig.exchange.backend).remove(0);
+            let created_first = (answer == Answer::CreatedBeforeTheClose)
+                .then(|| rig.runtime.block_on(rig.exchange.answer(Some(&launch))));
+            with_view(rig.window, cx, |view, cx| {
+                if whole_tab { view.close_tab(first, cx) } else { view.close_pane(cx) }
+            });
+            let child = match answer {
+                Answer::Created => rig.runtime.block_on(rig.exchange.answer(Some(&launch))),
+                Answer::CreatedBeforeTheClose => created_first.unwrap(),
+                Answer::Listed => {
+                    let child = SessionId::new();
+                    rig.reconnect(&[(first, None), (rig.second, None), (child, Some(&launch))]);
+                    child
+                }
+                Answer::Unnamed => rig.runtime.block_on(rig.exchange.answer(None)),
+                Answer::Refused => {
+                    rig.runtime.block_on(rig.exchange.refuse(Some(&launch)));
+                    SessionId::new()
+                }
+            };
+            rig.focus(cx);
+
+            let case = format!("{answer:?}, whole tab: {whole_tab}");
+            let (closed, outcomes) = closes_and_outcomes(&mut rig.exchange.backend);
+            let is_named = !matches!(answer, Answer::Unnamed | Answer::Refused);
+            let expected: Vec<SessionId> =
+                whole_tab.then_some(first).into_iter().chain(is_named.then_some(child)).collect();
+            assert_eq!(closed, expected, "{case}");
+            // The create had already succeeded when that pane was closed.
+            let reported = if answer == Answer::CreatedBeforeTheClose {
+                AgentActionOutcome::Completed
+            } else {
+                AgentActionOutcome::Failed
+            };
+            assert_eq!(outcomes, [reported], "{case}");
+            if is_named {
+                let filed = rig.exchange.ctx.shared.tabs.lock().unwrap().workspace_of(child);
+                assert_eq!(filed, None, "{case}: the closed split came back");
+            } else if answer == Answer::Unnamed {
+                assert!(rig.exchange.is_strip_tab(child), "its shell runs where nobody sees it");
+            }
+            with_view(rig.window, cx, |view, _| {
+                assert!(!view.shell.assigned_sessions().contains(&child) || !is_named, "{case}");
+                assert!(!view.shell.has_pending(), "{case}");
+                assert!(view.restore.requested.is_empty() || !is_named, "{case}");
+            });
+        }
+    }
+
+    /// The server made the sessions and the connection died before it could
+    /// say so. The list names their launches, which is their answer.
+    // @lat: [[test#GPUI IPC Bridge#The first list settles the creates of earlier connections]]
+    #[gpui::test]
+    fn splits_answered_only_by_the_next_list_fill_their_panes(cx: &mut gpui::TestAppContext) {
+        let mut rig = TwoTabs::new(cx, true);
+        let first = rig.focus(cx).0.unwrap();
+        with_view(rig.window, cx, |view, cx| {
+            assert!(view.split_pane(SplitDirection::Horizontal, None, cx));
+            assert!(view.split_pane(SplitDirection::Horizontal, None, cx));
+        });
+        let launches = drain_create_launch_ids(&mut rig.exchange.backend);
+        let [one, two] = launches.as_slice() else { panic!("two creates, got {launches:?}") };
+        let children: [SessionId; 2] = std::array::from_fn(|_| SessionId::new());
+
+        rig.reconnect(&[
+            (first, None),
+            (rig.second, None),
+            (children[0], Some(one)),
+            (children[1], Some(two)),
+        ]);
+        rig.focus(cx);
+        let sent = drain_outbound(&mut rig.exchange.backend);
+        let (tab, waiting) = with_view(rig.window, cx, |view, cx| {
+            (view.shell.close_tab_sessions(first, cx), view.shell.has_pending())
+        });
+        assert_eq!(tab, vec![first, children[0], children[1]]);
+        assert!(!waiting);
+        for child in children {
+            assert!(rig.exchange.is_pane(child), "a split came back as a tab of its own");
+            let attach = |message: &ClientMessage| matches!(message, ClientMessage::AttachSessions { session_ids, .. } if session_ids.contains(&child));
+            assert!(sent.iter().any(attach), "this connection never attached the split");
+        }
     }
 
     /// A tab that has never been shown has a pane and no session in it yet
@@ -26011,15 +27151,14 @@ mod tests {
         assert_eq!(settled, (Some(child), Some(child)));
     }
 
-    /// A replay's answers arrive in launch order and each is attached as it
-    /// comes, so the newest one is not the pane the snapshot had focused. Once
-    /// the panes are filled the keyboard is where the restored layout puts it.
+    /// A replay's answers arrive in launch order, so the newest one is not the
+    /// pane the snapshot had focused. Once the panes are filled the keyboard is
+    /// where the restored layout puts it.
     #[gpui::test]
     fn a_replayed_split_types_into_the_pane_the_snapshot_focused(cx: &mut gpui::TestAppContext) {
         let mut rig = ReplayRig::replaying(cx, &[&["root", "split"]]);
         let root = rig.answer("root");
-        let split = rig.answer("split");
-        assert_eq!(rig.exchange.ctx.shared.focus.current(), Some(split), "the newest answer");
+        rig.answer("split");
         let (typed_into, focused_pane, replaying) = rig.settled(cx, |view, cx| {
             (view.focused_session(), view.shell.focused_session(cx), view.restore.replaying)
         });
@@ -26380,6 +27519,47 @@ mod tests {
         assert!(detail_requests(&mut backend).is_empty());
     }
 
+    /// A typed edit dies with the region it was made in, so the notice that
+    /// says so has to be painted somewhere that still exists.
+    // @lat: [[test#Test Harness#GPUI Beads Inline Editing#An edit that cannot be sent says so]]
+    #[gpui::test]
+    fn a_closed_regions_lost_write_is_reported_in_the_focused_one(cx: &mut gpui::TestAppContext) {
+        use scribe_client::beads_board::{CardDragPoint, CardDragState};
+        use scribe_common::protocol::{BeadsBoardItem, BeadsIssueQueue};
+        let backend = suspend_test_backend();
+        let window = suspend_test_window(cx, &backend);
+        let drag = CardDragState {
+            workspace_id: WorkspaceId::new(),
+            source: BeadsBoardItem {
+                id: "scribe-1".to_owned(),
+                title: "an issue".to_owned(),
+                priority: 2,
+                blocker_ids: Vec::new(),
+                parent_epic_name: None,
+                parent_epic_id: None,
+                updated_at: String::new(),
+            },
+            source_lane: BeadsIssueQueue::Ready,
+            pointer: CardDragPoint { x: 0.0, y: 0.0 },
+            hovered_lane: Some(BeadsIssueQueue::InProgress),
+        };
+        {
+            let mut panels = backend.shared.beads_panels.lock().unwrap();
+            panels.set_enabled(true);
+            panels.set_write_enabled(true);
+            assert!(panels.queue_card_drop(&drag));
+        }
+        with_view(window, cx, |view, cx| {
+            // The second frame prunes the region again and must keep the toast.
+            view.sync_beads_board_strips(cx);
+            view.sync_beads_board_strips(cx);
+            let focused = view.shell.focused_workspace_id(cx);
+            assert_eq!(view.panel_slot(drag.workspace_id, cx).map(|(slot, _)| slot), Some(focused));
+        });
+        let panels = backend.shared.beads_panels.lock().unwrap();
+        assert_eq!(panels.workspaces(), vec![drag.workspace_id]);
+    }
+
     /// The tick runs between frames, so the regions it sees are the last
     /// frame's. A board the server answered for a workspace the view has not
     /// adopted yet (a restored window, before the frame that folds in the
@@ -26663,8 +27843,8 @@ mod tests {
                         read_message::<ClientMessage, _>(&mut server).await.unwrap(),
                         ClientMessage::CreateSession { ai_launch, .. } if ai_launch.is_some() == expected_ai
                     ), "queued create is still delivered");
-                    // With no ACK, the complete frame left the writer queue but
-                    // its pending claim survives into the next connection.
+                    // With no ACK, the complete frame left the writer queue and
+                    // its pending claim lasts until the next connection's list.
                     let Some((session_id, sessions)) = acknowledgement else { return };
                     // A real server answers Hello before any list; without
                     // Welcome the sink keeps input pending for this connection.
@@ -26810,6 +27990,63 @@ mod tests {
         );
     }
 
+    /// Every session may have one prompt waiting while a dialog is up. A later
+    /// one replaces its own session's only, and an exit withdraws it.
+    // @lat: [[client#GPUI Client Spike#Clipboard Wiring]]
+    #[test]
+    fn waiting_clipboard_prompts_queue_one_per_session() {
+        use scribe_common::protocol::{ClipboardOp, ClipboardSelection};
+        let [a, b, gone] = [SessionId::new(), SessionId::new(), SessionId::new()];
+        let prompt = |session_id, id| ServerMessage::ClipboardPromptRequest {
+            session_id,
+            request_id: PromptId(id),
+            op: ClipboardOp::Read,
+            selection: ClipboardSelection::Clipboard,
+            preview: None,
+        };
+        let backend = remote_window_told(&[
+            prompt(a, 1),
+            prompt(gone, 2),
+            prompt(b, 3),
+            prompt(a, 4),
+            ServerMessage::SessionExited { session_id: gone, exit_code: Some(0), signal: None },
+        ]);
+        let mut bridge = backend.shared.clipboard.lock().unwrap();
+        let ids: Vec<_> =
+            std::iter::from_fn(|| bridge.take_prompt()).map(|parked| parked.request_id).collect();
+        assert_eq!(ids, [PromptId(3), PromptId(4)]);
+    }
+
+    /// The program behind a read that fell off the full queue is waiting for
+    /// a reply and sends nothing more until it has one. The server takes a
+    /// reply as the end of every read asked before it, so the refusal waits
+    /// its turn behind any read the foreground is still performing.
+    // @lat: [[client#GPUI Client Spike#Clipboard Wiring]]
+    #[test]
+    fn a_clipboard_read_dropped_from_a_full_queue_is_answered_unavailable() {
+        use scribe_common::protocol::ClipboardSelection;
+        let session_id = SessionId::new();
+        let selection = ClipboardSelection::Clipboard;
+        let mut frames = vec![ServerMessage::ClipboardBridgeReadRequest {
+            session_id,
+            request_id: PromptId(7),
+            selection,
+        }];
+        frames.extend((0..clipboard::MAX_PENDING_BRIDGE_JOBS).map(|_| {
+            ServerMessage::ClipboardBridgeWrite { session_id, selection, payload: "copied".into() }
+        }));
+        let mut backend = remote_window_told(&frames);
+        let sent = drain_outbound(&mut backend);
+        assert!(
+            !sent
+                .iter()
+                .any(|message| matches!(message, ClientMessage::ClipboardBridgeReadReply { .. })),
+            "the refusal overtook a read the foreground may be performing: {sent:?}"
+        );
+        let jobs = backend.shared.clipboard.lock().unwrap().drain_jobs();
+        assert_eq!(jobs.first(), Some(&BridgeJob::RefusedRead { request_id: PromptId(7) }));
+    }
+
     /// Taking a window back ends the stream there and then. The writer only
     /// looked for that before and during a write, so with nothing to send the
     /// reclaim sat until the connection's next probe, up to half a minute.
@@ -26946,13 +28183,16 @@ mod tests {
             shared.remote.lock().unwrap().displaced().is_none(),
             "a banner from a dead stream froze the window"
         );
-        // What a remote supervisor does after every attempt: the host failed
-        // the queued action to its caller when the link went, so it is dropped
-        // rather than run on whatever tab is focused after the redial.
-        remote_connection::Recovery::default().retire(&shared);
+        // What either supervisor does after every connection: the server failed
+        // the correlated action to its caller when the link went, so it is
+        // dropped rather than run on whatever tab is focused after the redial.
+        // Nobody was told anything about a plain one, and it still runs.
+        shared.remote.lock().unwrap().queue_action(AutomationAction::CloseTab);
+        connection_ended(&backend.ipc);
+        let left = shared.remote.lock().unwrap().take_action().unwrap();
         assert!(
-            shared.remote.lock().unwrap().take_action().is_none(),
-            "an action the host already reported as failed outlived its link"
+            left.correlation_id.is_none(),
+            "an action the server already reported as failed outlived its link"
         );
     }
 
@@ -27156,11 +28396,9 @@ mod tests {
             ))
             .unwrap();
         while backend.ipc.out_rx.try_recv().is_some() {}
-        runtime.block_on(serve_connection_origin_test_create(
-            &mut backend.ipc,
-            suspend_test_launch(workspace, true),
-            None,
-        ));
+        let lost =
+            SessionLaunch { launch_id: "lost".into(), ..suspend_test_launch(workspace, true) };
+        runtime.block_on(serve_connection_origin_test_create(&mut backend.ipc, lost, None));
         assert!(backend.ipc.out_rx.try_recv().is_none(), "written create is not replayed");
         assert_eq!(ctx.shared.ai_launch_origin.lock().unwrap().get(&known), Some(&true));
         let mut ai_info = topology_session(server_ai, workspace);
@@ -27184,7 +28422,8 @@ mod tests {
             }
         })).unwrap();
         let origins = ctx.shared.ai_launch_origin.lock().unwrap();
-        assert_eq!(origins.get(&created), None);
+        // The list retired the lost AI create, so the answer is the plain one's.
+        assert_eq!(origins.get(&created), Some(&false));
         assert_eq!(origins.get(&known), Some(&true));
         assert_eq!(origins.get(&server_ai), Some(&true));
         assert_eq!(origins.get(&server_plain), Some(&false));

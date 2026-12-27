@@ -858,6 +858,9 @@ pub struct IpcServerState {
     /// agent world capture all acquire it before their registry guards, so no
     /// reader ever observes a half-committed move.
     pub workspace_transfers: crate::workspace_transfer::TransferGate,
+    /// Up while a handoff runs, when a create is refused. It is the gate's own
+    /// latch ([`crate::workspace_transfer::TransferState::handoff_latch`]).
+    pub handoff_latch: Arc<AtomicBool>,
     /// Tab-mirror streams paired with the windows viewing them; see
     /// [`crate::mirror_stream`].
     pub mirror_streams: crate::mirror_stream::MirrorStreams,
@@ -4359,6 +4362,9 @@ async fn dispatch_message(mut msg: ClientMessage, context: &mut ClientDispatchCo
             window_id = %context.window_id,
             "ignoring window-control message from a displaced/non-controller connection"
         );
+        if let ClientMessage::CreateSession { env_envelope_id, .. } = msg {
+            refuse_create(context.writer, env_envelope_id, WINDOW_LOST).await;
+        }
         return;
     }
     // A peer keeps its window id, and the sessions it attached, after it loses
@@ -4758,19 +4764,32 @@ async fn handle_close_workspace(workspace_id: WorkspaceId, context: &ClientDispa
     workspaces.close_workspace(workspace_id);
 }
 
+/// Re-file a session under another workspace. The window must own the session
+/// and, for a peer, the workspace must not be another window's and the peer
+/// must still be in the window. All are asked under the guards that move it:
+/// a transfer or a takeover can win while this waits.
 async fn handle_move_session(
     session_id: SessionId,
     target_workspace: WorkspaceId,
     context: &ClientDispatchContext<'_>,
 ) {
-    let server = context.server;
-    if !session_owned_by_window(&server.workspace_manager, session_id, context.origin()).await {
-        return;
-    }
+    let (server, window_id) = (context.server, context.window_id);
     // SessionList and handoff must see the same membership as the region tree.
     let messages = {
         let mut sessions = server.live_sessions.write().await;
+        let shares = server.window_shares.read().await;
         let mut wm = server.workspace_manager.write().await;
+        let displaced = context.is_remote
+            && !shares
+                .get(&window_id)
+                .is_some_and(|share| share_connection_is_attached(share, context.writer));
+        if displaced
+            || !window_may_attach(wm.window_for_session(session_id), window_id, context.is_remote)
+            || (context.is_remote && !wm.accepts_remote_session(window_id, target_workspace))
+        {
+            debug!(%session_id, %target_workspace, %window_id, "refusing a session move");
+            return;
+        }
         let Some(messages) = wm.move_session(session_id, target_workspace) else { return };
         if let Some(live) = sessions.get_mut(&session_id) {
             live.workspace_id = target_workspace;
@@ -5388,7 +5407,11 @@ thread_local! {
     static TRANSFER_ENV_STAGE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-async fn stage_env_rebind(rebind: &EnvRebind) -> Result<bool, crate::env_store::store::StoreError> {
+async fn stage_env_rebind(
+    env_store: &crate::env_store::EnvStoreState,
+    rebind: &EnvRebind,
+) -> Result<bool, crate::env_store::store::StoreError> {
+    let _permit = env_store.saving_permit().await;
     #[cfg(test)]
     {
         let call = TRANSFER_ENV_STAGE_CALLS.with(|calls| {
@@ -5574,7 +5597,7 @@ async fn stage_workspace_transfer_env(
             .collect()
     };
     for (staged, rebind) in env_rebinds.iter().enumerate() {
-        if let Err(error) = stage_env_rebind(rebind).await {
+        if let Err(error) = stage_env_rebind(&server.env_store, rebind).await {
             warn!(
                 %workspace_id,
                 session_id = %rebind.session_id,
@@ -6116,7 +6139,7 @@ async fn stage_workspace_move_env(
             .collect()
     };
     for (staged, rebind) in env_rebinds.iter().enumerate() {
-        if let Err(error) = stage_env_rebind(rebind).await {
+        if let Err(error) = stage_env_rebind(&server.env_store, rebind).await {
             warn!(
                 %workspace_id,
                 session_id = %rebind.session_id,
@@ -6506,7 +6529,14 @@ struct Creator<'a> {
     split_direction: Option<scribe_common::protocol::LayoutDirection>,
     resume_requested: bool,
     seeded: bool,
+    handoff_latch: &'a AtomicBool,
 }
+
+/// Why a create is refused when its sender no longer has the window.
+const WINDOW_LOST: &str = "This window is no longer controlled from here.";
+
+/// Why a create is refused while a handoff runs.
+const UPGRADE_IN_PROGRESS: &str = "Scribe is upgrading. Try again in a moment.";
 
 /// Called under the registry locks before either the reader or the exit watcher starts.
 fn announce_created_session(
@@ -6564,6 +6594,11 @@ async fn handle_create_session(
     let request = request.without_remote_resume(context.is_remote);
     // Every refusal below names the request it refuses.
     let create_launch_id = request.env_envelope_id.clone();
+    // Registration asks again. Asking here as well saves starting a shell.
+    if context.server.handoff_latch.load(Ordering::Acquire) {
+        refuse_create(context.writer, create_launch_id, UPGRADE_IN_PROGRESS).await;
+        return;
+    }
     if context.is_remote
         && !context
             .server
@@ -6610,6 +6645,7 @@ async fn handle_create_session(
         split_direction: request.split_direction,
         resume_requested,
         seeded: seeded_recovery.is_some() || seeded_notice,
+        handoff_latch: &server.handoff_latch,
     };
 
     // Heap-allocated rather than inlined: `start_session` assembles the whole
@@ -6633,7 +6669,7 @@ async fn handle_create_session(
         },
     ))
     .await;
-    // A takeover can refuse the spawn after it claimed the only copy of the history.
+    // The spawn can be refused after it claimed the only copy of the history.
     if !started && let Some((launch_id, replay)) = seeded_recovery {
         server
             .recovered_sessions
@@ -6642,6 +6678,32 @@ async fn handle_create_session(
             .entry(launch_id)
             .or_insert(replay);
     }
+}
+
+/// Why a create may not register now, or `None`.
+///
+/// Asked under the live-session write guard. A handoff raises its latch before
+/// it lists the sessions under that lock, so a session is either in its list
+/// or refused here.
+fn create_refusal(
+    creator: &Creator<'_>,
+    ids: StartSessionIds,
+    shares: &HashMap<WindowId, WindowShare>,
+    wm: &WorkspaceManager,
+) -> Option<&'static str> {
+    if creator.handoff_latch.load(Ordering::Acquire) {
+        return Some(UPGRADE_IN_PROGRESS);
+    }
+    let Some(participant) = shares
+        .get(&ids.window)
+        .filter(|share| share_connection_is_attached(share, creator.writer))
+        .and_then(|share| share.participant_for_writer(creator.writer))
+    else {
+        return Some(WINDOW_LOST);
+    };
+    let elsewhere = participant.transport == ParticipantTransport::Remote
+        && !wm.accepts_remote_session(ids.window, ids.workspace);
+    elsewhere.then_some("workspace moved during session creation")
 }
 
 /// A create has no attach replay. Verify ownership before sending any metadata
@@ -6654,16 +6716,9 @@ fn admit_created_session(
     wm: &mut WorkspaceManager,
 ) -> bool {
     let writer = creator.writer;
-    let Some(share) = shares.get(&ids.window) else { return false };
-    let Some(participant) = share.participant_for_writer(writer) else { return false };
-    if !share_connection_is_attached(share, writer) {
-        return false;
-    }
-    if participant.transport == ParticipantTransport::Remote
-        && !wm.accepts_remote_session(ids.window, ids.workspace)
-    {
+    if let Some(reason) = create_refusal(creator, ids, shares, wm) {
         writer.send(&ServerMessage::Error {
-            message: "workspace moved during session creation".into(),
+            message: reason.to_owned(),
             create_launch_id: session.env_envelope_id.clone(),
         });
         return false;
@@ -7544,7 +7599,10 @@ fn signal_if_handoff_session(session_id: SessionId, session: &LiveSession) {
 /// cold-restart restore, so the envelope must remain on disk until the user
 /// explicitly issues a `CloseSession`.
 async fn handle_close_session(session_id: SessionId, context: &ClientDispatchContext<'_>) {
-    let Some(mut closed) = take_for_close(context, Some(session_id)).await else { return };
+    let Some(mut closed) = take_for_close(context, Some(session_id)).await else {
+        debug!(%session_id, window_id = %context.window_id, "refusing a session close");
+        return;
+    };
     let Some((_, mut session)) = closed.sessions.pop() else { return };
     let server = context.server;
     let IpcServerState { workspace_manager, live_sessions, window_shares, .. } = server;
@@ -7613,7 +7671,10 @@ struct ClosedSessions {
 }
 
 /// A takeover or transfer can win while dispatch is waiting. Authorize and
-/// remove under the same guards, in the order used by workspace moves.
+/// remove under the same guards, in the order used by workspace moves. What
+/// entitles a close is control of the window and the window's ownership of the
+/// session. An attachment is not asked for: a client attaches only the tabs it
+/// shows, and whoever controls the window may attach any of its sessions.
 async fn take_for_close(
     context: &ClientDispatchContext<'_>,
     one: Option<SessionId>,
@@ -7626,7 +7687,7 @@ async fn take_for_close(
     let ids = if let Some(session_id) = one {
         if !share_connection_may_type(share, writer, &ClientMessage::CloseSession { session_id })
             || wm.window_for_session(session_id) != Some(window)
-            || !sessions.get(&session_id)?.is_attached(writer)
+            || !sessions.contains_key(&session_id)
         {
             return None;
         }
@@ -7650,7 +7711,14 @@ async fn take_for_close(
                 owner.send(&ServerMessage::IssueFocused { session_id: id, issue_id: None });
             }
             // End queued input now, but keep the sinks owed an exit notification.
-            lock_sinks(&session.handles.client_writer).revoke_all();
+            let mut sinks = lock_sinks(&session.handles.client_writer);
+            sinks.revoke_all();
+            if one.is_some() {
+                let owed =
+                    share.participants.values().filter(|p| p.welcomed || sinks.contains(&p.writer));
+                session.handles.exit_gate.note_owed_exit(window, owed.map(|p| p.id).collect());
+            }
+            drop(sinks);
             closed.sessions.push((id, session));
         }
     }
@@ -7715,6 +7783,7 @@ async fn handle_close_window(window_id: WindowId, context: &ClientDispatchContex
     }
 
     let Some(ClosedSessions { sessions: removed, .. }) = take_for_close(context, None).await else {
+        debug!(%window_id, "refusing a window close");
         return;
     };
     info!(%window_id, count = removed.len(), "closing window");
@@ -9330,9 +9399,8 @@ async fn apply_current_config(server: &IpcServerState) {
     //
     // First, before the wait for an earlier pass and anything it does: the
     // supervisor reads the applied config itself, and the rest of a reload
-    // waits on the live registry, the Git watcher's worker and the
-    // keystore. Switching remote access OFF must not wait behind any of
-    // them with its listener still accepting.
+    // waits on the live registry and the Git watcher's worker. Switching
+    // remote access off must not wait with its listener still accepting.
     server.remote_control.request_reload();
 
     let _applying = server.config.applying().await;
@@ -9370,24 +9438,18 @@ async fn apply_reloaded_config(server: &IpcServerState, cfg: &crate::config::Scr
     }
     apply_image_master_switch(cfg.images_enabled, &sessions);
     crate::github_ci::set_github_ci_enabled(cfg.github_ci.enabled);
-    // What a watcher started by this reload has to be told about, read while
-    // the registry is held; the switch itself happens after it is released.
-    let github_ci_cwds: Vec<_> = if cfg.github_ci.enabled && !server.git_ref_watcher.is_running() {
-        sessions.values().filter_map(|session| session.meta.cwd.clone()).collect()
-    } else {
-        Vec::new()
-    };
     let sessions_len = sessions.len();
     drop(sessions);
     let github_ci_changed =
         switch_git_ref_watching(&server.git_ref_watcher, cfg.github_ci.enabled).await;
-    apply_reload_to_sessions(&server.session_manager, live_sessions, cfg).await;
-
-    if github_ci_changed {
-        for cwd in github_ci_cwds {
-            observe_git_repository(&server.git_ref_watcher, &cwd);
+    if github_ci_changed && cfg.github_ci.enabled {
+        // Reports before startup found no watcher, and repeats are suppressed.
+        let current = live_sessions.read().await;
+        for cwd in current.values().filter_map(|session| session.meta.cwd.as_deref()) {
+            observe_git_repository(&server.git_ref_watcher, cwd);
         }
     }
+    apply_reload_to_sessions(&server.session_manager, live_sessions, cfg).await;
 
     for window in changed_windows {
         ci_replay::refresh_window(server, window).await;
@@ -9399,7 +9461,7 @@ async fn apply_reloaded_config(server: &IpcServerState, cfg: &crate::config::Scr
         "config reload applied to live sessions"
     );
 
-    apply_env_persistence_transition(env_store, live_sessions, cfg.env_persistence.enabled).await;
+    apply_env_persistence_transition(env_store, cfg.env_persistence.enabled).await;
 }
 
 /// Spec 020: mirror `terminal.images.enabled` into the process-wide master
@@ -9527,12 +9589,9 @@ async fn apply_reload_to_sessions(
 /// dropped at the gate, and there is no server→shell trigger to ask for
 /// another. "Restart or re-init required" is the semantic, not a gap.
 ///
-/// On `true → false`: stop every per-session persist timer (via
-/// [`EnvStoreState::drop_scheduler`]), those of sessions that have just ended
-/// included, and best-effort delete every
-/// envelope under `restore/env/<window_id>/` for every distinct
-/// `env_window_id` in the live-session registry (via
-/// [`env_store::store::delete_window_envelopes`]). Failures are logged at
+/// On `true → false`: stop every per-session persist timer, those of sessions
+/// that have just ended included, and best-effort delete every envelope under
+/// `restore/env/` ([`EnvStoreState::sweep_disabled`]). Failures are logged at
 /// warn and do not abort the reload — per FR-009 + R4.6 the disable
 /// transition is an explicit user action that fully discards on-disk
 /// state, but a partial-delete failure must not poison the rest of the
@@ -9544,7 +9603,6 @@ async fn apply_reload_to_sessions(
 /// did not change.
 async fn apply_env_persistence_transition(
     env_store: &Arc<crate::env_store::EnvStoreState>,
-    live_sessions: &LiveSessionRegistry,
     new_enabled: bool,
 ) {
     let old_enabled = env_store.swap_last_enabled(new_enabled);
@@ -9553,42 +9611,23 @@ async fn apply_env_persistence_transition(
         return;
     }
 
-    if old_enabled && !new_enabled {
-        let _transition = env_store.persistence_transition().await;
-        // Ask the env store, not the live registry: a session that has just
-        // ended may still have a persist armed, which would wait for this
-        // transition and save right after the wipe.
-        let session_ids = env_store.tracked_sessions().await;
-        // Released before the deletes, which can take a while.
-        let window_ids: HashSet<WindowId> =
-            live_sessions.read().await.values().map(|live| live.env_window_id).collect();
-
-        for sid in &session_ids {
-            env_store.drop_scheduler(*sid).await;
-        }
-
-        for wid in &window_ids {
-            if let Err(e) = crate::env_store::store::delete_window_envelopes(*wid).await {
-                warn!(
-                    target: "scribe_server::ipc_server",
-                    error = ?e,
-                    window_id = %wid,
-                    "delete_window_envelopes failed on env-persistence disable transition"
-                );
-            }
-        }
-
-        info!(
-            target: "scribe_server::ipc_server",
-            sessions = session_ids.len(),
-            windows = window_ids.len(),
-            "env persistence disabled; schedulers dropped and envelopes deleted"
-        );
-    } else {
+    if new_enabled {
         info!(
             target: "scribe_server::ipc_server",
             "env persistence enabled; per-session machinery will initialize on next EnvChanged event"
         );
+        return;
+    }
+
+    if !env_store.claim_disable_sweep() {
+        return;
+    }
+    let env_store = Arc::clone(env_store);
+    let mut sweep = Box::pin(async move { env_store.sweep_disabled().await });
+    // Queue the writer before another reload can re-enable saves. Only this
+    // first poll runs under the config mutex, never the wait on storage.
+    if futures_util::poll!(&mut sweep).is_pending() {
+        tokio::spawn(sweep);
     }
 }
 
@@ -10761,6 +10800,10 @@ async fn settle_then_park(state: &mut PtyReaderState, buf: &mut [u8]) -> PtyRead
 
     if state.ansi_processor.sync_timeout().sync_timeout().is_some() {
         flush_pending_sync_update(state).await;
+        // What the flushed bytes asked gets the rest of the settle as well.
+        if let Some(interrupted) = write_replies_until(state, now + settle_left).await {
+            return interrupted;
+        }
     }
 
     // Spent before the acknowledgement goes up and not restored on the way
@@ -10915,7 +10958,8 @@ async fn write_replies_until(
 }
 
 /// Apply the bytes a synchronized update is still buffering and leave sync
-/// mode, as the update's own timeout does.
+/// mode, as the update's own timeout does. The titles and queries among them
+/// are dealt with here, since no further output need come to do it.
 ///
 /// Shared by the sync-timeout arm of the read select and by
 /// [`settle_then_park`], which must not park with consumed bytes still
@@ -10939,6 +10983,7 @@ async fn flush_pending_sync_update(state: &mut PtyReaderState) {
     images.set_presentation_pending(false);
     drop(images);
     maybe_capture_preserved_ai_scrollback_baseline(state).await;
+    process_metadata_events(state).await;
 }
 
 /// Race a PTY read against the reader's cancellation signal, the handoff pause
@@ -11202,7 +11247,8 @@ async fn process_pty_chunk(state: &mut PtyReaderState, bytes: &[u8]) {
 
 /// Commit and publish while ingress still holds the image lock, then return
 /// ordered PTY replies for delivery after releasing that lock. An unlatched or
-/// disabled session neither publishes records nor answers discovery probes.
+/// disabled session neither publishes records nor answers discovery probes,
+/// but a scene it still holds follows the grid.
 ///
 /// `capability` is the snapshot the read was framed under, so a latch or a
 /// master-switch write landing mid-read cannot publish images the read
@@ -11214,7 +11260,7 @@ fn publish_image_commit(
     capability: SessionImageSharing,
 ) -> Vec<PtyImageReply> {
     let (enabled, required) = (capability.images_enabled(), capability.effective());
-    if !enabled {
+    if !capability.follows_grid(images.state().definition_count) {
         return Vec::new();
     }
     // The seam backs each definition with the canonical RGBA it retained while
@@ -11236,6 +11282,9 @@ fn publish_image_commit(
             return plan_pty_replies(commit, enabled, ImageCommitVerdict::Failed);
         }
     };
+    if !enabled {
+        return Vec::new();
+    }
     // Planned only now: whether a command succeeded is what the commit above
     // just decided.
     let replies = plan_pty_replies(commit, enabled, ImageCommitVerdict::Committed(&rejected));
@@ -11274,7 +11323,7 @@ fn publish_grid_span(
 ) {
     images.record_grid_observation(&span.observation);
     let capability = *lock_image_sharing(sharing);
-    if !capability.images_enabled() {
+    if !capability.follows_grid(images.state().definition_count) {
         return;
     }
     let messages = match images.commit_span_and_publish(span, &mut |_| None) {
@@ -11284,6 +11333,9 @@ fn publish_grid_span(
             return;
         }
     };
+    if !capability.images_enabled() {
+        return;
+    }
     let frames: Vec<_> = messages
         .into_iter()
         .map(|message| ServerMessage::TerminalImageLive { session_id, message })
@@ -11727,6 +11779,35 @@ struct SessionExitContext<'a> {
     workspace_manager: &'a Arc<RwLock<WorkspaceManager>>,
 }
 
+/// Tell the window's participants that a session has ended. A client attaches
+/// only the tabs it shows, and a tab leaves its strip only on `SessionExited`.
+///
+/// Without `owed`, for a session that ended by itself, that is everybody in the
+/// window. With it, for an explicit close, it is those of `owed` still there:
+/// one that left since keeps a sink no detach could find, and one that joined
+/// since never saw the session. A participant with a sink is told through it,
+/// behind any replay, unless `sinks_told` says it already was.
+async fn publish_exit_to_window(
+    ctx: &SessionExitContext<'_>,
+    window: WindowId,
+    owed: Option<&[ParticipantId]>,
+    sinks_told: bool,
+    exited: &ServerMessage,
+) {
+    let shares = ctx.window_shares.read().await;
+    let mut sinks = lock_sinks(ctx.client_writer);
+    for participant in shares.get(&window).into_iter().flat_map(|s| s.participants.values()) {
+        if !owed.map_or(participant.welcomed, |owed| owed.contains(&participant.id)) {
+            continue;
+        }
+        if !sinks.contains(&participant.writer) {
+            participant.writer.send(exited);
+        } else if !sinks_told {
+            sinks.deliver_to(&participant.writer, None, exited);
+        }
+    }
+}
+
 /// The single idempotent session-exit finalizer (spec 017 US1-3).
 ///
 /// Reader EOF, reader cancellation, an explicit `CloseSession`/`CloseWindow`,
@@ -11756,7 +11837,7 @@ async fn finalize_session_exit(
     ctx: SessionExitContext<'_>,
     exit: ChildExit,
 ) {
-    {
+    let closed_first = {
         // Serialize the claim with sink installation and admission. Keep the
         // sinks themselves: one may buffer SessionExited behind its replay.
         let mut sinks = lock_sinks(ctx.client_writer);
@@ -11765,7 +11846,8 @@ async fn finalize_session_exit(
             return;
         }
         sinks.revoke_all();
-    }
+        gate.owed_exit().is_some()
+    };
     gate.cancel();
     // The reader/watch path owns the only session-end route where the entry is
     // still live here. Clear first so the owner cannot retain a halo after the
@@ -11776,7 +11858,9 @@ async fn finalize_session_exit(
         exit_code: exit.exit_code,
         signal: exit.signal,
     };
-    send_to_client(ctx.client_writer, None, &exit_msg);
+    if !closed_first {
+        send_to_client(ctx.client_writer, None, &exit_msg);
+    }
     // Bind the removed session: dropping it inline would run `Pty::Drop`
     // (SIGHUP + blocking `waitpid`) while the registry write guard is still
     // held. Teardown happens after the guard is gone, on the blocking pool.
@@ -11790,6 +11874,14 @@ async fn finalize_session_exit(
     let renamed = workspace_manager.remove_session(ctx.session_id);
     workspace_manager.remove_session_from_window(ctx.session_id);
     drop(workspace_manager);
+    // Read again: a close can take the session out of its window between the
+    // claim and the removal above, and then only it knows who is owed.
+    if let Some((closed_from, participants)) = gate.owed_exit() {
+        let owed = Some(participants.as_slice());
+        publish_exit_to_window(&ctx, *closed_from, owed, !closed_first, &exit_msg).await;
+    } else if let Some(window) = window {
+        publish_exit_to_window(&ctx, window, None, true, &exit_msg).await;
+    }
     if let Some(window) = window {
         if let Some(message) = renamed {
             publish_workspace_names(
@@ -12652,13 +12744,20 @@ async fn handle_clipboard_prompt_response(
     decision: scribe_common::protocol::ClipboardDecision,
     from: &SharedWriter,
 ) {
+    use scribe_common::protocol::ClipboardDecision;
+
     let Some(pending) = take_matching_pending_prompt(state, request_id, from) else {
         return;
     };
-    let effective = if mobile_input_active(state).await {
-        scribe_common::protocol::ClipboardDecision::DenyOnce
-    } else {
-        decision
+    // A mobile input holder never inherits a pending desktop clipboard grant.
+    // A refusal stands as given, an "always deny" included.
+    let effective = match decision {
+        ClipboardDecision::AllowOnce | ClipboardDecision::AlwaysAllow
+            if mobile_input_active(state).await =>
+        {
+            ClipboardDecision::DenyOnce
+        }
+        _ => decision,
     };
     state.clipboard_burst.outstanding_prompt = None;
     state.clipboard_burst.record_decision(pending.op, effective);
@@ -12672,7 +12771,6 @@ async fn handle_clipboard_prompt_response(
         None => apply_always_decision_to_policy(state, pending.op, effective),
     }
 
-    // A mobile input holder never inherits a pending desktop clipboard grant.
     let verdict = ClipboardVerdict { decision: effective, to: from };
     apply_pending_prompt_decision(state, pending, verdict).await;
     drain_pending_for_prompt(state, verdict).await;
@@ -13882,10 +13980,11 @@ pub async fn serialize_live_for_handoff(
 /// [`serialize_live_for_handoff`] for the handoff itself: every session that
 /// goes into the payload is covered by `readers` before it is snapshotted.
 ///
-/// [`pause_pty_readers_for_handoff`] read the registry once, earlier, and a
-/// session created since then has a reader nobody paused. The set serialized
-/// here and the set paused must agree. Capture the identities first and
-/// extend the pause to any uncovered gates, waiting at most `timeout` for
+/// [`pause_pty_readers_for_handoff`] read the registry once, earlier. Creates
+/// are refused from before that ([`create_refusal`]), so no session should have
+/// registered since; one that did would have a reader nobody paused. The set
+/// serialized here and the set paused must agree. Capture the identities first
+/// and extend the pause to any uncovered gates, waiting at most `timeout` for
 /// those readers to park. Only then copy the surviving sessions' metadata.
 pub async fn serialize_paused_live_for_handoff(
     live_sessions: &LiveSessionRegistry,
@@ -13979,6 +14078,7 @@ async fn serialize_live_sessions(
             chunks = counters.chunks,
             rgba_bytes = counters.total_rgba_bytes,
             dropped_scenes = counters.dropped_scenes,
+            dropped_transfers = counters.dropped_transfers,
             partial_framers = counters.partial_framers,
             pending_transfers = counters.pending_transfers,
             "exported terminal image state for handoff"
@@ -14874,6 +14974,7 @@ mod tests {
     // @lat: [[test#Test Harness#Remote Listener Retry]]
     #[tokio::test]
     async fn a_config_reload_pokes_the_remote_supervisor_before_its_other_work() {
+        let _switch = crate::github_ci::SWITCH_TEST_LOCK.lock().await;
         let dir = std::env::temp_dir().join(format!(
             "scribe-reload-order-{}-{}",
             std::process::id(),
@@ -15589,7 +15690,7 @@ mod tests {
         env_store.schedule_persist(ended, WindowId::new(), "ended".to_owned()).await;
         assert_eq!(env_store.tracked_sessions().await, [ended]);
 
-        apply_env_persistence_transition(&env_store, &LiveSessionRegistry::default(), false).await;
+        apply_env_persistence_transition(&env_store, false).await;
         assert!(env_store.tracked_sessions().await.is_empty(), "its persist task is still armed");
     }
 
@@ -19498,6 +19599,8 @@ mod tests {
         live_sessions: LiveSessionRegistry,
         window_shares: WindowShares,
     ) -> IpcServerState {
+        let workspace_transfers = crate::workspace_transfer::new_transfer_gate();
+        let handoff_latch = workspace_transfers.try_lock().unwrap().handoff_latch();
         IpcServerState {
             config: Arc::new(crate::config::CurrentConfig::new(
                 crate::config::ScribeConfig::default(),
@@ -19525,7 +19628,8 @@ mod tests {
                 scribe_common::config::AgentApiConfig::default(),
             ),
             recovered_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            workspace_transfers: crate::workspace_transfer::new_transfer_gate(),
+            workspace_transfers,
+            handoff_latch,
             mirror_streams: Arc::default(),
         }
     }
@@ -19536,7 +19640,7 @@ mod tests {
     struct TransferFixture {
         server: IpcServerState,
         writer: SharedWriter,
-        client_read: tokio::io::ReadHalf<tokio::net::UnixStream>,
+        client_read: tokio::net::UnixStream,
         source_window: WindowId,
         left_workspace: WorkspaceId,
         right_workspace: WorkspaceId,
@@ -19631,9 +19735,8 @@ mod tests {
         env_envelope_ids: [Option<&str>; 2],
         configure: impl FnOnce(&mut [HandoffSession]),
     ) -> TransferFixture {
-        let (server_stream, client_stream) = unix_stream_pair();
+        let (server_stream, client_read) = unix_stream_pair();
         let (_server_read, server_write) = tokio::io::split(server_stream);
-        let (client_read, _client_write) = tokio::io::split(client_stream);
         let writer = test_shared_writer(server_write);
         let source_window = WindowId::new();
         let left = (WorkspaceId::new(), SessionId::new());
@@ -20133,7 +20236,7 @@ mod tests {
     }
 
     async fn read_transfer_refresh(
-        reader: &mut tokio::io::ReadHalf<tokio::net::UnixStream>,
+        reader: &mut (impl tokio::io::AsyncRead + Unpin),
         expected_session: SessionId,
         expected_tree: WorkspaceTreeNode,
     ) {
@@ -21698,15 +21801,20 @@ mod tests {
         let (release, hung) = std::sync::mpsc::channel::<()>();
         let walks = Arc::new(AtomicUsize::new(0));
 
+        let (started, running) = tokio::sync::oneshot::channel();
         let hung_walks = Arc::clone(&walks);
         let hung_walk = move |_: &Path| {
             hung_walks.fetch_add(1, Ordering::Relaxed);
+            started.send(()).unwrap();
             // Blocks until the test drops `release`.
             hung.recv().is_err().then(|| "late".to_owned())
         };
         let first =
             bounded_git_walk(&parked, dead, std::time::Duration::from_millis(20), hung_walk).await;
         assert_eq!(first, None, "a walk past its deadline reports no branch");
+
+        // The deadline may expire before the blocking worker even starts.
+        tokio::time::timeout(HEALTHY, running).await.expect("the walk started").unwrap();
 
         // While that walk is parked the directory answers at once, and no
         // second thread is sent after the first.

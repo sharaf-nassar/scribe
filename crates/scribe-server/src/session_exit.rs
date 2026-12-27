@@ -65,12 +65,15 @@
 //! the successor acknowledges, the PTY is the successor's to write to.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use scribe_common::ids::WindowId;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+
+use crate::ipc_server::ParticipantId;
 
 /// How long a close path waits for a cancelled reader before it detaches the
 /// task and moves on (spec 017, Q7).
@@ -110,6 +113,10 @@ pub struct SessionExitGate {
     cancel_tx: watch::Sender<bool>,
     /// Winner-takes-all gate for the exit funnel.
     finalized: AtomicBool,
+    /// The window an explicit close took the session out of, and who was in
+    /// it then. Whoever wins the funnel, often the reader that close
+    /// cancelled, tells those of them still in the window.
+    owed_exit: OnceLock<(WindowId, Vec<ParticipantId>)>,
     /// Set once a child-exit watcher owns this session's exit status. While
     /// set, the reader yields the funnel to it whenever the master stream
     /// ends: that only proves every slave fd closed, which a live child can do
@@ -155,6 +162,7 @@ impl SessionExitGate {
         Self {
             cancel_tx,
             finalized: AtomicBool::new(false),
+            owed_exit: OnceLock::new(),
             watcher_armed: AtomicBool::new(false),
             reader_done,
             reader: Mutex::new(None),
@@ -167,6 +175,16 @@ impl SessionExitGate {
     /// Subscribe a reader task to this gate's cancellation signal.
     pub fn subscribe(&self) -> CancelWaiter {
         CancelWaiter { rx: self.cancel_tx.subscribe() }
+    }
+
+    /// Record the window an explicit close is taking the session out of and
+    /// the participants of it the exit notice is owed to.
+    pub fn note_owed_exit(&self, window: WindowId, participants: Vec<ParticipantId>) {
+        self.owed_exit.get_or_init(|| (window, participants));
+    }
+
+    pub fn owed_exit(&self) -> Option<&(WindowId, Vec<ParticipantId>)> {
+        self.owed_exit.get()
     }
 
     /// Ask the reader task to stop. Idempotent, never blocks, and safe to call

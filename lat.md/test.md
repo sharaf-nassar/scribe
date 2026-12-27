@@ -250,7 +250,7 @@ A remote transport that is wanted and down is retried by itself, without ever re
 
 The tests in `crates/scribe-server/src/ipc_server/remote_reconcile.rs` pin the schedule under a paused clock: only a wanted transport without a listener is retried, at 1, 2, 4 … 60 s; a missing identity waits for a reload while the other transport keeps retrying; a reload is served at once and starts the backoff over; and the LAN transport is looked at every 15 s without the Tailscale one being reconciled.
 
-`crates/scribe-server/src/ipc_server/tests/remote_reconcile.rs` pins what a pass reports, given what tailscaled or the network read found and a runtime whose identity is already decided, so nothing asks the daemon, the interfaces or the keyring. A port still held by another listener fails every bind and the pass after it is released binds; later passes keep the same accept task; a listener short of one address is rebound only after a reload; and a LAN pass whose binds all fail leaves nothing advertised.
+`crates/scribe-server/src/ipc_server/tests/remote_reconcile.rs` pins what a pass reports, given what tailscaled or the network read found and a runtime whose identity is already decided, so nothing asks the daemon, the interfaces or the keyring. A port still held by another listener fails every bind. Once released, the test repeats only `Retry(Bind)` passes for up to three seconds because a forked child may hold a duplicate until exec. The listener must converge; later passes keep the same accept task; a listener short of one address is rebound only after a reload; and a LAN pass whose binds all fail leaves nothing advertised.
 
 `a_timed_pass_neither_asks_the_keyring_again_nor_forgets_a_failed_bind` runs the supervisor's own pass ([[crates/scribe-server/src/ipc_server/remote.rs#RemoteSupervision#pass]]), the whole body of its loop, three times on a timer and once as a reload: a refused identity stays refused and a short listener keeps its failed address until the reload. The schedule tests above drive a copy of the loop, so this is the one that fails if the reload-only step moves.
 
@@ -267,6 +267,14 @@ The `tests_lifecycle` module of `crates/scribe-server/src/env_store/mod.rs` driv
 `a_replacement_save_waits_for_the_old_key_delete` pauses the stale cleanup after unlink but before DEK removal, then schedules and retires a replacement at the same coordinates. Its final save starts only after cleanup completes and remains readable with its key.
 
 `nothing_is_saved_until_a_disable_sweep_is_over` holds the disable transition while an armed persist fires and a replacement scheduler is requested. Neither writes until the transition ends, and then only the replacement does. `disabling_env_persistence_disarms_a_session_that_already_ended` in `crates/scribe-server/src/ipc_server.rs` runs the transition with an empty live registry and checks that the ended session's scheduler is gone.
+
+`a_hook_queued_behind_disable_cannot_recreate_the_envelope` folds a change, holds scheduling behind a disable, and advances past the debounce. No write starts and no scheduler survives.
+
+`a_disable_deletes_every_envelope_there_is` disables with nothing left running, and moves an envelope to a new window and disables again while the sweep is at work. The store ends empty. `an_envelope_is_not_moved_during_a_disable_sweep` has a workspace move wait for the sweep.
+
+`a_stalled_first_save_does_not_hold_up_a_stricter_policy_reload` in `ipc_server/tests/config_applied.rs` blocks the first in-memory save, disables persistence and re-enables it with a stricter clipboard policy. The policy reaches session defaults while scheduling waits. A final disable wins before storage is released.
+
+`a_stalled_save_whose_shell_has_ended_is_wiped_by_the_disable` disables behind that stalled save and retires its session before releasing it; the sweep still deletes the envelope that lands. `repeated_disables_behind_a_stalled_save_queue_one_sweep` turns persistence off and on three more times behind it, checks that no second sweep is waiting, and that a save made after the final re-enable stands.
 
 `the_sweep_retires_env_state_of_sessions_that_are_no_longer_live` in `crates/scribe-server/src/ipc_server.rs` removes one of two fixture sessions from the live registry, as the exit funnel does, and checks that the sweep forgets that one alone.
 
@@ -402,9 +410,12 @@ reading a screen, the session list or a project, or while opening a
 session, must end the link with a message, be reported, and redial nothing.
 Leaving during an open or a send must block the next open until the old
 attachment is released, then leave the link free to open another session.
-Acknowledged input stays quiet, and unconfirmed input warns for the
-session it was sent to, including when the link closes before the reply.
-A late reply cannot change a newer session or restore a checked warning.
+Acknowledged input stays quiet. Unconfirmed input warns for every affected
+session, including two with the same title. A loss reported by input starts
+observation again after 500 ms without sending the input again. If a read
+learns of revocation first, a later definitive refusal clears the pending
+input's provisional warning. A late reply cannot change a newer session or
+restore a checked warning.
 Queued input and the Enter after a composed paste cannot cross into the next
 session, and competing explicit sends behind queued strokes send once.
 Leaving while a redial has its link but not its list must dial again and
@@ -417,6 +428,11 @@ link with typing off, recover on a later read, and after five retries return to
 the list on the same link. In Rust, a computer that ends the connection must be
 told apart from a refusal, with its reason kept for later requests and read
 even when the next request can no longer be written.
+A test in [[apps/mobile/rust/src/api/simple.rs]] uses an in-memory peer to
+check that a shutdown preserves its reason whether
+it interrupts input or a read. A write that reaches the peer without a
+receipt is uncertain; input waiting behind the interrupted read never goes
+on the wire and is not uncertain.
 
 The driver passes `--no-uninstall` to `flutter test` and `--keep-app-running`
 to `flutter drive`, because both otherwise uninstall the app when they finish
@@ -747,9 +763,15 @@ Starting with the feature off returns no detector, receiver, worker thread, or f
 
 An enabled detector given a normal directory returns without adding a watcher or treating repository absence as a server error.
 
+#### Live enable seeds the latest directory
+
+With the only blocking worker occupied, a pane reports a new repository while the watcher is starting. Once startup and queued registrations finish, that repository must already be watched.
+
 #### Live disable stops ref watching
 
 Disabling the server-owned control drops its worker and filesystem watchers, closes the internal event stream, and emits nothing for a later push.
+
+A sweep paused in its session callback must release the disabled watcher. Its replacement prunes immediately, and the old sweep cannot prune the replacement's new watch when it resumes.
 
 #### Receiver reacquires after re-enable
 
@@ -2211,7 +2233,7 @@ Both create and attach name a grid. `session create --cols N --rows N` spawns th
 
 The create path also sends the same `Subscribe` a real client sends, and deliberately no `AttachSessions`: the server attached this connection while it started the session, so re-attaching would only replay a terminal that has emitted nothing.
 
-[[crates/scribe-server/src/ipc_server/tests/attach_authority.rs]] exercises a displaced creator. No announcement or PTY bytes may arrive, no workspace entry may survive a refused launch and its recovered scrollback must remain available for retry. A branch lookup and a control inventory that finish after displacement must not send the old connection a fresh list or control details.
+[[crates/scribe-server/src/ipc_server/tests/attach_authority.rs]] exercises a displaced creator. Only an error naming the request may arrive, never an announcement or PTY bytes, no workspace entry may survive a refused launch and its recovered scrollback must remain available for retry. A branch lookup and a control inventory that finish after displacement must not send the old connection a fresh list or control details.
 
 ## Input Simulation
 
@@ -2459,7 +2481,7 @@ then runs the Codex installer over every directory in
 `tests/install/fixtures/codex/`: a starting `config.toml`/`hooks.json` pair and
 the pair it must leave behind, covering a fresh directory, a trusted third-party
 hook in each config shape, both pre-consolidation layouts, each legal spelling
-of the features table, a commented header after it, the duplicate table older
+of the features table, a commented header, a `\U0001F600` project key, the duplicate table older
 installers appended, and multiline basic and literal strings containing mock
 feature, hook and trust entries. Unsafe edits must leave both files untouched.
 The second install must keep both files' inode and mtime. On Python 3.11+ the
@@ -2471,6 +2493,12 @@ and user handlers, for Claude and for Codex's JSON, TOML array and nested TOML
 forms, the TOML ones also without `tomllib`. User handlers, matchers, order and
 trust decisions must survive, documented events and metadata Scribe does not use
 must not block the install, and an unsupported layout must leave both files alone.
+The same cases cover disabled hooks with missing JSON, retries with only one of
+the two files published, stable group and handler positions, refusal on ambiguous
+obsolete slots, separate decisions for identical commands, custom
+`Interrupt` bindings, and comments on state headers, in arrays and before tables.
+They also check spaced bundle paths, CRLF, links to configuration and skill files,
+and interrupted migration through a linked `hooks.json`.
 Beads diagnostics run with a sanitized PATH,
 proving lookup finds the target user's executable `~/.local/bin/bd` without
 running it; a forced miss must remain nonfatal and explain that boards stay
@@ -2497,8 +2525,8 @@ The last block drives `upgrade_running_server`, the `configure` path for a
 server that is already running, the way dpkg does: under `set -e`, against a
 fixture state directory, with `systemctl`, `pgrep`, predecessor retirement, the
 cold restart and the client relaunch replaced by stubs that record their calls.
-An unchanged binary and runtime must leave the server alone while a changed
-client is still relaunched; a ready successor must retire the captured
+An unchanged binary and runtime must leave the server alone, and tell the updater
+of no failure, while a changed client is still relaunched; a ready successor must retire the captured
 predecessor, record the runtime generation and never be signalled; a failed
 handoff under the updater's defer flag must stop only the successor and leave
 the old server and its clients untouched; and the same failure with no old
@@ -2535,9 +2563,13 @@ remove the updater's `update-defer-cold-restart` flag.
 The stop itself is driven with `kill` wrapped to record every signal. A
 successor with no marker must receive exactly SIGSTOP then SIGKILL. One whose
 `committing` or `committed` marker appears between the last look and the stop
-must receive SIGSTOP then SIGCONT, stay alive and not be left stopped. A
+must receive SIGSTOP then SIGCONT, stay alive and not be left stopped. A PID that
+goes to another process, while the log is read or once it is frozen, must receive
+nothing further. A
 successor that only reached `committing` by the end of both waits is left
-running while the old server is not retired and no generation is recorded, and
+running while the old server is not retired and no generation is recorded, the
+updater's defer flag must be swapped for `update-takeover-unconfirmed` and never
+for `update-restart-required`, and
 one that dies after `committing` is replaced by a cold restart.
 
 ## AI Hook Helper
@@ -2946,9 +2978,9 @@ A test script names the rig it needs in header comments, so its named recipe, th
 
 Both entrypoints read the headers of the script they are about to run, before anything else consults the environment: `# e2e-timeout: <seconds>`, `# e2e-env: NAME=VALUE` (repeatable), and `# e2e-config: <file>`, which becomes `SCRIBE_EXTRA_CONFIG` from a file beside the script. A value the caller passed wins, so `TEST_TIMEOUT=600 just e2e-visual-find` and the HiDPI recipes' `-e GPUI_X11_SCALE_FACTOR=2 -e RESOLUTION=3840x2160` still vary one knob; a variable that merely holds a default the image bakes in (`SCRIBE_DISABLE_ANIMATIONS=1`) does not count as passed. The block that does this is duplicated verbatim in `docker/entrypoint-func.sh` and `docker/entrypoint-visual.sh`.
 
-The named `e2e-visual-*` and `e2e-func-*` recipes are therefore one-line wrappers over the generic recipes, kept for their names and explanations. A recipe carries arguments of its own only for what cannot be applied inside the container, through `SCRIBE_E2E_DOCKER_ARGS`: `--cap-add NET_ADMIN` for `settings-trust.sh`, a read-only mock mount for the two Beads visual scripts, or an overriding `-e`. Such a script also names those arguments in a `# e2e-docker:` header, and `tools/e2e-docker-args.sh` makes the generic recipes refuse to run it without them rather than run it with the wrong rig. `e2e-func-beads-board` keeps its own `docker run` because it uses a derived image whose entrypoint seeds a board first. `# e2e-optional: NAME` marks a variable a script reads but can run without.
+The named `e2e-visual-*` and `e2e-func-*` recipes are therefore one-line wrappers over the generic recipes, kept for their names and explanations. A recipe carries arguments of its own only for what cannot be applied inside the container, through `SCRIBE_E2E_DOCKER_ARGS`: `--cap-add NET_ADMIN` for `settings-trust.sh`, `remote-window-clipboard.sh` and `remote-window-close.sh`, a read-only mock mount for the two Beads visual scripts, or an overriding `-e`. Such a script also names those arguments in a `# e2e-docker:` header, and `tools/e2e-docker-args.sh` makes the generic recipes refuse to run it without them rather than run it with the wrong rig. `e2e-func-beads-board` keeps its own `docker run` because it uses a derived image whose entrypoint seeds a board first. `# e2e-optional: NAME` marks a variable a script reads but can run without.
 
-`just e2e-rig-check` (`tools/check-e2e-rig.py`, part of `just ready` and a pre-commit hook) starts no container. It fails on a malformed, repeated or misplaced header or a missing config file; on a script that mentions a rig variable, the wire record, the notification recorder or the settings window without declaring the rig that provides it; on a recipe that passes a different value than the header, on a script's own recipe passing anything its header does not declare, or omitting declared docker arguments; on an `e2e-all-visual` mapping that names a missing recipe, a recipe that runs another script, or does not cover exactly the executable visual scripts; and when the two entrypoint blocks differ. `--list` and `--json` print each script with its recipe and rig.
+`just e2e-rig-check` (`tools/check-e2e-rig.py`, part of `just ready` and a pre-commit hook) starts no container. It fails on a malformed, repeated or misplaced header or a missing config file; on a script that mentions a rig variable, the wire record, the notification recorder or the settings window without declaring the rig that provides it; on a recipe that passes a different value than the header, on a script's own recipe passing anything its header does not declare, or omitting declared docker arguments; on an `e2e-all-visual` mapping that names a missing recipe, a recipe that runs another script (including a default when the aggregate passes no argument), or does not cover exactly the executable visual scripts; and when the two entrypoint blocks differ. `--list` and `--json` print each script with its recipe and rig.
 
 The visual entrypoint also removes a wire record left by an earlier run and truncates it when it starts the tap, so a script never reads another run's frames from the persistent `test-output/`.
 
@@ -2984,7 +3016,7 @@ The optional `image=<tag>` argument composes with both release and debug image t
 
 Visual recipes omit GPU passthrough by default because lavapipe supplies deterministic software Vulkan. Set `SCRIBE_E2E_GPUS=all` (or another Docker GPU request) to opt in; hosts without NVIDIA container tooling need no special flag.
 
-Every recipe runs `--network none` and mounts `./tests/e2e` at `/tests:ro`, leaving `/output` as the only writable bind mount. `e2e-visual-settings-trust` is the sole recipe that adds a capability — `NET_ADMIN`, so it can build a synthetic physical LAN inside its own empty namespace for the production network-fingerprint gate to read. That capability is namespaced and both veth ends stay in the container, so the host's routing and iptables state is still never touched. Both entrypoints export `SCRIBE_E2E_SANDBOX=1`, and every func or visual shell script checks that sentinel before its first command and exits 99 when invoked directly on the host.
+Every recipe runs `--network none` and mounts `./tests/e2e` at `/tests:ro`, leaving `/output` as the only writable bind mount. `e2e-visual-settings-trust`, `e2e-visual-remote-window-clipboard` and `e2e-visual-remote-window-close` add `NET_ADMIN` to build a synthetic LAN inside the container for the production network-fingerprint gate. That capability is namespaced and both veth ends stay in the container, so the host's routing and iptables state is still never touched. Both entrypoints export `SCRIBE_E2E_SANDBOX=1`, and every func or visual shell script checks that sentinel before its first command and exits 99 when invoked directly on the host.
 
 Every recipe mounts `/output` through the shared `e2e_output` justfile variable, which also passes the invoking `HOST_UID` and `HOST_GID`. Both entrypoints `chown -R` `/output` back to that identity from their exit trap. The default runtime profile runs the container as root, so without the handback the bind-mounted `test-output/` returns root-owned: `git worktree remove` then fails on an agent worktree and the directory survives the branch, needing a privileged `rm`. Hardened containers already run as that identity, so the chown is a no-op there.
 
@@ -3019,6 +3051,8 @@ Failed nightly runs upload `test-output/` for 14 days, including `test-output/e2
 Hosted validation covers the smoke job. Pull-request run 47942970747 on 2026-12-07 passed every step: both image builds, the four functional scripts, the five visual smoke scripts, `e2e-func-beads-board`, whose `docker-beads-read-e2e` dependency also proved the default-builder arrangement, and `e2e-visual-beads-board`. The job took 39 minutes against the 25-minute warm target: about 5 installing packages, 11 compiling release binaries, 15 in `e2e-func-beads-board`, and 3 each in the visual smoke scripts and `e2e-visual-beads-board`. The next run, 47949509715, restored the Rust cache that run saved and took 31 minutes: 6 compiling, 15 in `e2e-func-beads-board`, so the warm target is not met while that contract is in the job. A manual-nightly artifact/summary result still has no hosted run to cite.
 
 `quality.yml` runs `just clippy` and `just test` on `ubuntu-22.04` and `macos-15` through one matrix. A failure on either platform leaves the other running. Both use the same recipes as `just ready`. Quality sets `CARGO_PROFILE_TEST_DEBUG=0` to reduce compilation time and cache size. Test assertions and overflow checks stay enabled; local builds keep their debug symbols.
+
+The lint-suppression job also runs `tools/check-e2e-rig.py`. After Linux Clippy populates Cargo's git checkout, `tools/check-gpui-fork.sh --require-upstream` compares the vendored tree against the pinned revision plus its patch.
 
 Quality also sets `SCRIBE_CARGO_LOCKED=1`, which makes those two recipes pass `--locked`: a manifest change that leaves `Cargo.lock` stale fails the run instead of being re-resolved. The variable is unset locally, where cargo may update the lockfile. A separate `format` job runs `cargo fmt --all -- --check`, the non-mutating form of the `cargo fmt` in `just ready`, and the lint-suppression job finishes with `tools/check-no-new-lint-suppressions-tests.sh`, the guard's own regression test. A `hygiene` job runs `cargo deny --locked check bans licenses sources`, `cargo machete` and a gitleaks scan of the checked-out ref's history (`--log-opts=HEAD`), each tool installed by `dist/ci/install-tool.sh`. RustSec advisories are left out of that job on purpose: `advisories.yml` runs `cargo deny --locked check advisories` every Monday and on manual dispatch, so an advisory published overnight reports against main instead of failing a pull request that changed no dependency. taplo still runs only in pre-commit, and nothing checks the review dates written beside the `deny.toml` ignores.
 
@@ -3666,7 +3700,7 @@ The oracle for the signal count is a size reporter running inside the pane — a
 
 `tests/e2e/func/viewport-debounce.sh` checks that a drag in a shared pane costs paced `SIGWINCH`es, not one per report, and ends at the final drag size, while its sibling keeps its dimensions and receives no signal.
 
-It reuses the in-pane `trap 'winch=$((winch+1))' WINCH` oracle for the same reason the geometry script does — a mid-drag apply and its correction leave no trace in any screen snapshot. Phase 1 is what makes the test reach the code at all: `Resize` is only a viewport report in a shared mode, and the mode is snapshotted onto the share at claim time, so the script rewrites the config to `free_for_all` and restarts the disposable server *before* the harness daemon says Hello. Phase 3 then reports 16 viewports 50 ms apart — closer together than the 250 ms batch interval, but a full second end to end — and fails loudly if the drag happened to fit inside one interval, since nothing would have been paced. Phase 4 allows at most one signal per started interval plus two, the bound [[server#Remote Control#Sharing]] batching gives (the first batch 50 ms after the first report, later ones at least 250 ms apart), and has the pane judge its own count; one apply per report gives sixteen and fails it, and so does a drag slow enough to make the bound reach sixteen. The script once required exactly one signal, from when the server waited for reports to stop; a drag that never paused then never reflowed, and the server now paces instead.
+It reuses the in-pane `trap 'winch=$((winch+1))' WINCH` oracle for the same reason the geometry script does: a mid-drag apply and its correction leave no trace in any screen snapshot. Phase 1 is what makes the test reach the code at all: `Resize` is only a viewport report in a shared mode, and the mode is snapshotted onto the share at claim time, so the script rewrites the config to `free_for_all` and restarts the disposable server *before* the harness daemon says Hello. Phase 3 reports 16 viewports 50 ms apart, closer together than the 250 ms batch interval. It fails if the drag fits inside one interval. Halfway through, `stty size` must already report a width from the first eight reports. A trailing-only timer would leave it at the original 110 columns. Phase 4 requires at least two signals and allows at most one signal per started interval plus two, the bound [[server#Remote Control#Sharing]] batching gives (the first batch 50 ms after the first report, later ones at least 250 ms apart), and has the pane judge its own count; one apply per report gives sixteen and fails it, and so does a drag slow enough to make the bound reach sixteen. The script once required exactly one signal, from when the server waited for reports to stop; a drag that never paused then never reflowed, and the server now paces instead.
 
 ### Resize Coalescing E2E
 
@@ -4403,7 +4437,7 @@ Desktop transport regressions run without a live peer. [[crates/scribe-server/sr
 
 [[crates/scribe-server/src/ipc_server/tests/remote_pty.rs]] stalls one input writer while another pane and a window-list probe advance. The tests check paste ordering, displacement, generation invalidation, cancellation and the connection limit on queued input. The overflow test for [[crates/scribe-server/src/ipc_server.rs#repair_session]] holds the terminal lock, injects a final echo before snapshot capture and checks that the stalled viewer receives the replacement followed by the echo. The healthy viewer of the same session gets only the echo.
 
-[[crates/scribe-server/src/ipc_server/tests/local_input.rs]] runs the same loop as a local window. A pane whose program never reads its input is pasted more than its PTY holds, and the same connection must still type into another pane, resize the stuck one and close it, discarding its queued input. The other tests pin the local rules: a full lane loses the excess without a disconnect, a client that hangs up is still heard without waiting on a stuck pane, and an interrupt discards the typing queued behind a blocked write only when the terminal's own modes would flush for it: in the default mode it does, keeping a queued focus report and any earlier interrupt; in raw mode or with `NOFLSH` nothing is discarded; rebound interrupts and literal-next characters may be printable; a trailing literal-next in a multi-byte key (including Alt+Ctrl+V) survives an empty key, paired quotes cancel, and Ctrl+V quotes nothing without `IEXTEN`; conflicting signal/quote bindings and uncertain paste endings do not cause a speculative flush; a later interrupt preserves the full quote chain of a started write but discards a pair still waiting together; and a lane that is refusing input still takes an interrupt. Two more hold a lock a lane job is in line for and require that the connection still ends when its output fails mid-request, and that admitting the next input does not wait behind a job nobody is running.
+[[crates/scribe-server/src/ipc_server/tests/local_input.rs]] runs the same loop as a local window. A pane whose program never reads its input is pasted more than its PTY holds, and the same connection must still type into another pane, resize the stuck one and close it, discarding its queued input. The other tests pin the local rules: a full lane loses the excess without a disconnect, a client that hangs up is still heard without waiting on a stuck pane, and an interrupt discards the typing queued behind a blocked write only when the terminal's own modes would flush for it: in the default mode it does, keeping a queued focus report and any earlier interrupt; in raw mode or with `NOFLSH` nothing is discarded; rebound interrupts and literal-next characters may be printable; a trailing literal-next in a multi-byte key (including Alt+Ctrl+V) survives an empty key, paired quotes cancel, and Ctrl+V quotes nothing without `IEXTEN`; conflicting signal/quote bindings and uncertain paste endings do not cause a speculative flush; a later interrupt preserves the full quote chain of a started write but discards a pair still waiting together; and a lane that is refusing input still takes an interrupt, a quoted one included, after which the next clears it. A paste that carries end markers, nested ones and U+009B too, cannot close its own brackets, and without brackets it arrives as it was sent. Two more hold a lock a lane job is in line for and require that the connection still ends when its output fails mid-request, and that admitting the next input does not wait behind a job nobody is running.
 
 [[crates/scribe-server/src/ipc_server/tests/reader_replies.rs]] holds a session's PTY writer the way a parked paste does, has the program ask for device attributes and keep printing, and requires that the later output still reaches the window and that the answer is delivered once the writer is free. Three more park a reader that owes an answer: it acknowledges without waiting on the program and without keeping a place in line for the PTY writer, writes nothing while parked, delivers the answer after a failed handoff and never after a committed one, a reader the handoff gave up on queues its answer without writing it, and one given up on in the middle of its settle, with the clock frozen to hold it there, does not write an answer the PTY would take at that instant. The queue's own tests in [[crates/scribe-server/src/ipc_server/pty_replies.rs]] cover ordering, the drop of the newest answers when full, an OSC 52 answer emptied by a control change while it queued, and a held answer of either kind giving up the PTY writer and being decided again on the retry.
 
@@ -4733,7 +4767,7 @@ Use `tools/perf-ab-rig/run-perf-ab.sh`. Its `--live` mode attaches to the isolat
 
 A live subset run exits non-zero when the metric it was asked for comes back `NOT-MEASURED`. A subset is always `INCOMPLETE` overall, because the metrics it did not select are never measured, so that verdict cannot be allowed to swallow the one that was requested. The scroll workload also refuses to measure unless the pane it owns holds focus both before and after its writer command is typed: keystrokes land wherever focus actually is, and a command that never reached its shell otherwise yields a sample taken from another pane. Failed arms copy the runtime probe and their before/after snapshots beside the report, since the work directory is deleted on exit.
 
-Seeded sessions are attached before they are closed. Attachment ownership is per connection, and the server drops a `CloseSession` from a connection that never attached, logging a warning and returning nothing, while `scribe-test` still reports success because writing the message is all it did. A cleanup that only closes therefore leaks the seed while appearing to work.
+Seeded sessions are attached before they are closed. Attachment ownership is per connection, and the server used to drop a `CloseSession` from a connection that never attached, returning nothing, while `scribe-test` still reports success because writing the message is all it did. A cleanup that only closes therefore leaks the seed on such a server while appearing to work.
 
 ### Packaging
 
@@ -4835,17 +4869,39 @@ In [[crates/scribe-client/src/main.rs]], `a_panic_in_one_pane_does_not_cost_the_
 
 A create answer or refusal that names its launch id is paired with the request that carried it; one that names nothing keeps the arrival-order pairing.
 
-In [[crates/scribe-client/src/ipc_bridge.rs]], `a_named_answer_claims_its_own_request_past_a_stale_one`, `a_named_refusal_retires_only_its_own_request` and `requests_sharing_a_launch_id_are_claimed_oldest_first` cover the queue itself: a named claim skips an unanswered older request and carries its own origin after the latch, a named refusal removes one request and leaves arrival order intact for the rest, and duplicates of one id are taken oldest first. `a_new_connection_trusts_arrival_order_again_once_nothing_is_unanswered` pins when the origin latch is lifted: at a new connection with no create still unanswered, and not while one is.
+In [[crates/scribe-client/src/ipc_bridge.rs]], `a_named_answer_claims_its_own_request_past_a_stale_one`, `a_named_refusal_retires_only_its_own_request` and `requests_sharing_a_launch_id_are_claimed_oldest_first` cover the queue itself: a named claim skips an unanswered older request and carries its own origin after the latch, a named refusal removes one request and leaves arrival order intact for the rest, and duplicates of one id are taken oldest first. `a_new_connection_marks_what_the_old_one_took_and_trusts_arrival_order_again` pins which creates a new connection marks as lost, the written one and not the queued one, and that the origin latch is lifted with them.
 
-In [[crates/scribe-client/src/main.rs]] the reader tests dispatch real frames. `a_refused_tab_create_does_not_turn_the_next_split_into_a_tab` and `a_refused_split_does_not_turn_the_next_tab_into_a_pane` are the reported failure in both directions, including the refused action reporting `Failed` and the next one completing with its own session. `an_unanswered_create_does_not_shift_a_named_answer` is the lost-acknowledgement case, and `a_named_answer_claims_its_request_after_a_list_named_the_session` the case where a `SessionList` names the session first. `an_answer_naming_nothing_still_claims_the_oldest_request` pins the older-server fallback, shift included. `an_unnamed_frame_from_a_naming_server_claims_no_request` and `arrival_order_returns_with_a_connection_that_has_named_nothing` pin the latch: once a connection has named an answer, an unnamed frame for a session the strip does not hold takes no request, and a new connection starts in arrival order again. `an_unnamed_error_is_parked_for_a_toast_and_only_an_unnaming_server_loses_its_origin` sends the server's discarded-input error on both kinds of connection: each parks one sanitized line for a toast, and only the connection that names nothing loses its origin fallback.
+In [[crates/scribe-client/src/main.rs]] the reader tests dispatch real frames. `a_refused_tab_create_does_not_turn_the_next_split_into_a_tab` and `a_refused_split_does_not_turn_the_next_tab_into_a_pane` are the reported failure in both directions, including the refused action reporting `Failed` and the next one completing with its own session. `an_unanswered_create_does_not_shift_a_named_answer` is a create the server dropped without a word, and `a_named_answer_claims_its_request_after_a_list_named_the_session` the case where a `SessionList` names the session first. `an_answer_naming_nothing_still_claims_the_oldest_request` pins the older-server fallback, shift included. `an_unnamed_frame_from_a_naming_server_claims_no_request` and `arrival_order_returns_with_a_connection_that_has_named_nothing` pin the latch: once a connection has named an answer, an unnamed frame for a session the strip does not hold takes no request, and a new connection starts in arrival order again. `an_unnamed_error_is_parked_for_a_toast_and_only_an_unnaming_server_loses_its_origin` sends the server's discarded-input error on both kinds of connection: each parks one sanitized line for a toast, and only the connection that names nothing loses its origin fallback.
 
-The GPUI half runs the real view headlessly. `a_refused_create_does_not_hand_its_launch_binding_to_the_next_session` refuses a Pi tool tab and requires the next plain tab to keep its own shell binding, and `a_refused_split_closes_the_pane_that_was_waiting_for_it` requires the empty pane to go and focus to return to the surviving one. `a_session_with_no_reported_launch_id_takes_the_oldest_binding` and `a_refusal_naming_nothing_leaves_the_waiting_pane_alone` pin the same two paths against a server that names nothing. `a_peer_session_does_not_take_the_binding_of_a_create_in_flight` lists a peer's id-less session while the owner's Pi tab is in flight on a naming connection and requires each session to end with its own binding; `a_queued_pane_is_taken_by_name_and_by_order_only_from_a_server_that_names_nothing` in [[crates/scribe-client/src/pane_shell.rs]] pins the same rule for a waiting pane. The wire and server halves are in [[protocol#Server Messages#Session Events#Create answers name their request]].
+The GPUI half runs the real view headlessly. `a_refused_create_does_not_hand_its_launch_binding_to_the_next_session` refuses a Pi tool tab and requires the next plain tab to keep its own shell binding, and `a_refused_split_closes_the_pane_that_was_waiting_for_it` requires the empty pane to go and focus to return to the surviving one. `a_session_with_no_reported_launch_id_takes_the_oldest_binding` and `a_refusal_naming_nothing_leaves_the_waiting_pane_alone` pin the same two paths against a server that names nothing. `a_peer_session_does_not_take_the_binding_of_a_create_in_flight` lists a peer's id-less session while the owner's Pi tab is in flight on a naming connection and requires each session to end with its own binding; `a_queued_pane_is_taken_only_by_the_session_that_answers_it` in [[crates/scribe-client/src/pane_shell.rs]] pins the same rule for a waiting pane, and that an answer whose pane was closed is told apart from a session nobody asked for. The wire and server halves are in [[protocol#Server Messages#Session Events#Create answers name their request]].
+
+### The first list settles the creates of earlier connections
+
+A create written before a redial is retired by the first list that does not name it, and answered by one that does. A create still queued is delivered.
+
+Both tests run the real view and reader in [[crates/scribe-client/src/main.rs]]. `a_split_lost_with_its_connection_is_retired_and_a_queued_one_is_sent` splits once with the frame written and once with it still queued, then redials. The first split's pane and binding go and its agent action reports `Failed`, while the second is sent and filled by its answer. `splits_answered_only_by_the_next_list_fill_their_panes` has the list name the launches of two lost splits and requires each session in its own pane, attached to the new connection and out of the strip. `a_replayed_split_answered_only_by_a_list_has_one_place` does the same for a cold-restart replay. See [[client#GPUI Client Spike#Session Lifecycle#Creates lost with their connection]].
+
+### A create cancelled by its closed pane closes its session
+
+A split closed before its answer has the session closed once the answer names it, and nothing else is closed.
+
+`an_answer_to_a_closed_split_closes_its_session` in [[crates/scribe-client/src/main.rs]] splits with an agent action waiting, then closes the pane or its whole tab. The answer is a `SessionCreated`, one taken just before the close, or the first list after a redial. Each time exactly that session is closed, it is filed nowhere, its binding is gone and the action is reported once. An unnamed answer and a refusal close nothing. See [[client#GPUI Client Spike#Session Lifecycle#Creates cancelled by closing their pane]].
+
+### A split's answer only ever fills its own pane
+
+A split answered at any point of a reconcile pass ends up in the pane that asked for it. It never displaces the session of the focused pane.
+
+`an_answer_landing_mid_pass_is_left_for_the_next_one` in [[crates/scribe-client/src/main.rs]] holds the parked workspaces, which the pass takes right after it has read the launch ids, publishes the answer from another thread in the reader's order and lets go. `answers_that_share_a_frame_never_share_a_pane` answers a split and a new tab, and then two splits, before one frame, from a server that names its answers and one that does not, and requires disjoint tabs. `an_attach_echo_after_the_close_claims_no_split` has an unnamed server acknowledge an attach after its pane was closed, with another split waiting.
+
+`a_split_whose_tab_ended_becomes_a_tab_in_the_background` ends the tab before the answer arrives. With a frame in between, the shell becomes a tab of the region, which goes on showing and typing into the tab it showed; without one it takes its tab over on screen. `an_answer_landing_while_its_tab_ends_keeps_the_tab` lands the answer in the middle of the pass that finds the tab ended. `a_split_that_ends_before_it_is_placed_gives_its_pane_back` starts and ends the split's shell within one frame, or ends it while the link is down, and `a_key_never_reaches_a_split_in_a_hidden_tab` types before the frame that places an answer.
+
+`a_tab_whose_region_is_gone_opens_beside_the_others` ends a region's last shell while a tab asked for in it is starting: the tab joins the region that is left, beside its tab. `a_seed_leaves_no_empty_region_behind` ends the only shell while a workspace split's seed is starting. See [[client#GPUI Client Spike#Pane Session Reconciliation]].
 
 ### A refused create retires what it queued
 
 A create the server refuses by name gives back its pane, its restored tab and its region, so no later session is paired with what the refused one left behind.
 
-All four run the real view headlessly in [[crates/scribe-client/src/main.rs]]; the first three replay a cold-restart snapshot against a naming server. `a_refused_replay_split_leaves_every_other_pane_in_its_own_tab` refuses a restored split and requires the next tab's session to fill its own tab's tree rather than the refused split's pane, and the replay to finish. `a_refused_replay_root_hands_its_tab_to_the_surviving_split` refuses a restored tab's root and requires the surviving split's session to own the tab and become a strip tab. `a_refused_replay_tab_with_no_other_pane_is_dropped` requires the next answer not to take the refused tab's tree. `a_refused_workspace_seed_takes_its_region_and_spares_the_next_split` refuses a workspace split's seed and requires the region to go, the minted workspace to be closed on the server, and the next pane split's session to fill its own pane. `a_replay_against_a_server_that_names_nothing_still_pairs_in_arrival_order` pins the fallback: unnamed answers fill the restored tabs and panes in the order they arrive.
+All of these run the real view headlessly in [[crates/scribe-client/src/main.rs]]; the first three replay a cold-restart snapshot against a naming server. `a_refused_replay_split_leaves_every_other_pane_in_its_own_tab` refuses a restored split and requires the next tab's session to fill its own tab's tree rather than the refused split's pane, and the replay to finish. `a_refused_replay_root_hands_its_tab_to_the_surviving_split` refuses a restored tab's root and requires the surviving split's session to own the tab and become a strip tab. `a_refused_replay_tab_with_no_other_pane_is_dropped` requires the next answer not to take the refused tab's tree. `a_refused_workspace_seed_takes_its_region_and_spares_the_next_split` refuses a workspace split's seed and requires the region to go, the minted workspace to be closed on the server, and the next pane split's session to fill its own pane. `a_refused_split_does_not_hide_the_tab_created_after_it` delivers a split's refusal and a new tab before one pass and requires the new tab on screen with the keyboard. `a_replay_against_a_server_that_names_nothing_still_pairs_in_arrival_order` pins the fallback: unnamed answers fill the restored tabs and panes in the order they arrive. `a_replay_that_cannot_be_asked_for_still_ends` replays into a full outbound queue, which neither answers nor refuses.
 
 ### Refused create leaves nothing to claim
 
@@ -4879,7 +4935,11 @@ Draining afterwards must yield the original run byte for byte, in order, with no
 
 [[crates/scribe-client/src/ipc_bridge.rs#OutboundTear#wait]] stays parked while the queue is healthy and resolves as soon as a send is refused, which is what lets a refusal interrupt the wedged write rather than wait it out.
 
-[[crates/scribe-client/src/ipc_bridge.rs#OutboundReceiver#requeue]] must discard uncertain input. Local connection-end discard drops queued keys and paste but retains non-input work. A remote disconnect clears the entire old outbox. Only attachment, measurement, repair and probe traffic is admitted while the replacement stream restores the window.
+[[crates/scribe-client/src/ipc_bridge.rs#OutboundReceiver#requeue]] must discard uncertain input. Local connection-end discard drops queued keys, paste and answers to server questions but retains other work. A remote disconnect clears the entire old outbox. Only attachment, measurement, repair and probe traffic is admitted while the replacement stream restores the window.
+
+### An answer stays with the connection that asked
+
+Clipboard, agent, LAN and phone-control answers still queued when the connection ends are dropped with it, one stamped before the end is refused afterwards, and one whose write failed is not put back.
 
 ### Wedged socket tears at the cap
 
@@ -5693,9 +5753,9 @@ The reaper leaves `server.sock`, `handoff.sock`, and lock files alone — deleti
 
 ### The reaper leaves the updater's flag files alone
 
-[[crates/scribe-server/src/updater/post_upgrade.rs#reap_orphaned_stages]] removes an `update-*` directory and leaves `update-defer-cold-restart` and `update-restart-required` in place.
+[[crates/scribe-server/src/updater/post_upgrade.rs#reap_orphaned_stages]] removes an `update-*` directory and leaves `update-defer-cold-restart`, `update-restart-required` and `update-takeover-unconfirmed` in place.
 
-Those two are the Linux updater's flag files and share the prefix and the directory. The reaper used to try each as a tree, which failed with a warning on every in-app upgrade.
+Those are the Linux updater's flag files and share the prefix and the directory. The reaper used to try each as a tree, which failed with a warning on every in-app upgrade.
 
 ### The status file names the phase and the owning process
 
@@ -5787,7 +5847,9 @@ When the backend is unavailable,  still emits a `ClipboardBridgeReadReply` carry
 
 ### Bridge queue is bounded
 
-Pushing past  evicts the oldest job and reports the eviction, so an OSC 52 firehose cannot grow the queue without bound between foreground ticks.
+Pushing past [[crates/scribe-client/src/clipboard.rs#MAX_PENDING_BRIDGE_JOBS]] drops the oldest job, so an OSC 52 firehose cannot grow the queue without bound between foreground ticks.
+
+A dropped read comes back first on the next drain as a refusal, behind a read the foreground already took and ahead of everything newer.
 
 ## GPUI Paste Chunking
 
@@ -5804,6 +5866,10 @@ A paste larger than  splits into several frames, each within the limit, whose co
 ### Markers ride the first and last frame
 
 A large bracketed paste carries the start marker only on the first frame and the end marker only on the last, so exactly one marker pair spans the whole paste.
+
+### Bracketed text cannot close its paste
+
+Text holding end markers, nested ones and U+009B is sent with those control characters blanked when bracketed and byte for byte when not.
 
 ## GPUI Notification Dispatcher
 
@@ -6744,6 +6810,12 @@ Headless regressions for [[crates/scribe-client/src/main.rs#TerminalView#end_gri
 
 A selection is dragged, the button comes up below the grid band, and the pointer moves on with no button held. The selection keeps the span it had at the release, and the next output drops it because the drag guard was cleared.
 
+#### A selection stays with the pane it started in
+
+A selection is started in one pane and a shortcut moves the focus to another, whose application tracks every motion. The drag still extends the first selection and sends the other application nothing.
+
+Whether the button is then released or its release is lost, the first pane's drag guard is cleared, so its next output drops the selection.
+
 #### A forwarded press released off the grid is paired
 
 With button-event tracking on, a press is forwarded and the button comes up off the grid. The application receives exactly the press and its release at the same cell, and no drag report for the bare move that follows.
@@ -7467,7 +7539,7 @@ A refusal with no reason, a frame that is not the gate at all, and a peer that h
 
 One connection is told everything connection-scoped, then the window redials. The next handshake must find none of it.
 
-The test reads a `Welcome` granting all four send-gating capabilities, an agent-activity edge, a `WindowTakenOver` and a correlated action through the real reader. It then runs `serve_connection` up to its `Hello`. The capabilities are all off, the activity set is empty, input waits for the new `Welcome`, and the lost-control banner is gone. The queued action is still there, because the queue is the window's. See [[client#GPUI Client Spike#Session Lifecycle#Connection-scoped state]].
+The test reads a `Welcome` granting all four send-gating capabilities, an agent-activity edge, a `WindowTakenOver` and a correlated action through the real reader. It then runs `serve_connection` up to its `Hello`. The capabilities are all off, the activity set is empty, input waits for the new `Welcome`, and the lost-control banner is gone. Once the connection has ended the correlated action is gone and a plain one is kept; a remote link's `Recovery::retire` drops the plain one too. See [[client#GPUI Client Spike#Session Lifecycle#Connection-scoped state]].
 
 `a_replayed_activity_edge_relights_only_the_tab_still_working` covers what the next connection then says. Two tabs are lit when the stream is lost; after the redial neither is; a `Welcome`, a `SessionList` and one replayed `AgentActivity` edge relight that session's tab alone, so a lease that ended while the window was away is not shown.
 
@@ -7481,7 +7553,7 @@ The test drives the real `serve_connection` against a duplex peer and reads the 
 
 [[crates/scribe-client/src/remote_connection/tests.rs#the_next_step_follows_from_how_the_attempt_ended]] is the table for the supervisor's decision: every ending, with and without a pending reclaim, before and after the window was usable, and at the retry cap. [[crates/scribe-client/src/remote_connection/tests.rs#a_window_released_before_the_link_was_usable_is_rejoined_without_a_second_prompt]] drives the case that table changed: a first link that dies before its probe reply, then a manual retry that is displaced and released at once, which must dial again without another prompt. The admission gate has its own tables: [[crates/scribe-client/src/remote_connection/tests.rs#nothing_reaches_the_dispatcher_before_one_matching_welcome]], [[crates/scribe-client/src/remote_connection/tests.rs#only_the_first_probe_reply_of_an_owned_window_waits_for_the_drain]], [[crates/scribe-client/src/remote_connection/tests.rs#an_empty_first_inventory_on_a_redial_ends_or_restarts_the_window]], [[crates/scribe-client/src/remote_connection/tests.rs#a_displaced_connection_passes_only_what_lets_the_window_leave]] and [[crates/scribe-client/src/remote_connection/tests.rs#a_displaced_redial_ends_when_its_window_is_released]]. In `main.rs`, `the_local_supervisor_decides_from_how_the_connection_ended` is the local table and `the_reader_reports_an_acknowledged_close_as_the_end_of_the_window` checks the reader gives the typed ending the supervisors stop on.
 
-The companion tests check a silent stream, cancellation during backoff and the retry cap. [[crates/scribe-client/src/remote_connection/tests.rs#retry_of_an_unacknowledged_first_shell_uses_the_new_inventory]] checks a retry with no acknowledged shell asks for a terminal only after the host confirms the window is still empty. The regression for [[crates/scribe-client/src/ipc_bridge.rs#IpcSink#reset_remote_outbox]] checks that queued commands and pending create acknowledgements cannot cross connections. [[crates/scribe-client/src/lan_dial/tests.rs#check_peer_identity_rejects_a_changed_expected_device]] checks host continuity. [[crates/scribe-server/src/ipc_server/tests/session_observer.rs#silent_tcp_peer_cannot_hold_a_tls_handshake_slot]] bounds a stalled TLS handshake over loopback with a paused clock.
+The companion tests check a silent stream, cancellation during backoff and the retry cap. [[crates/scribe-client/src/remote_connection/tests.rs#retry_of_an_unacknowledged_first_shell_uses_the_new_inventory]] checks a retry with no acknowledged shell asks for a terminal only after the host confirms the window is still empty. The regression for [[crates/scribe-client/src/ipc_bridge.rs#IpcSink#reset_remote_outbox]] checks that queued commands cannot cross connections and that every create among them is left for the next list to retire. [[crates/scribe-client/src/lan_dial/tests.rs#check_peer_identity_rejects_a_changed_expected_device]] checks host continuity. [[crates/scribe-server/src/ipc_server/tests/session_observer.rs#silent_tcp_peer_cannot_hold_a_tls_handshake_slot]] bounds a stalled TLS handshake over loopback with a paused clock.
 
 ### GPUI window sharing
 
@@ -8231,6 +8303,30 @@ A failed edit leaves the loaded value intact and uses the existing panel failure
 No detail refresh is requested for a rejected write because the server reports
 that nothing committed.
 
+### Edits behind an unfinished write wait their turn
+
+A comment and a title committed while a claim is in flight are sent one at a time, in that order, each only after the write before it settled and fresh detail arrived.
+
+Each carries the status and assignee from that fresh detail, not the ones loaded when it was typed, and closing the panel in between loses neither.
+
+### An edit that cannot be sent says so
+
+A waiting edit whose issue turns out closed, whose reread is never answered, whose region is retired, or whose server stops accepting writes shows the comment's failure toast and sends nothing.
+
+A draft committed after its region's panel went away does the same. The toast survives the frames that prune the region, and the window hangs a closed region's toast in the focused one.
+
+### A lost edit's notice waits its turn
+
+Two edits lost on one issue, then a success on the issue the panel moved on to, still show both failures, one after the other: the success takes down only its own toast. Opening another issue leaves a failure up too.
+
+### A close leaves another issue's panel open
+
+A close applied to one issue while the panel already shows another keeps that panel, and still offers Undo for the closed issue.
+
+### A reconnect asks for lost detail again
+
+After a reconnect, a panel still loading asks for its issue again, and one that was navigating asks for the issue it was heading to.
+
 ## GPUI Status Bar
 
 Unit tests for , the ported window-status-bar segment model, proving connection/pane feedback and every parity segment (command/env glyphs, sparklines, labels, remote/share surfaces, update CTA) builds correctly without a live window.
@@ -8542,6 +8638,44 @@ While the file is still broken an edit is refused with one line of the error. On
 ### Workspace root focus follows the path across a reload
 
 With Remove `/a` focused, a file that lists `/b` first keeps focus on `/a`; one without `/a` moves focus to the path input; roots added above the input leave focus on the input.
+
+### Search leaves no hidden keyboard target
+
+With focus eleven stops in on Appearance, a search that lands on Workspaces leaves focus on that page's entry, not on the root's Remove at the same position.
+
+Ctrl+K followed by Escape on the Workspaces page does the same for a Remove that was focused, because the focus ring is hidden from then on.
+
+### Focus stays on its control when rows change
+
+With Remove rule focused, a config with one rule fewer leaves focus on Remove rule. When Move up disappears because its rule reached the top, focus stands on that rule's row.
+
+### A refused rule action keeps the selected rule
+
+Move down while the window shows the fallback is refused, and the same rule stays selected.
+
+### An open field follows the file until it is edited
+
+An open Font family field shows the font a reload brings. Once it holds a draft the draft stays, and its Escape value becomes the one on disk.
+
+### Refreshing keeps the release on screen
+
+Refreshing a stale list while its third release is shown stays on that version when a newer release has moved it to the fourth place.
+
+### Closing writes back nothing untouched
+
+On a temporary config in a child process, closing with an inherited prompt-bar size open leaves it unset, and closing with a font size open that another writer changed keeps the newer size.
+
+### Focus follows a moved action
+
+On a temporary config in a child process, Enter on an action's Move down moves it, and Enter again moves the same action on until it reaches the bottom, where its rule's row takes focus.
+
+### Closing the window saves a typed number
+
+Closing with an exact font size still open tries to save it. The window shows the fallback, so the refusal in the status line proves the attempt without writing a config.
+
+### Custom theme seeding
+
+Choosing Custom while on Dracula keeps Dracula's background. Editing the cursor while Dracula is chosen does too, even when an old inline `[theme]` table is still in the file.
 
 ### Leaving a page
 

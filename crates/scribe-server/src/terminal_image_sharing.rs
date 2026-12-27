@@ -95,6 +95,15 @@ impl SessionImageSharing {
         self.master_enabled && self.latched.is_some()
     }
 
+    /// Whether canonical images must follow the grid. A server that predates
+    /// the carried latch hands over a scene alone, and its placements have to
+    /// stay on their rows until a viewer latches the session again.
+    // @lat: [[terminal-images#Terminal Images#Image State Across Handoff#Live upgrade wiring]]
+    #[must_use]
+    pub const fn follows_grid(self, definitions: usize) -> bool {
+        self.master_enabled && (self.latched.is_some() || definitions != 0)
+    }
+
     /// The subset this session advertises to a connecting viewer. An unlatched
     /// or disabled session advertises nothing, so discovery cannot mistake a
     /// policy-disabled Scribe for an enabled implementation.

@@ -150,22 +150,35 @@ impl RemoteChrome {
     ///
     /// The peers and the environment are the machine's and are kept. The
     /// automation queue is not touched here either, because this runs before
-    /// every `Hello` on both transports; a remote link that ended drops its
-    /// queue through [`Self::retire_actions`].
+    /// every `Hello` on both transports; a connection that ended drops what it
+    /// must through [`Self::retire_correlated_actions`], and a remote link the
+    /// whole queue through [`Self::retire_actions`].
     pub fn retire_link(&mut self) {
         self.link = LinkState::default();
     }
 
-    /// Drop every automation action the ended remote link delivered and the
-    /// foreground has not run yet.
+    /// Drop every correlated action the ended connection delivered and the
+    /// foreground has not run yet, on either transport.
     ///
-    /// The host fails each outstanding action when the connection that carried
-    /// it goes away, so its caller has already been told the action did not
-    /// happen and may retry it. The foreground does not drain the queue while
-    /// the recovery overlay is up, so an action left here would run after the
-    /// redial, possibly hours later, on whatever tab is focused by then, and
-    /// its completion would be dropped as stale. A reserved slot is a promise
-    /// to the connection that reserved it, not to the next one.
+    /// The server fails each outstanding action when the connection that
+    /// carried it goes away, so its caller has already been told the action did
+    /// not happen and may retry it. The foreground does not drain the queue
+    /// while the window is displaced or a recovery overlay is up, so an action
+    /// left here would run after the redial, possibly hours later, on whatever
+    /// tab is focused by then, and its completion would be dropped as stale. A
+    /// reserved slot is a promise to the connection that reserved it, not to
+    /// the next one. A plain action was failed to nobody and is kept.
+    pub fn retire_correlated_actions(&mut self) {
+        let before = self.actions.len();
+        self.actions.retain(|queued| queued.correlation_id.is_none());
+        let dropped = before - self.actions.len();
+        if dropped > 0 {
+            tracing::warn!(dropped, "dropped agent actions queued on an ended connection");
+        }
+    }
+
+    /// Drop every action an ended remote link delivered, plain ones included:
+    /// its redial may take hours, and they name whatever is focused by then.
     pub fn retire_actions(&mut self) {
         let dropped = self.actions.len();
         self.actions.clear();

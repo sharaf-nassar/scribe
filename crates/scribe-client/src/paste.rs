@@ -15,8 +15,11 @@
 //! later confirm resumes delivery on the exact original bytes, bypassing the
 //! gate (matching the winit resume path).
 
+use std::borrow::Cow;
+
 use gpui::{Context, EventEmitter};
 use scribe_common::ids::SessionId;
+use scribe_common::paste::bracketed_paste_text;
 
 /// Bracketed-paste mode start marker (DEC 2004).
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
@@ -37,8 +40,10 @@ pub const MAX_KEY_INPUT_CHUNK: usize = 4 * 1024;
 /// `try_send_single_paste` / `send_chunked_paste` pair, whose fast path is the
 /// single-chunk case this function returns as a one-element vector. Empty
 /// input yields no chunks, so a caller never sends an empty `KeyInput`.
+/// Bracketed text goes through [`bracketed_paste_text`].
 #[must_use]
 pub fn paste_chunks(text: &str, bracketed: bool) -> Vec<Vec<u8>> {
+    let text = if bracketed { Cow::Owned(bracketed_paste_text(text)) } else { Cow::Borrowed(text) };
     let raw = text.as_bytes();
     if raw.is_empty() {
         return Vec::new();
@@ -270,6 +275,17 @@ mod tests {
         let chunks = super::paste_chunks(&text, true);
         assert!(chunks.iter().all(|chunk| chunk.len() <= super::MAX_KEY_INPUT_CHUNK));
         assert_eq!(chunks.concat(), format!("\x1b[200~{text}\x1b[201~").as_bytes());
+    }
+
+    // @lat: [[test#GPUI Paste Chunking#Bracketed text cannot close its paste]]
+    #[test]
+    fn bracketed_text_cannot_close_its_own_paste() {
+        let text = "a\x1b[20\x1b[201~1~\u{9b}201~\n";
+        assert_eq!(super::paste_chunks(text, false).concat(), text.as_bytes());
+        assert_eq!(
+            super::paste_chunks(text, true).concat(),
+            b"\x1b[200~a [20 [201~1~ 201~\n\x1b[201~"
+        );
     }
 
     // @lat: [[client#GPUI Client Spike#Bracketed Paste Gate]]

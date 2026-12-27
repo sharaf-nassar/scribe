@@ -2,6 +2,7 @@
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
 set -e
 
+# @lat: [[test#Test Harness#E2E Functional Tests#Shared-Grid Debounce E2E]]
 # In a shared window (feature 015, D3) a client `Resize` is an informational
 # per-participant viewport report, not a direct grid-set: the server folds every
 # attached viewport into the smallest-wins authoritative grid and applies it in
@@ -55,6 +56,12 @@ echo "PHASE 2 PASS: pane armed at 110x${ROWS}"
 START_MS=$(($(date +%s%N) / 1000000))
 for cols in 108 106 104 102 100 98 96 94 92 90 88 86 84 82 80 "$FINAL_COLS"; do
     scribe-test resize "$PANE" "$cols" "$ROWS"
+    if [ "$cols" = 94 ]; then
+        # Read the PTY halfway through, before a pause could fire a trailing timer.
+        # 108 is the leading batch, which a server that only debounced sends too.
+        scribe-test send "$PANE" "echo \"mid-drag rc=\$(stty size)\"\n"
+        scribe-test wait-output "$PANE" "mid-drag rc=$ROWS (9[468]|10[0246])"
+    fi
     sleep 0.05
 done
 ELAPSED_MS=$(($(date +%s%N) / 1000000 - START_MS))
@@ -77,12 +84,12 @@ fi
 # not read a number out of it. The command's echo cannot satisfy the wait:
 # it carries `$winch` where the output carries digits.
 scribe-test wait-idle "$PANE" --ms 800
-scribe-test send "$PANE" "echo \"drag winch=\$winch \$([ \$winch -ge 1 ] && [ \$winch -le $MAX_APPLIES ] && echo paced || echo UNPACED) rc=\$(stty size)\"\n"
+scribe-test send "$PANE" "echo \"drag winch=\$winch \$([ \$winch -ge 2 ] && [ \$winch -le $MAX_APPLIES ] && echo paced || echo UNPACED) rc=\$(stty size)\"\n"
 scribe-test wait-output "$PANE" "drag winch=[0-9]+ paced rc=$ROWS $FINAL_COLS"
 echo "PHASE 4 PASS: the drag cost at most $MAX_APPLIES applies and settled at ${FINAL_COLS}x${ROWS}"
 
 # A focus change also reports one pane's size. No sibling should receive it.
-scribe-test send "$SIBLING" 'echo "sibling winch=$winch rc=$(stty size)"\n'
+scribe-test send "$SIBLING" "echo \"sibling winch=\$winch rc=\$(stty size)\"\n"
 scribe-test wait-output "$SIBLING" "sibling winch=0 rc=47 91"
 scribe-test session close "$SIBLING"
 scribe-test session close "$PANE"

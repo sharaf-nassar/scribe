@@ -1834,10 +1834,12 @@ impl SseDecode for crate::api::simple::Failure {
         let mut var_code = <crate::api::simple::FailureCode>::sse_decode(deserializer);
         let mut var_message = <String>::sse_decode(deserializer);
         let mut var_fingerprint = <Option<String>>::sse_decode(deserializer);
+        let mut var_inputUncertain = <bool>::sse_decode(deserializer);
         return crate::api::simple::Failure {
             code: var_code,
             message: var_message,
             fingerprint: var_fingerprint,
+            input_uncertain: var_inputUncertain,
         };
     }
 }
@@ -2918,6 +2920,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::simple::Failure {
             self.code.into_into_dart().into_dart(),
             self.message.into_into_dart().into_dart(),
             self.fingerprint.into_into_dart().into_dart(),
+            self.input_uncertain.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3505,6 +3508,7 @@ impl SseEncode for crate::api::simple::Failure {
         <crate::api::simple::FailureCode>::sse_encode(self.code, serializer);
         <String>::sse_encode(self.message, serializer);
         <Option<String>>::sse_encode(self.fingerprint, serializer);
+        <bool>::sse_encode(self.input_uncertain, serializer);
     }
 }
 

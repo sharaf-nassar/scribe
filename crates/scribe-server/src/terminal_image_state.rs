@@ -2406,7 +2406,8 @@ impl SessionTerminal {
     /// A rejected command never reaches the decoder, but it still ends the
     /// pending transfer, exactly as a valid one that cannot continue it does.
     /// Unless it names another image it was that transfer's next chunk, and
-    /// owes the first chunk's one addressed reply.
+    /// owes the first chunk's one addressed reply. A string that was cut off
+    /// has no readable chunk: it ends the transfer and owes nothing.
     fn framing_failure(
         &mut self,
         mut framing: GraphicsFailure,
@@ -2424,13 +2425,15 @@ impl SessionTerminal {
                 framing.placement_id = pending.controls.placement_id;
                 framing.quiet = pending.controls.quiet;
             }
-            if let Some(pending) = self.pending_kitty_decode.take() {
-                staged.completed_kitty_transfer = Some(pending);
-            }
             if chunk.more {
                 self.discarding_kitty =
                     Some(DiscardedKittyTransfer { reason, quiet: framing.quiet });
             }
+        }
+        if framing.protocol == GraphicsProtocol::Kitty
+            && let Some(pending) = self.pending_kitty_decode.take()
+        {
+            staged.completed_kitty_transfer = Some(pending);
         }
         SeamFailure { framing, reason }
     }
@@ -2732,6 +2735,10 @@ impl SessionTerminal {
             }
             let reply = self.reply_address(command);
             staged.completed_kitty_transfer = self.pending_kitty_decode.take();
+            // Kitty: any delete aborts a partial upload, and still deletes.
+            if command.action == KittyAction::Delete {
+                return Ok(KittyTransferPreparation::Passthrough);
+            }
             self.append_decode_failure(
                 kitty_failure(range, TerminalImageRejectionReason::MalformedControl, reply),
                 staged,
@@ -4827,6 +4834,46 @@ mod policy_gate_tests {
         assert_eq!(replies(&images.process_bytes(KITTY).unwrap()), ["\x1b_Gi=7;OK\x1b\\"]);
     }
 
+    /// A program killed inside an image leaves the string open until the shell
+    /// prompt's own `ESC \` ends it. The shell must not be typed an answer.
+    // @lat: [[terminal-images#Terminal Images#Exactly-Once PTY Replies]]
+    #[test]
+    fn an_interrupted_image_is_never_answered_and_ends_its_transfer() {
+        let overflowed = format!("\x1b_Ga=T,f=24,s=2,v=1,i=7,m=1;{}", "A".repeat(4100));
+        for (pending, cut) in [
+            (false, "\x1b_Ga=T,f=24,s=2,v=1,i=7,m=1;AQ"),
+            (false, "\x1b_Ga=T,f=100,i=7,q=1;AAAA\x1b"),
+            (false, overflowed.as_str()),
+            (true, "\x1b_Gm=1;AQ"),
+            (true, "\x1b_Gm=0"),
+        ] {
+            let shown = cut.get(..24).unwrap_or(cut);
+            let mut images = PtyTerminalImageState::new(private_policy());
+            if pending {
+                drop(images.process_bytes(FIRST_CHUNK).unwrap());
+            }
+            let mut seen = replies(&images.process_bytes(cut.as_bytes()).unwrap());
+            seen.extend(replies(&images.process_bytes(b"\x1b]133;D;130\x1b\\$ ").unwrap()));
+            assert!(seen.is_empty(), "{shown:?} typed into the shell: {seen:?}");
+            assert!(!images.holds_image_resources(), "{shown:?} kept its transfer");
+            assert_eq!(replies(&images.process_bytes(KITTY).unwrap()), ["\x1b_Gi=7;OK\x1b\\"]);
+        }
+    }
+
+    /// Kitty aborts a partial upload on any delete, and the delete still runs.
+    // @lat: [[terminal-images#Terminal Images#V1 Protocol Contract]]
+    #[test]
+    fn a_delete_during_a_transfer_aborts_it_and_takes_effect() {
+        let mut pane = Pane::new(private_policy());
+        drop(pane.read(b"\x1b_Ga=T,f=24,s=1,v=1,i=1;AQID\x1b\\").unwrap());
+        drop(pane.read(FIRST_CHUNK).unwrap());
+        let delete = pane.frame(b"\x1b_Ga=d,d=I,i=1\x1b\\").unwrap();
+        assert!(reasons(&delete).is_empty(), "the delete was refused: {:?}", reasons(&delete));
+        drop(pane.images.commit_mutations(&delete).unwrap());
+        assert!(pane.images.validation_pending_kitty_decode_state().is_none());
+        assert_eq!(pane.images.state().definition_count, 0);
+    }
+
     /// The live path accepts chunks that repeat their opening controls and
     /// ends the transfer on any other command, so a failure must do both too.
     #[test]
@@ -4880,6 +4927,30 @@ mod policy_gate_tests {
         assert!(replies(&tail).is_empty());
         let stray = images.process_bytes(FINAL_CHUNK).unwrap();
         assert_eq!(reasons(&stray), [TerminalImageRejectionReason::MalformedControl]);
+    }
+
+    /// The command that did not fit named its own image and asked for silence.
+    /// With that gone, its failure must not be answered in the name of the
+    /// transfer still pending.
+    // @lat: [[terminal-images#Terminal Images#Image State Across Handoff#Payload ceiling]]
+    #[test]
+    fn a_dropped_kitty_command_is_not_answered_for_another_image() {
+        let mut images = PtyTerminalImageState::new(TerminalImageProcessPolicy::v1());
+        drop(images.process_bytes(b"\x1b_Ga=T,f=24,s=2,v=1,i=7,m=1;////\x1b\\").unwrap());
+        let mut held = b"\x1b_Ga=t,i=8,q=2;".to_vec();
+        held.resize(held.len() + 5000, b'A');
+        drop(images.process_bytes(&held).unwrap());
+        let mut export =
+            crate::terminal_image_handoff::HandoffImageExport::with_ceiling_for_validation(
+                true, 100,
+            );
+        let state = export.session(images.session(), &mut |_| None).unwrap();
+        assert!(state.pending_kitty.is_some() && state.framing.retained().is_empty());
+
+        let mut successor = PtyTerminalImageState::new(TerminalImageProcessPolicy::v1());
+        successor.restore_handoff(&state, &mut |_, _| {}).unwrap();
+        let commit = successor.process_bytes(b"AAAA\x1b\\").unwrap();
+        assert!(replies(&commit).is_empty(), "{:?}", replies(&commit));
     }
 
     /// The same leftover chunks follow a transfer an enabled session refused.

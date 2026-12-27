@@ -52,6 +52,16 @@ use scribe_common::{
     workspace_tree::WorkspaceLeaf,
 };
 
+/// What became of the pane a session was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuedPane {
+    /// No pane of this window waits for the session.
+    NotAsked,
+    Waiting(PaneId),
+    /// The pane left the layout while its session was starting.
+    Gone,
+}
+
 /// Where one region's tabs are painted.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TabBarBand {
@@ -106,6 +116,8 @@ pub enum ClosedPane {
     Removed {
         /// Sessions that lost their pane and must be closed on the server.
         sessions: Vec<SessionId>,
+        /// The launch the pane was still waiting on, when it had no session.
+        waiting: Option<String>,
         /// The workspace region that collapsed with the pane, when it was one
         /// the server had minted. `None` when only a pane inside a surviving
         /// region went away, or when the collapsed region was still waiting for
@@ -318,8 +330,8 @@ pub struct PaneShell {
     sessions: HashMap<PaneId, SessionId>,
     /// Panes waiting for a session. A split (or a new tab) asks the server to
     /// create one and the answer arrives asynchronously on the reader thread,
-    /// so the pane that asked is queued here and claims the next session the
-    /// reconcile pass finds unattached.
+    /// so the pane that asked is queued here until the reconcile pass finds
+    /// the session that answers it.
     pending: VecDeque<PaneId>,
     /// The launch id each queued pane is waiting on: a split's, a workspace
     /// split's seed, and every pane of a cold-restart replay. A session whose
@@ -330,19 +342,17 @@ pub struct PaneShell {
     /// The launch id each restored tab root in `pending_tab_roots` waits on,
     /// by the placeholder its tree is keyed by.
     tab_root_names: HashMap<SessionId, String>,
-    /// Restored tab trees whose root launch the server refused while other
-    /// panes of the tab are still expected. No tab answer will ever re-key
-    /// such a tree, so the first session adopted into it becomes the tab.
+    /// Tab trees that lost the session they are keyed by, or were refused it,
+    /// while other panes of the tab still wait for theirs. No tab answer will
+    /// ever re-key such a tree, so the first session adopted into it becomes
+    /// the tab.
     orphaned_tab_roots: HashSet<SessionId>,
-    /// Pane sessions that took over an orphaned restored tab since the view
+    /// Pane sessions that took over an orphaned tab since the view
     /// last asked, for it to promote in the strip.
     promoted_tabs: Vec<SessionId>,
     /// Which launch each live session answers, as last handed over by the
     /// view; see [`Self::set_launch_reports`].
     reported_launches: HashMap<SessionId, String>,
-    /// Whether a session or tab with no reported launch may still be paired
-    /// by arrival order. False once the server is known to name its answers.
-    pairs_in_arrival_order: bool,
     /// Launches the server refused, until the reconcile pass retires what
     /// they had queued here.
     refused_launches: Vec<String>,
@@ -387,7 +397,6 @@ impl PaneShell {
             orphaned_tab_roots: HashSet::new(),
             promoted_tabs: Vec::new(),
             reported_launches: HashMap::new(),
-            pairs_in_arrival_order: true,
             refused_launches: Vec::new(),
             adopted_server_workspace: false,
             pending_workspaces: VecDeque::new(),
@@ -910,7 +919,11 @@ impl PaneShell {
             })
             .collect();
         for tab in &stale {
-            self.tabs.remove(tab);
+            if self.waiting_launches(*tab, cx).is_empty() {
+                self.tabs.remove(tab);
+            } else {
+                self.orphaned_tab_roots.insert(*tab);
+            }
         }
         self.shown_tabs.retain(|_, tab| self.tabs.contains_key(tab));
         !stale.is_empty()
@@ -959,6 +972,11 @@ impl PaneShell {
         self.focused_pane(cx).and_then(|pane| self.sessions.get(&pane).copied())
     }
 
+    /// The session `pane` is showing.
+    pub fn pane_session(&self, pane: PaneId) -> Option<SessionId> {
+        self.sessions.get(&pane).copied()
+    }
+
     /// Every session in the trees the regions are currently rendering.
     pub fn shown_sessions(&self, cx: &App) -> HashSet<SessionId> {
         self.shown_tabs.values().flat_map(|tab| self.tree_sessions(*tab, cx)).collect()
@@ -1001,8 +1019,8 @@ impl PaneShell {
             self.tabs.insert(session_id, TabPanes { tree, region: workspace_id, focused });
             self.shown_tabs.insert(workspace_id, session_id);
         }
-        // A restored tab whose own root was refused is taken over by the
-        // first session placed in it; the view makes that session its tab.
+        // An orphaned tab is taken over by the first session placed in it;
+        // the view makes that session its tab.
         if let Some(tab) = self.tab_for_pane(pane, cx)
             && self.orphaned_tab_roots.remove(&tab)
         {
@@ -1029,7 +1047,7 @@ impl PaneShell {
     }
 
     /// Whether anything here is still waiting to be paired with a session:
-    /// a queued pane, a restored tab root, or an orphaned restored tab.
+    /// a queued pane, a restored tab root, or an orphaned tab.
     pub fn awaits_sessions(&self) -> bool {
         !self.pending.is_empty()
             || !self.orphaned_tab_roots.is_empty()
@@ -1037,19 +1055,11 @@ impl PaneShell {
     }
 
     /// Hand over which launch each live session answers, as the reader has
-    /// recorded it from the server (`SessionCreated.create_launch_id`, or a
-    /// `SessionList`). Every pairing below prefers it to arrival order.
-    ///
-    /// `names_answers` says the server is known to name every create it
-    /// answers. A session it reports without a launch is then not an answer to
-    /// anything this window queued, and is paired with nothing.
-    pub fn set_launch_reports(
-        &mut self,
-        launches: HashMap<SessionId, String>,
-        names_answers: bool,
-    ) {
+    /// recorded it (for every answer to a create, or from a `SessionList`).
+    /// Every pairing below goes by it: a session without one answers nothing
+    /// this window queued, and is paired with nothing.
+    pub fn set_launch_reports(&mut self, launches: HashMap<SessionId, String>) {
         self.reported_launches = launches;
-        self.pairs_in_arrival_order = !names_answers;
     }
 
     /// Whether `pane` is still part of the layout.
@@ -1061,37 +1071,29 @@ impl PaneShell {
                 .any(|tree| tree.read(cx).all_pane_ids().contains(&pane))
     }
 
-    /// Take the pane at the head of the pending queue, dropping panes that have
-    /// been closed while their session was in flight.
-    pub fn take_pending(&mut self, cx: &App) -> Option<PaneId> {
-        while let Some(pane) = self.pending.pop_front() {
-            self.pending_names.remove(&pane);
-            if self.pane_exists(pane, cx) {
-                return Some(pane);
-            }
-        }
-        None
+    /// Take the pane that was queued for the launch `session_id` answers,
+    /// wherever it sits. Launch ids are minted per request; should two queued
+    /// panes share one, the older goes first.
+    pub fn take_pending_for(&mut self, session_id: SessionId, cx: &App) -> QueuedPane {
+        let Some(launch_id) = self.reported_launches.get(&session_id) else {
+            return QueuedPane::NotAsked;
+        };
+        let queued =
+            self.pending.iter().position(|pane| self.pending_names.get(pane) == Some(launch_id));
+        let Some(pane) = queued.and_then(|index| self.pending.remove(index)) else {
+            return QueuedPane::NotAsked;
+        };
+        self.pending_names.remove(&pane);
+        if self.pane_exists(pane, cx) { QueuedPane::Waiting(pane) } else { QueuedPane::Gone }
     }
 
-    /// Take the pane that was queued for `session_id`.
-    ///
-    /// A session whose launch id the server reported takes the pane queued
-    /// under that launch, wherever it sits, and none when no pane waits on it:
-    /// it is then a new tab or a reattach and must not land in a pane some
-    /// other request queued. A session nothing is known about falls back to
-    /// the head of the queue, as every session once did, unless the server
-    /// names its answers: then it is not an answer and takes none. Launch ids
-    /// are minted per request; should two queued panes share one, the older
-    /// goes first.
-    pub fn take_pending_for(&mut self, session_id: SessionId, cx: &App) -> Option<PaneId> {
-        let Some(launch_id) = self.reported_launches.get(&session_id) else {
-            return if self.pairs_in_arrival_order { self.take_pending(cx) } else { None };
-        };
-        let index =
-            self.pending.iter().position(|pane| self.pending_names.get(pane) == Some(launch_id))?;
-        let pane = self.pending.remove(index)?;
-        self.pending_names.remove(&pane);
-        self.pane_exists(pane, cx).then_some(pane)
+    /// Whether `pane`, queued for `session_id`, is a split inside another
+    /// session's tab. The pane of a workspace split's seed, and a restored
+    /// tab's root, belong to a tab of the session's own.
+    pub fn is_split_pane(&self, pane: PaneId, session_id: SessionId, cx: &App) -> bool {
+        let launch_id = self.reported_launches.get(&session_id);
+        self.tab_for_pane(pane, cx)
+            .is_some_and(|tab| tab != session_id && self.tab_root_names.get(&tab) != launch_id)
     }
 
     /// Record that the newest queued pane waits on the session `launch_id`
@@ -1287,13 +1289,22 @@ impl PaneShell {
         self.focus_tab_pane(tab, next);
         ClosedPane::Removed {
             sessions: self.sessions.remove(&focused).into_iter().collect(),
+            waiting: self.pending_names.get(&focused).cloned(),
             closed_region: None,
         }
     }
 
-    /// Return every session in the tab that `session_id` identifies.
+    /// Return every session in the tab that `session_id` identifies: its own
+    /// alone when the tab was never shown, because its pane is still empty.
     pub fn close_tab_sessions(&self, session_id: SessionId, cx: &App) -> Vec<SessionId> {
-        self.tree_sessions(session_id, cx)
+        let sessions = self.tree_sessions(session_id, cx);
+        if sessions.is_empty() { vec![session_id] } else { sessions }
+    }
+
+    /// The launches the panes of `tab` still wait on.
+    pub fn waiting_launches(&self, tab: SessionId, cx: &App) -> Vec<String> {
+        let panes = self.tab_tree(tab).map(|tree| tree.read(cx).all_pane_ids()).unwrap_or_default();
+        panes.iter().filter_map(|pane| self.pending_names.get(pane).cloned()).collect()
     }
 
     /// Cycle focus inside the focused region's active tab.
@@ -1390,25 +1401,17 @@ impl PaneShell {
     ///
     /// A tab whose launch id the server reported takes the root restored for
     /// that launch and no other, so a refused or unanswered root cannot shift
-    /// every later tab onto its neighbour's tree. A tab nothing is known about
-    /// takes the oldest, as every tab once did, unless the server names its
-    /// answers.
+    /// every later tab onto its neighbour's tree.
     fn take_restored_root(
         &mut self,
         workspace_id: WorkspaceId,
         tab: SessionId,
     ) -> Option<SessionId> {
         let roots = self.pending_tab_roots.get_mut(&workspace_id)?;
-        let placeholder = match self.reported_launches.get(&tab) {
-            Some(launch_id) => {
-                let index = roots
-                    .iter()
-                    .position(|root| self.tab_root_names.get(root) == Some(launch_id))?;
-                roots.remove(index)?
-            }
-            None if self.pairs_in_arrival_order => roots.pop_front()?,
-            None => return None,
-        };
+        let launch_id = self.reported_launches.get(&tab)?;
+        let index =
+            roots.iter().position(|root| self.tab_root_names.get(root) == Some(launch_id))?;
+        let placeholder = roots.remove(index)?;
         self.tab_root_names.remove(&placeholder);
         Some(placeholder)
     }
@@ -1469,7 +1472,7 @@ impl PaneShell {
     }
 
     /// The pane focused inside `tab`'s tree.
-    fn tab_focused_pane(&self, tab: SessionId) -> Option<PaneId> {
+    pub fn tab_focused_pane(&self, tab: SessionId) -> Option<PaneId> {
         self.tabs.get(&tab).map(|panes| panes.focused)
     }
 
@@ -1569,7 +1572,13 @@ impl PaneShell {
         };
         retired.changed = true;
         let Some(workspace_id) = workspace_id else { return };
-        if workspaces_with_tabs.contains(&workspace_id) || !self.tree_sessions(tab, cx).is_empty() {
+        let is_empty = self.tree_sessions(tab, cx).is_empty();
+        if is_empty && !self.waiting_launches(tab, cx).is_empty() {
+            // The first answer the tab still waits for takes it over.
+            self.orphaned_tab_roots.insert(tab);
+            return;
+        }
+        if workspaces_with_tabs.contains(&workspace_id) || !is_empty {
             return;
         }
         self.tabs.remove(&tab);
@@ -2028,8 +2037,6 @@ impl PaneShell {
         self.pending_tab_roots.clear();
         self.restored_active.clear();
         self.sessions = sessions;
-        self.pending.clear();
-        self.pending_names.clear();
         self.tab_root_names.clear();
         self.orphaned_tab_roots.clear();
         self.promoted_tabs.clear();
@@ -2274,7 +2281,7 @@ mod tests {
     }
 
     /// Split the shown tab and place the session the server answers with, the
-    /// way the reader's FIFO pane create and the reconcile pass do together.
+    /// way the reader and the reconcile pass do together.
     fn split_shown_tab(
         shell: &mut PaneShell,
         strip: &mut TabSessions,
@@ -2286,49 +2293,41 @@ mod tests {
             .expect("the shown tab has a focused pane to split");
         let session_id = SessionId::new();
         strip.insert_pane(session_id, workspace_id);
-        assert_eq!(shell.take_pending(cx), Some(pane), "the split's own pane claims the answer");
+        shell.name_pending_launch("split");
+        shell.set_launch_reports(HashMap::from([(session_id, "split".to_owned())]));
+        assert_eq!(shell.take_pending_for(session_id, cx), QueuedPane::Waiting(pane));
         shell.assign_session(pane, session_id, cx);
         settle(shell, strip, cx);
         session_id
     }
 
-    /// A queued pane goes to the session that answers its launch. A session
-    /// with no reported launch takes the head of the queue only while the
-    /// server is not known to name its answers.
+    /// A queued pane goes to the session that answers its launch and to no
+    /// other. An answer whose pane has been closed is told apart from a session
+    /// nobody here asked for.
     // @lat: [[test#GPUI IPC Bridge#Named create answers take their own request]]
     #[gpui::test]
-    fn a_queued_pane_is_taken_by_name_and_by_order_only_from_a_server_that_names_nothing(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn a_queued_pane_is_taken_only_by_the_session_that_answers_it(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             let (mut shell, _strip, _workspace_id, _tab) = seeded_shell(cx);
             let pane = shell.split_focused_pane(SplitDirection::Vertical, cx).unwrap();
             shell.name_pending_launch("split");
-            let (answer, new_tab, stranger) =
-                (SessionId::new(), SessionId::new(), SessionId::new());
-            let reports =
-                || HashMap::from([(answer, "split".to_owned()), (new_tab, "tab".to_owned())]);
+            let gone = shell.split_focused_pane(SplitDirection::Vertical, cx).unwrap();
+            shell.name_pending_launch("closed");
+            assert_eq!(shell.focused_pane(cx), Some(gone));
+            shell.close_focused_pane(cx);
 
-            // A naming server: neither a tab that answers another launch nor a
-            // session it reports no launch for may take the split's pane.
-            shell.set_launch_reports(reports(), true);
-            assert_eq!(shell.take_pending_for(new_tab, cx), None);
-            assert_eq!(shell.take_pending_for(stranger, cx), None);
-            assert!(shell.has_pending());
-
-            // A server that has named nothing yet: arrival order, as before.
-            shell.set_launch_reports(reports(), false);
-            assert_eq!(
-                shell.take_pending_for(new_tab, cx),
-                None,
-                "a known launch never falls back"
-            );
-            assert_eq!(shell.take_pending_for(answer, cx), Some(pane));
+            let [answer, late, new_tab, stranger] = std::array::from_fn(|_| SessionId::new());
+            let launch = |session, id: &str| (session, id.to_owned());
+            shell.set_launch_reports(HashMap::from([
+                launch(answer, "split"),
+                launch(late, "closed"),
+                launch(new_tab, "tab"),
+            ]));
+            assert_eq!(shell.take_pending_for(new_tab, cx), QueuedPane::NotAsked);
+            assert_eq!(shell.take_pending_for(stranger, cx), QueuedPane::NotAsked);
+            assert_eq!(shell.take_pending_for(late, cx), QueuedPane::Gone);
+            assert_eq!(shell.take_pending_for(answer, cx), QueuedPane::Waiting(pane));
             assert!(!shell.has_pending());
-
-            let other = shell.split_focused_pane(SplitDirection::Vertical, cx).unwrap();
-            shell.name_pending_launch("other");
-            assert_eq!(shell.take_pending_for(stranger, cx), Some(other));
         });
     }
 

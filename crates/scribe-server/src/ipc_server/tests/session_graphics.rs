@@ -324,6 +324,58 @@ async fn handoff_restores_the_exact_latch_before_a_viewer_reconnects() {
     wait_for_placements(&restored, 1).await;
 }
 
+/// A server that predates the carried latch hands over a scene alone. Its
+/// placements must follow the text until a viewer reconnects and latches.
+// @lat: [[terminal-images#Terminal Images#Image State Across Handoff#Live upgrade wiring]]
+#[tokio::test]
+async fn an_unlatched_restored_scene_follows_the_grid_and_publishes_nothing() {
+    let mut sender = PtyTerminalImageState::new(TerminalImageProcessPolicy::v1());
+    let commit = sender.process_bytes(b"\x1b_Ga=T,f=24,s=1,v=1,i=7;AQID\x1b\\").unwrap();
+    drop(sender.commit_mutations(&commit).unwrap());
+    let mut state = sender.export_handoff(&mut |image| sender.canonical_rgba(image)).state;
+    for record in &mut state.records {
+        if let TerminalImageReplayMessage::Placement { placement, .. } = record {
+            (placement.anchor.row, placement.anchor.column) = (9, 9);
+        }
+    }
+    let mut receiver = transfer_fixture_with_handoff([None, None], |sessions| {
+        for session in sessions {
+            session.image_state = Some(state.clone());
+        }
+    })
+    .await;
+    let [scrolled, resized] = {
+        let sessions = receiver.server.live_sessions.read().await;
+        [receiver.left_session, receiver.right_session].map(|id| {
+            let handles = &sessions[&id].handles;
+            assert!(!lock_image_sharing(&handles.image_sharing).is_latched());
+            Arc::clone(&handles.terminal_images)
+        })
+    };
+    assert_eq!(scrolled.lock().await.state().placement_count, 1);
+
+    let size = TerminalSize { cols: 4, rows: 4, cell_width: 8, cell_height: 16 };
+    assert!(
+        apply_session_resize(receiver.right_session, size, &receiver.server.live_sessions).await
+    );
+    assert_eq!(resized.lock().await.state().placement_count, 0, "a resize left a stale placement");
+
+    let fd = receiver.slaves[0].try_clone().unwrap();
+    let mut slave = scribe_pty::async_fd::AsyncPtyFd::new(fd).unwrap();
+    slave.write_all("\r\n".repeat(100).as_bytes()).await.unwrap();
+    wait_for_placements(&scrolled, 0).await;
+    slave.write_all(b"done").await.unwrap();
+    loop {
+        match next_frame(&mut receiver.client_read, "text after the scroll").await {
+            ServerMessage::PtyOutput { data, .. } if data.ends_with(b"done") => break,
+            ServerMessage::TerminalImageLive { .. } | ServerMessage::TerminalImageReplay { .. } => {
+                panic!("an unlatched session published its scene")
+            }
+            _ => {}
+        }
+    }
+}
+
 #[tokio::test]
 async fn restored_latch_follows_the_sender_and_the_master_switch_not_the_scene() {
     let mut sender = PtyTerminalImageState::new(TerminalImageProcessPolicy::v1());

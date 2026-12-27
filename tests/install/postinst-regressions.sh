@@ -1310,6 +1310,7 @@ upgrade_case_begin() {
     SOCK="$STATE_DIR/server.sock"
     DEFER_COLD_RESTART_FLAG="$STATE_DIR/update-defer-cold-restart"
     RESTART_REQUIRED_FLAG="$STATE_DIR/update-restart-required"
+    TAKEOVER_UNCONFIRMED_FLAG="$STATE_DIR/update-takeover-unconfirmed"
     SERVER_RUNTIME_GENERATION_FILE="$STATE_DIR/server-runtime-generation"
     SERVER_RUNTIME_GENERATION="fixture-generation"
     SERVER_BIN_PATH="$upgrade_case_dir/scribe-server"
@@ -1385,12 +1386,15 @@ upgrade_case_fail() {
 upgrade_case_begin 'exit 1'
 cp "/proc/$old_server_pid/exe" "$SERVER_BIN_PATH"
 printf '%s\n' "$SERVER_RUNTIME_GENERATION" > "$SERVER_RUNTIME_GENERATION_FILE"
+: > "$DEFER_COLD_RESTART_FLAG"
 upgrade_case_run
 if [ "$SERVER_READY" != "1" ] || [ -n "$UPGRADE_PID" ] || [ -e "$STATE_DIR/upgrade.log" ]; then
     upgrade_case_fail "an unchanged server binary and runtime still started a hot-reload"
 elif upgrade_case_called "systemctl" || upgrade_case_called "retire" || \
      upgrade_case_called "cold_restart_server"; then
     upgrade_case_fail "an unchanged server was stopped, retired or cold-restarted"
+elif [ -e "$RESTART_REQUIRED_FLAG" ] || [ -e "$TAKEOVER_UNCONFIRMED_FLAG" ]; then
+    upgrade_case_fail "an unchanged server was reported to the updater as a failed update"
 elif ! upgrade_case_called "stop_client_processes $$" || \
      ! upgrade_case_called "launch_user_binary $CLIENT_BIN_PATH"; then
     upgrade_case_fail "a changed client was not relaunched beside an unchanged server"
@@ -1835,6 +1839,35 @@ for commit_on_stop in committing committed; do
 done
 commit_on_stop=""
 
+# The successor can exit and its PID go to another process at any point: while
+# the log is read, or once it is frozen. Nothing more is sent to that PID.
+eval "real_$(declare -f read_upgrade_birth)"
+eval "real_$(declare -f upgrade_log_phase)"
+read_upgrade_birth() {
+    real_read_upgrade_birth || return $?
+    [ ! -e "$upgrade_case_dir/reused" ] || UPGRADE_BIRTH="reused"
+}
+upgrade_log_phase() {
+    [ "$reused_during" = "$(upgrade_signals_sent)" ] && : > "$upgrade_case_dir/reused"
+    real_upgrade_log_phase
+}
+for reused_during in "" "-STOP "; do
+    upgrade_stop_begin
+    stop_uncommitted_upgrade_server
+    stop_status=$?
+    if [ ! -e "$upgrade_case_dir/reused" ]; then
+        upgrade_case_fail "the fixture never reused the PID after '${reused_during}'"
+    elif [ "$(upgrade_signals_sent)" != "$reused_during" ] || [ "$stop_status" -ne 0 ]; then
+        upgrade_case_fail "a reused PID was sent '$(upgrade_signals_sent)' (returned ${stop_status})"
+    else
+        echo "PASS: PID reused after '${reused_during}' is sent nothing more"
+    fi
+    builtin kill -KILL "$UPGRADE_PID" 2>/dev/null
+    upgrade_case_end
+done
+eval "$(declare -f real_read_upgrade_birth | sed '1s/^real_//')"
+eval "$(declare -f real_upgrade_log_phase | sed '1s/^real_//')"
+
 # A handoff that begins at the very end of the window is not stopped — and is
 # not written off either. It used to be declared "still restoring" on the
 # spot; now it gets the same wait as any other successor, and this one is
@@ -1865,8 +1898,11 @@ unset -f kill
 # `committing` is written before the ACK, so it means "do not signal me" and
 # nothing more: the old server may still own every session. A successor stuck
 # there is left running, and nothing retires the old server or records the
-# new runtime generation on its word.
+# new runtime generation on its word. The in-app updater is that old server: it
+# is told that the takeover is unconfirmed, and is not told to offer a cold
+# restart, which would close every session.
 upgrade_case_begin 'printf "committing %s\n" "$$" > "$STATUS"; exec sleep 60'
+: > "$DEFER_COLD_RESTART_FLAG"
 upgrade_case_run
 if ! kill -0 "$UPGRADE_PID" 2>/dev/null || upgrade_case_called "cold_restart_server"; then
     upgrade_case_fail "a successor about to send its ACK was stopped or cold-restarted over"
@@ -1877,6 +1913,9 @@ elif [ -e "$SERVER_RUNTIME_GENERATION_FILE" ] || [ "$WORKSPACE_NOTES_CLEANUP_SAF
     upgrade_case_fail "an unacknowledged handoff recorded the new runtime generation or opened the cleanup gate"
 elif [ "$SERVER_STILL_RESTORING" != "1" ] || ! upgrade_case_said "began taking over"; then
     upgrade_case_fail "a successor about to send its ACK was not reported as left running"
+elif [ ! -e "$TAKEOVER_UNCONFIRMED_FLAG" ] || [ -e "$RESTART_REQUIRED_FLAG" ] || \
+     [ -e "$DEFER_COLD_RESTART_FLAG" ]; then
+    upgrade_case_fail "the updater was not told that the takeover is unconfirmed"
 else
     echo "PASS: successor that has only announced its ACK is left running and retires nothing"
 fi

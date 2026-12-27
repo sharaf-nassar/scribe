@@ -20,10 +20,10 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{Mutex, RwLock, RwLockWriteGuard, broadcast, mpsc};
+use tokio::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, broadcast, mpsc};
 
 use scribe_common::ids::{SessionId, WindowId};
 
@@ -90,18 +90,24 @@ pub struct EnvStoreState {
     last_enabled: AtomicBool,
     /// Excludes persist tasks and replacement scheduler creation during a disable sweep.
     persistence: RwLock<()>,
+    /// Disables the queued or running sweep still answers for. It goes round
+    /// again for one that came after it had listed what to delete.
+    unswept_disables: AtomicU64,
     /// Where the persist tasks keep sealed envelopes: the state directory
     /// and the OS keystore, or memory in a test.
     envelopes: Arc<dyn EnvelopeStore>,
 }
 
-type StoreFuture<'a> = Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + 'a>>;
+type StoreFuture<'a, T = ()> = Pin<Box<dyn Future<Output = Result<T, StoreError>> + Send + 'a>>;
 
 /// Where a persist task writes a session's sealed delta, and removes it again
-/// when the write turns out to have outlived the session. The server's is
-/// [`DiskEnvelopes`]; tests supply one that needs neither a state directory
-/// nor a keyring.
+/// when the write turns out to have outlived the session, and where a disable
+/// sweep finds and removes them all. The server's is [`DiskEnvelopes`]; tests
+/// supply one that needs neither a state directory nor a keyring.
 trait EnvelopeStore: std::fmt::Debug + Send + Sync {
+    /// Every window envelopes are saved for.
+    fn windows(&self) -> StoreFuture<'_, Vec<WindowId>>;
+
     fn write<'a>(
         &'a self,
         window_id: WindowId,
@@ -110,6 +116,8 @@ trait EnvelopeStore: std::fmt::Debug + Send + Sync {
     ) -> StoreFuture<'a>;
 
     fn delete<'a>(&'a self, window_id: WindowId, launch: &'a LockedLaunch<'_>) -> StoreFuture<'a>;
+
+    fn delete_window(&self, window_id: WindowId) -> StoreFuture<'_>;
 }
 
 /// [`store`]: sealed files under the state directory, keys in the OS keystore.
@@ -117,6 +125,10 @@ trait EnvelopeStore: std::fmt::Debug + Send + Sync {
 struct DiskEnvelopes;
 
 impl EnvelopeStore for DiskEnvelopes {
+    fn windows(&self) -> StoreFuture<'_, Vec<WindowId>> {
+        Box::pin(store::saved_windows())
+    }
+
     fn write<'a>(
         &'a self,
         window_id: WindowId,
@@ -128,6 +140,10 @@ impl EnvelopeStore for DiskEnvelopes {
 
     fn delete<'a>(&'a self, window_id: WindowId, launch: &'a LockedLaunch<'_>) -> StoreFuture<'a> {
         Box::pin(store::delete_locked_envelope(window_id, launch))
+    }
+
+    fn delete_window(&self, window_id: WindowId) -> StoreFuture<'_> {
+        Box::pin(store::delete_window_envelopes(window_id))
     }
 }
 
@@ -246,6 +262,7 @@ impl EnvStoreState {
             status_tx,
             last_enabled: AtomicBool::new(false),
             persistence: RwLock::default(),
+            unswept_disables: AtomicU64::new(0),
             envelopes,
         }
     }
@@ -369,6 +386,54 @@ impl EnvStoreState {
         sessions.into_iter().collect()
     }
 
+    /// Note a disable. Whether it has to queue a sweep: `false` while an
+    /// earlier one has not finished, which then covers this one too.
+    pub(crate) fn claim_disable_sweep(&self) -> bool {
+        self.unswept_disables.fetch_add(1, Ordering::AcqRel) == 0
+    }
+
+    /// Stop every persist timer and delete every envelope saved, for the
+    /// disables noted so far.
+    ///
+    /// What to delete is what is stored, not what still runs: a save can land
+    /// just before the permit is granted for a session that has ended since,
+    /// and a window whose last shell ended keeps its envelopes for a cold
+    /// restart. Everything happens under the exclusive permit, so a save made
+    /// after persistence is back on waits, and is kept.
+    pub(crate) async fn sweep_disabled(&self) {
+        let _transition = tokio::task::unconstrained(self.persistence_transition()).await;
+        let mut disables = self.unswept_disables.load(Ordering::Acquire);
+        loop {
+            self.delete_everything_saved().await;
+            let noted = &self.unswept_disables;
+            match noted.compare_exchange(disables, 0, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(more) => disables = more,
+            }
+        }
+    }
+
+    async fn delete_everything_saved(&self) {
+        let sessions = self.tracked_sessions().await;
+        for session_id in &sessions {
+            self.drop_scheduler(*session_id).await;
+        }
+        let windows = self.envelopes.windows().await.unwrap_or_else(|error| {
+            tracing::warn!(?error, "could not list the saved envelopes to delete");
+            Vec::new()
+        });
+        for window_id in &windows {
+            if let Err(error) = self.envelopes.delete_window(*window_id).await {
+                tracing::warn!(?error, %window_id, "could not delete a window's envelopes");
+            }
+        }
+        tracing::info!(
+            sessions = sessions.len(),
+            windows = windows.len(),
+            "env persistence disabled; schedulers dropped and envelopes deleted"
+        );
+    }
+
     /// Flush, then forget, a session that ended on its own (its shell exited
     /// or its PTY reached EOF). Its envelope is kept for a cold restart, so
     /// a persist that is armed must still be written: the session's persist
@@ -463,8 +528,12 @@ impl EnvStoreState {
         window_id: WindowId,
         launch_id: String,
     ) {
-        let _enabled = self.persistence.read().await;
-        let tx = self.scheduler_for(session, window_id, launch_id.clone()).await;
+        let _permit = self.saving_permit().await;
+        // The hook may have passed its file gate before a disable sweep.
+        if !self.last_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let tx = self.scheduler_for(session, window_id, launch_id).await;
         // Unbounded channel send only fails if the receiver was dropped;
         // that would mean the task already exited (e.g. forget_session
         // removed our entry concurrently). In that case the next call
@@ -504,6 +573,12 @@ impl EnvStoreState {
         if guard.baselines.contains_key(&session) {
             guard.rehomed.insert(session, window);
         }
+    }
+
+    /// Hold while an envelope is written or copied, so that a disable sweep
+    /// either finds it or comes first.
+    pub(crate) async fn saving_permit(&self) -> RwLockReadGuard<'_, ()> {
+        self.persistence.read().await
     }
 
     /// Hold through scheduler teardown and the whole disable sweep, so a
@@ -571,7 +646,7 @@ impl EnvStoreState {
     /// `target`'s task is still the session's scheduler afterwards; when it
     /// is not, the status is left alone and the task must stop.
     async fn persist(&self, target: &PersistTarget) -> bool {
-        let _enabled = self.persistence.read().await;
+        let _enabled = self.saving_permit().await;
         let launch = LockedLaunch::lock(&target.launch_id).await;
         if !self.inner.lock().await.is_current(target) {
             return false;
@@ -869,6 +944,7 @@ mod tests_persist {
     #[tokio::test(flavor = "current_thread")]
     async fn schedule_is_idempotent_per_session() {
         let state = Arc::new(EnvStoreState::default());
+        state.seed_last_enabled(true);
         let session = SessionId::new();
         let window = WindowId::new();
 
@@ -893,6 +969,7 @@ mod tests_persist {
     #[tokio::test(flavor = "current_thread")]
     async fn drop_scheduler_removes_entry() {
         let state = Arc::new(EnvStoreState::default());
+        state.seed_last_enabled(true);
         let session = SessionId::new();
         let window = WindowId::new();
 
@@ -912,6 +989,7 @@ mod tests_persist {
     #[tokio::test(flavor = "current_thread")]
     async fn forget_session_also_drops_scheduler() {
         let state = Arc::new(EnvStoreState::default());
+        state.seed_last_enabled(true);
         let session = SessionId::new();
         let window = WindowId::new();
 
@@ -937,6 +1015,7 @@ mod tests_persist {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn forgetting_a_session_stops_its_armed_persist_task() {
         let state = Arc::new(EnvStoreState::default());
+        state.seed_last_enabled(true);
         let session = SessionId::new();
         let baseline = StartupBaseline {
             vars: std::collections::BTreeMap::new(),
@@ -970,7 +1049,7 @@ mod tests_persist {
 /// envelope come back after a close, driven against an in-memory store so
 /// the debounce can fire without a state directory or a keyring.
 #[cfg(test)]
-mod tests_lifecycle {
+pub(crate) mod tests_lifecycle {
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::Mutex as SyncMutex;
@@ -1014,6 +1093,11 @@ mod tests_lifecycle {
     }
 
     impl EnvelopeStore for MemoryEnvelopes {
+        fn windows(&self) -> StoreFuture<'_, Vec<WindowId>> {
+            let windows = self.kept.lock().unwrap().keys().map(|(window, _)| *window).collect();
+            Box::pin(std::future::ready(Ok(windows)))
+        }
+
         fn write<'a>(
             &'a self,
             window_id: WindowId,
@@ -1044,12 +1128,21 @@ mod tests_lifecycle {
                 Ok(())
             })
         }
+
+        fn delete_window(&self, window_id: WindowId) -> StoreFuture<'_> {
+            Box::pin(async move {
+                let _permit = self.key_delete_allowed.acquire().await.unwrap();
+                self.kept.lock().unwrap().retain(|(window, _), _| *window != window_id);
+                self.keys.lock().unwrap().retain(|(window, _)| *window != window_id);
+                Ok(())
+            })
+        }
     }
 
-    struct Rig {
-        state: Arc<EnvStoreState>,
+    pub struct Rig {
+        pub state: Arc<EnvStoreState>,
         envelopes: Arc<MemoryEnvelopes>,
-        session: SessionId,
+        pub session: SessionId,
         window: WindowId,
         launch: String,
     }
@@ -1061,6 +1154,7 @@ mod tests_lifecycle {
             let envelopes = MemoryEnvelopes::new(writes_allowed);
             let store: Arc<dyn EnvelopeStore> = Arc::clone(&envelopes) as Arc<dyn EnvelopeStore>;
             let state = Arc::new(EnvStoreState::with_envelopes(store));
+            state.seed_last_enabled(true);
             let session = SessionId::new();
             let baseline =
                 StartupBaseline { vars: BTreeMap::new(), captured_at: std::time::Instant::now() };
@@ -1075,14 +1169,14 @@ mod tests_lifecycle {
         }
 
         /// One exported variable changes and its persist is scheduled.
-        async fn export(&self, name: &str, value: &str) {
+        pub async fn export(&self, name: &str, value: &str) {
             let change =
                 EnvChangeEvent { added: vec![(name.into(), value.into())], removed: vec![] };
             assert!(self.state.fold_event(self.session, change).await);
             self.state.schedule_persist(self.session, self.window, self.launch.clone()).await;
         }
 
-        fn saved(&self, name: &str) -> Option<String> {
+        pub fn saved(&self, name: &str) -> Option<String> {
             self.envelopes.envelope(self.window, &self.launch)?.added.get(name).cloned()
         }
 
@@ -1291,6 +1385,34 @@ mod tests_lifecycle {
         assert!(rig.task_ended() && rig.nothing_left_in_memory().await);
     }
 
+    // @lat: [[test#Test Harness#Env Store Session Lifecycle]]
+    #[tokio::test(start_paused = true)]
+    async fn a_hook_queued_behind_disable_cannot_recreate_the_envelope() {
+        let rig = Rig::new(1).await;
+        let sweep = rig.state.persistence_transition().await;
+        let hook = rig.export("STAGE", "late");
+        tokio::pin!(hook);
+        assert!(futures_util::poll!(&mut hook).is_pending());
+        assert!(rig.state.swap_last_enabled(false));
+        rig.state.drop_scheduler(rig.session).await;
+        drop(sweep);
+        hook.await;
+        tokio::time::sleep(PERSIST_DEBOUNCE * 2).await;
+        assert_eq!(rig.envelopes.writes_started(), 0, "a stale hook saved after disable");
+        assert!(rig.task_ended());
+    }
+
+    /// A session whose first save waits in the keystore until the returned
+    /// call lets it and every later save through.
+    pub async fn stalled_first_save() -> (Rig, impl FnOnce()) {
+        let rig = Rig::new(0).await;
+        rig.export("STAGE", "first").await;
+        tokio::time::sleep(PERSIST_DEBOUNCE * 2).await;
+        assert_eq!(rig.envelopes.writes_started(), 1);
+        let envelopes = Arc::clone(&rig.envelopes);
+        (rig, move || envelopes.writes_allowed.add_permits(8))
+    }
+
     /// Switching persistence off holds the transition while it deletes every
     /// envelope. Neither a persist that was armed nor a scheduler created for
     /// a re-enable may save before the sweep is over.
@@ -1311,6 +1433,35 @@ mod tests_lifecycle {
         tokio::time::sleep(PERSIST_DEBOUNCE * 2).await;
         assert_eq!(rig.saved("STAGE").as_deref(), Some("new"));
         assert_eq!(rig.envelopes.writes_started(), 1, "the disarmed persist wrote after the sweep");
+    }
+
+    /// A disable deletes what is stored, also for a window nothing runs in any
+    /// more. One that comes while a sweep is at work, after an envelope was
+    /// moved to a window the sweep had not listed, sends the sweep round again.
+    // @lat: [[test#Test Harness#Env Store Session Lifecycle]]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_disable_deletes_every_envelope_there_is() {
+        let rig = Rig::new(8).await;
+        rig.export("STAGE", "kept for a cold restart").await;
+        tokio::time::sleep(PERSIST_DEBOUNCE * 2).await;
+        rig.state.retire_session(rig.session).await;
+        settle().await;
+        assert!(rig.saved("STAGE").is_some() && rig.nothing_left_in_memory().await);
+
+        let busy = rig.envelopes.key_delete_allowed.acquire().await.unwrap();
+        assert!(rig.state.claim_disable_sweep());
+        let state = Arc::clone(&rig.state);
+        let sweep = tokio::spawn(async move { state.sweep_disabled().await });
+        settle().await;
+        let moved = (WindowId::new(), rig.launch.clone());
+        rig.envelopes.keys.lock().unwrap().insert(moved.clone());
+        rig.envelopes.kept.lock().unwrap().insert(moved, TerminalEnvDelta::default());
+        assert!(!rig.state.claim_disable_sweep(), "the running sweep answers for this one");
+        drop(busy);
+        sweep.await.unwrap();
+
+        assert!(rig.envelopes.kept.lock().unwrap().is_empty(), "an envelope outlived the disable");
+        assert!(rig.state.claim_disable_sweep(), "the next disable has to queue its own");
     }
 
     /// `CloseWindow` sweeps the window's whole envelope directory, including

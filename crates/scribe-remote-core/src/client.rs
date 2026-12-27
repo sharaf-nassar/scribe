@@ -243,8 +243,9 @@ impl Observer {
             return Err(ClientError::Refused(self.control.refusal.unwrap_or(Refusal::NotReady)));
         }
         let attachment_id = self.attachment.clone().ok_or(ClientError::Closed)?;
-        let response =
-            self.exchange(Request::Claim { request_id: self.next_request, attachment_id }).await?;
+        let response = self
+            .exchange(Request::Claim { request_id: self.next_request, attachment_id }, None)
+            .await?;
         self.control_reply(response)
     }
 
@@ -261,7 +262,10 @@ impl Observer {
         };
         let attachment_id = self.attachment.clone().ok_or(ClientError::Closed)?;
         let response = self
-            .exchange(Request::Release { request_id: self.next_request, attachment_id, epoch })
+            .exchange(
+                Request::Release { request_id: self.next_request, attachment_id, epoch },
+                None,
+            )
             .await?;
         self.control_reply(response)
     }
@@ -287,7 +291,13 @@ impl Observer {
         Ok(())
     }
 
-    pub async fn input(&mut self, action: InputAction) -> Result<InputOutcome, ClientError> {
+    /// Update `input_uncertain` as the request progresses, even if the caller cancels it.
+    pub async fn input(
+        &mut self,
+        action: InputAction,
+        input_uncertain: &mut bool,
+    ) -> Result<InputOutcome, ClientError> {
+        *input_uncertain = false;
         self.check_shutdown()?;
         // A shared session grants no lease; its input names epoch zero.
         let epoch = if self.control.shared {
@@ -302,17 +312,24 @@ impl Observer {
         self.next_input = self.next_input.checked_add(1).ok_or(ClientError::Protocol)?;
         let sequence = self.next_input;
         let response = self
-            .exchange(Request::Input {
-                request_id: self.next_request,
-                attachment_id,
-                epoch,
-                sequence,
-                action,
-            })
-            .await?;
-        match response {
+            .exchange(
+                Request::Input {
+                    request_id: self.next_request,
+                    attachment_id,
+                    epoch,
+                    sequence,
+                    action,
+                },
+                Some(input_uncertain),
+            )
+            .await;
+        if matches!(response, Err(ClientError::Refused(_))) {
+            *input_uncertain = false;
+        }
+        match response? {
             Response::Input { sequence: actual, outcome, .. } if actual == sequence => {
-                if outcome == InputOutcome::Uncertain {
+                *input_uncertain = outcome == InputOutcome::Uncertain;
+                if *input_uncertain {
                     self.control = ControlStatus::default();
                 }
                 Ok(outcome)
@@ -322,7 +339,7 @@ impl Observer {
     }
 
     pub async fn sessions(&mut self) -> Result<Vec<SessionEntry>, ClientError> {
-        let response = self.exchange(Request::List { request_id: self.next_request }).await?;
+        let response = self.exchange(Request::List { request_id: self.next_request }, None).await?;
         match response {
             Response::Sessions { sessions, .. } if sessions.len() <= 256 => Ok(sessions),
             _ => self.protocol_error(),
@@ -337,7 +354,8 @@ impl Observer {
 
     /// The host's windows, each validated before it is returned.
     pub async fn layout(&mut self) -> Result<Vec<crate::layout::Window>, ClientError> {
-        let response = self.exchange(Request::Layout { request_id: self.next_request }).await?;
+        let response =
+            self.exchange(Request::Layout { request_id: self.next_request }, None).await?;
         match response {
             Response::Layout { windows, .. }
                 if windows.len() <= crate::layout::MAX_WINDOWS
@@ -355,8 +373,9 @@ impl Observer {
         session_ids: Vec<String>,
     ) -> Result<Vec<crate::session::Preview>, ClientError> {
         let asked = session_ids.len();
-        let response =
-            self.exchange(Request::Previews { request_id: self.next_request, session_ids }).await?;
+        let response = self
+            .exchange(Request::Previews { request_id: self.next_request, session_ids }, None)
+            .await?;
         match response {
             Response::Previews { previews, .. }
                 if previews.len() <= asked
@@ -383,7 +402,7 @@ impl Observer {
         known: Option<u64>,
     ) -> Result<crate::project::ProjectAnswer, ClientError> {
         let request = Request::Project { request_id: self.next_request, workspace_id, known };
-        match self.exchange(request).await? {
+        match self.exchange(request, None).await? {
             // Content may be left out only when it is what the request named.
             Response::Project { revision, now_epoch_secs, project, .. }
                 if project
@@ -405,7 +424,7 @@ impl Observer {
         known: Option<u64>,
     ) -> Result<crate::project::BoardAnswer, ClientError> {
         let request = Request::Board { request_id: self.next_request, workspace_id, known };
-        match self.exchange(request).await? {
+        match self.exchange(request, None).await? {
             // Lanes may be left out when they are what the request named, or
             // when there is no board, which is revision zero.
             Response::Board { revision, lanes, .. }
@@ -421,10 +440,10 @@ impl Observer {
 
     pub async fn attach(&mut self, session_id: String) -> Result<(), ClientError> {
         let response = self
-            .exchange(Request::Attach {
-                request_id: self.next_request,
-                session_id: session_id.clone(),
-            })
+            .exchange(
+                Request::Attach { request_id: self.next_request, session_id: session_id.clone() },
+                None,
+            )
             .await?;
         match response {
             Response::Attached { session_id: actual, attachment_id, .. }
@@ -442,12 +461,15 @@ impl Observer {
         self.check_shutdown()?;
         let attachment_id = self.attachment.clone().ok_or(ClientError::Closed)?;
         let response = self
-            .exchange(Request::Read {
-                request_id: self.next_request,
-                attachment_id: attachment_id.clone(),
-                history_offset,
-                images,
-            })
+            .exchange(
+                Request::Read {
+                    request_id: self.next_request,
+                    attachment_id: attachment_id.clone(),
+                    history_offset,
+                    images,
+                },
+                None,
+            )
             .await?;
         match response {
             Response::Frame { attachment_id: actual, frame, control, .. }
@@ -475,13 +497,16 @@ impl Observer {
             .ok_or(ClientError::Refused(Refusal::ControlLost))?;
         let attachment_id = self.attachment.clone().ok_or(ClientError::Closed)?;
         let response = self
-            .exchange(Request::Resize {
-                request_id: self.next_request,
-                attachment_id,
-                epoch,
-                columns,
-                rows,
-            })
+            .exchange(
+                Request::Resize {
+                    request_id: self.next_request,
+                    attachment_id,
+                    epoch,
+                    columns,
+                    rows,
+                },
+                None,
+            )
             .await?;
         match response {
             Response::Resized { columns: actual_columns, rows: actual_rows, .. }
@@ -501,15 +526,18 @@ impl Observer {
         }
         let attachment_id = self.attachment.clone().ok_or(ClientError::Closed)?;
         let response = self
-            .exchange(Request::Pixels {
-                request_id: self.next_request,
-                attachment_id,
-                revision: pull.revision,
-                image_id: pull.image_id,
-                generation: pull.generation,
-                offset: pull.offset,
-                length: pull.length,
-            })
+            .exchange(
+                Request::Pixels {
+                    request_id: self.next_request,
+                    attachment_id,
+                    revision: pull.revision,
+                    image_id: pull.image_id,
+                    generation: pull.generation,
+                    offset: pull.offset,
+                    length: pull.length,
+                },
+                None,
+            )
             .await?;
         match response {
             Response::Pixels {
@@ -529,8 +557,9 @@ impl Observer {
     pub async fn detach(&mut self) -> Result<(), ClientError> {
         self.check_shutdown()?;
         let Some(attachment_id) = self.attachment.clone() else { return Ok(()) };
-        let response =
-            self.exchange(Request::Detach { request_id: self.next_request, attachment_id }).await?;
+        let response = self
+            .exchange(Request::Detach { request_id: self.next_request, attachment_id }, None)
+            .await?;
         match response {
             Response::Detached { .. } => {
                 self.attachment = None;
@@ -546,7 +575,11 @@ impl Observer {
         Err(ClientError::Protocol)
     }
 
-    async fn exchange(&mut self, request: Request) -> Result<Response, ClientError> {
+    async fn exchange(
+        &mut self,
+        request: Request,
+        input_uncertain: Option<&mut bool>,
+    ) -> Result<Response, ClientError> {
         self.check_shutdown()?;
         let id = self.next_request;
         self.next_request = id.checked_add(1).ok_or(ClientError::Protocol)?;
@@ -554,7 +587,7 @@ impl Observer {
         // leaving a partially sent request or response available for reuse.
         let mut stream = self.stream.take().ok_or(ClientError::Closed)?;
         let control = std::mem::take(&mut self.control);
-        let operation = round_trip(&mut stream, &request);
+        let operation = round_trip(&mut stream, &request, input_uncertain);
         let response = match tokio::time::timeout(IO_TIMEOUT, operation).await {
             Ok(Ok(response)) => response,
             result => {
@@ -593,14 +626,26 @@ impl Observer {
     }
 }
 
-async fn round_trip(stream: &mut Link, request: &Request) -> Result<Response, WireError> {
+async fn round_trip(
+    stream: &mut Link,
+    request: &Request,
+    mut input_uncertain: Option<&mut bool>,
+) -> Result<Response, WireError> {
+    if let Some(input_uncertain) = input_uncertain.as_deref_mut() {
+        *input_uncertain = true;
+    }
     let sent = framing::write(stream, request, REQUEST_LIMIT).await;
     let Err(error) = sent else { return framing::read(stream, RESPONSE_LIMIT).await };
+    if !matches!(error, WireError::Io(_)) {
+        // Framing can reject an outgoing message before writing to the stream.
+        if let Some(input_uncertain) = input_uncertain {
+            *input_uncertain = false;
+        }
+        return Err(error);
+    }
     // A computer that ended the link between requests closed it right after
     // saying why: the reason still waits to be read.
-    if matches!(error, WireError::Io(_))
-        && let Ok(ended @ Response::Shutdown { .. }) = framing::read(stream, RESPONSE_LIMIT).await
-    {
+    if let Ok(ended @ Response::Shutdown { .. }) = framing::read(stream, RESPONSE_LIMIT).await {
         return Ok(ended);
     }
     Err(error)

@@ -109,7 +109,7 @@ and omitted by the next Settings save.
 
 Colors page (formerly Theme) — preset selection and custom theme colours with full ANSI color names and descriptions.
 
-Preset selection converts underscore-separated names to hyphen-separated and clears any custom theme if not "custom". Custom theme colours include foreground, background, cursor, cursor text, selection, selection text, and all 16 ANSI colours (normal 0-7 and bright 0-7). When switching to custom, colours are seeded from the current preset. Subsequent edits keep writing the inline `[theme]` section while `appearance.theme` stays `custom`, so the client must treat `[theme]` mutations as live theme changes rather than waiting for the preset name to change again.
+Preset selection converts underscore-separated names to hyphen-separated and clears any custom theme if not "custom". Custom theme colours include foreground, background, cursor, cursor text, selection, selection text, and all 16 ANSI colours (normal 0-7 and bright 0-7). When switching to custom without an inline theme, or editing one colour of another theme, the inline theme is seeded from the theme in force, be it a preset or a `themes/<name>.toml` file. Subsequent edits keep writing the inline `[theme]` section while `appearance.theme` stays `custom`, so the client must treat `[theme]` mutations as live theme changes rather than waiting for the preset name to change again.
 
 The Colors page also exposes five prompt bar color overrides labeled First Row, Second Row, Text, First Icon, and Latest Icon, with reset-to-theme-default buttons. The settings page writes the second-row surface to `appearance.prompt_bar_second_row_bg` and still accepts legacy `appearance.prompt_bar_bg` values when loading older configs, so reopening Settings shows the saved value without reviving a generic prompt-bar background control. Debian package upgrades now migrate that old key on disk before relaunch, and when a legacy `prompt_bar_first_row_bg` is paired with it the installer remaps both overrides through the old mixed-row formulas so customized prompt bars keep their prior visual intent under the new exact-fill renderer. The settings window resolves the active `Theme` once at construction and after each config reload; per-frame prompt-bar swatches map from that cache, so preset and custom edits resync without repeated theme resolution. These `Option<String>` fields on `AppearanceConfig` override the auto-derived `ChromeColors` values.
 
@@ -167,7 +167,7 @@ Smart Selection settings live in their own Terminal page section and persist as 
 
 Each selected rule expands its ordered context-menu actions. Kind, parameter, and legacy/interpolated mode are editable for Open File, Open URL, Run Command, Run Coprocess, Send Text, Run Command in Window, and Copy; actions can be added, duplicated, removed, or reordered.
 
-Every durable edit sends the whole `terminal.smart_selection` payload through the existing apply path, which validates enabled Rust regexes before saving. Invalid regexes stay in the field with inline recovery text and can be disabled without discarding the draft; valid changes live-reload already-open panes. Keyboard focus scrolls offscreen rule rows into view. Smart Selection remains global.
+Every durable edit sends the whole `terminal.smart_selection` payload through the existing apply path, which validates enabled Rust regexes before saving. Invalid regexes stay in the field with inline recovery text and can be disabled without discarding the draft; valid changes live-reload already-open panes. Keyboard focus scrolls offscreen rule rows into view. A rule action moves the selection only once its save is accepted. Keyboard focus follows a moved rule or action, so Enter again moves the same one on. Smart Selection remains global.
 
 ### AI Keys
 
@@ -219,7 +219,7 @@ The GPUI Workspaces page renders the current root list, a path input with Add an
 
 Accepted additions and removals use the existing `workspaces.add_root` and `workspaces.remove_root` apply paths, which deduplicate and persist the TOML list. Each mutation refreshes the rendered list and requests a live server config reload without restarting it.
 
-Repeated paths in a hand-edited file share one Remove button and keyboard target. Keyboard focus on this page follows its target, not its position, when the file is read again: a focused Remove is found by path ([[crates/scribe-client/src/settings/window.rs#workspace_focus_index_after_reload]]). If that root is gone, focus goes to the path input, never to another Remove. Removing a root from this page still moves focus to the next row's Remove. The rows' element ids are derived from the path too, because GPUI keeps pointer-given focus under them.
+Repeated paths in a hand-edited file share one Remove button and keyboard target. A focused Remove is [[settings#GPUI Settings Window#Page model|remembered]] by path when the file is read again. If that root is gone, focus goes to the path input, never to another Remove. Removing a root from this page still moves focus to the next row's Remove. The rows' element ids are derived from the path too, because GPUI keeps pointer-given focus under them.
 
 One shared colour editor renders for each configured `workspaces.badge_colors` entry. It accepts RGB as `#rrggbb` or `rrggbb`, then persists the canonical lowercase `#rrggbb` form. Invalid input and config stay unchanged while an inline error leaves the text editable.
 
@@ -255,7 +255,7 @@ The newest release opens first. Left moves newer, right moves older, unavailable
 
 Body links retain sanitized HTTP(S) targets and open through the client's allowlisted URL path. A persistent right-edge track/thumb makes overflow visible immediately; the document is also a keyboard stop whose Page Up, Page Down, Home, and End keys control only its nested scroll.
 
-Fresh results render immediately. Stale results keep cached notes and expose Refresh; failed results explain the problem and expose Retry. The server-side catalog and protocol remain unchanged.
+Fresh results render immediately. Stale results keep cached notes and expose Refresh, which stays on the version being read if the new list still has it; failed results explain the problem and expose Retry. The server-side catalog and protocol remain unchanged.
 
 ## Sidebar Footer
 
@@ -273,13 +273,13 @@ The standalone window serves that socket through [[crates/scribe-client/src/sett
 
 A `focus` request activates the window and re-centres it over the launcher rectangle it carried, the same pair of calls the in-app entry point makes on its retained handle. An unknown command is dropped and the listener keeps serving. So does a failed `accept` that will pass (out of descriptors, an aborted connection): the thread waits, with a bounded backoff, and accepts again, because a listener that gave up left the socket bound and unread and the next launch opened a second settings process. The terminal client's own singleton listener accepts through the same [[crates/scribe-client/src/settings/singleton.rs#accept_connection]], for the same reason: its socket left unread, a second launch started a second client where it should have focused the first.
 
-That same socket also accepts a `quit` command. The server sends it after a short grace period once the last client disconnects, so the standalone settings window does not outlive the app while still tolerating fast reconnect handoffs. The window flushes a pending theme preset, saves its geometry and quits the process.
+That same socket also accepts a `quit` command. The server sends it after a short grace period once the last client disconnects, so the standalone settings window does not outlive the app while still tolerating fast reconnect handoffs. The window writes what it still holds, saves its geometry and quits the process.
 
 ## State Persistence
 
 Window geometry is saved to the active flavor's state root: `$XDG_STATE_HOME/scribe/settings_state.toml` for stable installs and `$XDG_STATE_HOME/scribe-dev/settings_state.toml` for `scribe-dev`.
 
-The window writes it through [[crates/scribe-client/src/settings/state.rs#save]] on every path that closes it: the titlebar close control, the close-window shortcut, a close the window manager asks for, and a `quit` over the singleton socket. The standalone process's quit shortcut does the same. Each of these paths also writes a closed-preset step still waiting on its debounce, whose timer would otherwise die with the window. A maximized or fullscreen window is skipped, so the last windowed size stays on disk. The position is recorded only where the platform reports one (not on Wayland), and a record without one opens centred.
+The window writes it through [[crates/scribe-client/src/settings/state.rs#save]] on every path that closes it: the titlebar close control, the close-window shortcut, a close the window manager asks for, and a `quit` over the singleton socket. The standalone process's quit shortcut does the same. Each of these paths first runs [[crates/scribe-client/src/settings/window.rs#SettingsWindow#save_before_close]], which writes a closed-preset step still waiting on its debounce and an open exact number entry that was edited. Neither would save itself: the timer dies with the window, and GPUI reports a blur only when it draws another frame. A maximized or fullscreen window is skipped, so the last windowed size stays on disk. The position is recorded only where the platform reports one (not on Wayland), and a record without one opens centred.
 
 The retired app also wrote an `open` flag to this file. Nothing reads it, so it is no longer written; a file that still carries it loads unchanged.
 
@@ -545,6 +545,8 @@ and dynamic badge-colour controls.
 
 The settings window has a window-local keyboard traversal order: Tab/Down and Up move through the sidebar followed by actionable controls on the selected page; Enter/Space activates the focused page, toggle, choice, stepper, color selector, or action; Left/Right adjust toggles, closed choices, closed steppers, and color presets. A stepper whose exact entry is open keeps Left/Right in its text field instead, and Tab or an arrow that leaves the row commits the typed value first — a rejected one holds focus where it is. An open color selector sends Tab into its exact-value field. A high-contrast border marks the current stop, and the independently scrollable content pane remains reachable through that ordered traversal. These handlers only live on the settings window, so terminal-window shortcuts are unaffected.
 
+The window remembers the focused target itself, not its place in the list, so no change of rows can slide focus onto another control. [[crates/scribe-client/src/settings/window.rs#SettingsWindow#focus_position]] finds it again on every use. If it has left the page, a control that is safe to activate stands in: the path input for a workspace root, Refresh for a trust row, the selected rule for a rule action, and otherwise the page's own entry. Opening search or changing page puts focus on that entry too, because the ring is hidden there and Enter would act on something the user cannot see.
+
 A closed choice opens with Enter or Space. While its menu is open, Up/Down move a neutral-wash highlight through the filtered rows, Enter applies that row, Left/Right and forward or reverse Tab stay inside the menu, and Escape unwinds without applying. AccessKit reports the highlighted row as the active descendant while `aria-selected` continues to name the applied value.
 
 The root takes focus when the window opens, so Ctrl+K and traversal work before
@@ -574,11 +576,13 @@ The settings window renders from its own copy of the config, and Smart Selection
 
 The copy is refreshed after each of the window's own commits and, through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#refresh_from_disk]], whenever the window comes back to the front, which is when the file is most likely to have changed under it. On refresh, an open Smart Selection field or menu stays open only if its indexed rule is unchanged. If the rule moved, changed, or disappeared, the window closes the edit without writing and explains how to reopen it. Changing another rule does not discard the draft; disabling the edited rule in Settings still keeps its pending regex.
 
+Any other open field follows the file while its text is unchanged. A draft stays as typed, and Escape then returns to the value now on disk.
+
 When `config.toml` does not load, the copy is the client's fail-closed settings ([[client#Config Watching#Startup fallback]]) and the window remembers that. While it does, [[crates/scribe-client/src/settings/window.rs#SettingsWindow#refuse_edit_against_fallback]] stops every commit before the write path: if the file still does not load the edit is refused with the one-line reason, and if it now loads the window adopts it and asks for the edit again instead of writing a table derived from the fallback over the user's rules.
 
 ### Leaving a page
 
-A page changes in two ways, and both clear the same transient UI through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#show_page]]: the status line, an open choice menu with its filter, highlight and preview, an open color palette, a listening shortcut row, and the shared scroller's offset.
+A page changes in two ways, and both clear the same transient UI through [[crates/scribe-client/src/settings/window.rs#SettingsWindow#show_page]]: the status line, an open choice menu with its filter, highlight and preview, an open color palette, a listening shortcut row, keyboard focus, and the shared scroller's offset.
 
 [[crates/scribe-client/src/settings/window.rs#SettingsWindow#select_page]] is a click or key in the contents list. It saves an open Smart Selection or exact-entry edit first and stays on the page when that edit is invalid. [[crates/scribe-client/src/settings/window.rs#SettingsWindow#align_page_to_search]] is a search that no longer matches the page it was typed on. The query has already changed, so it cannot refuse: a valid open edit is saved, as on every other way off its row, and an invalid one is dropped with the row.
 
@@ -621,7 +625,9 @@ whole [[crates/scribe-client/src/settings/model.rs#Control]], because the
 commit needs its kind. Enter commits through
 [[crates/scribe-client/src/settings/window.rs#SettingsWindow#save_inline_edit]],
 which routes the typed value into the same `{key, value}` apply path every
-other control uses; there is no parallel persistence route. Losing focus runs
+other control uses; there is no parallel persistence route. A field whose text
+is still what it opened on writes nothing, so Enter, blur and close cannot pin
+an inherited value or undo a change another writer made while it was open. Losing focus runs
 the same helper for a stepper, through
 [[crates/scribe-client/src/settings/window.rs#SettingsWindow#save_stepper_edit_on_blur]]
 on traversal and on the `edit_handle` blur subscription that catches pointer
@@ -719,7 +725,7 @@ The remote page leads with a runtime "Local network" section — the GPUI port o
 
  resolves the whole section in one pass:  for this machine's own fingerprint and whether the current network is addable,  for the list plus the current-network trust flag (UX-004), and  for the approved-device list. It runs on the first visit to the page (the analog of the webview's load-time injection) and on the section's Refresh action.
 
-The section's mutations are the three fire-and-forget frames, each followed by a refresh so the lists re-render from the server rather than from a local guess:  behind "Trust it",  behind each network row's Remove, and  behind each device row's Revoke. "Trust it" renders and enters keyboard traversal only when fresh LAN state says the current untrusted network is addable. Its pending request reports success only after refreshed trusted-network state confirms the outcome; failed or unconfirmed refreshes explain how to retry. When a trust reply changes the rows, the keyboard stays on the same target (including Copy link) by identity. If its row disappears, focus returns to Refresh. A failed refresh removes all trust mutation targets. Per-row buttons carry their record key in the action id (`action.remove_trusted_network:<id>`, `action.revoke_trusted_device:<hex>`) so they still route through the single `run_action` entry point. Because the section renders server replies rather than config keys it is built in the window, not listed in `page_controls`, and it is rendered above the page's config controls so the lists stay above the fold.
+The section's mutations are the three fire-and-forget frames, each followed by a refresh so the lists re-render from the server rather than from a local guess:  behind "Trust it",  behind each network row's Remove, and  behind each device row's Revoke. "Trust it" renders and enters keyboard traversal only when fresh LAN state says the current untrusted network is addable. Its pending request reports success only after refreshed trusted-network state confirms the outcome; failed or unconfirmed refreshes explain how to retry. When a trust reply changes the rows, the keyboard stays on the same target (including Copy link); if its row disappears, focus returns to Refresh. A failed refresh removes all trust mutation targets. Per-row buttons carry their record key in the action id (`action.remove_trusted_network:<id>`, `action.revoke_trusted_device:<hex>`) so they still route through the single `run_action` entry point. Because the section renders server replies rather than config keys it is built in the window, not listed in `page_controls`, and it is rendered above the page's config controls so the lists stay above the fold.
 
 ### Phone app download
 

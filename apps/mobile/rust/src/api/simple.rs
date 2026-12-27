@@ -46,7 +46,7 @@ pub enum FailureCode {
     Pin,
     InvalidText,
     InvalidSize,
-    /// Input may or may not have reached the session.
+    /// The computer answered that it could not confirm input.
     InputUncertain,
     Image,
     /// The host removed, disabled or denied this device's access. Only the
@@ -56,12 +56,16 @@ pub enum FailureCode {
     NotReady,
 }
 
+#[flutter_rust_bridge::frb]
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct Failure {
     pub code: FailureCode,
     pub message: String,
     pub fingerprint: Option<String>,
+    /// Input may have reached the session, regardless of what happened to the link.
+    #[frb(default = false)]
+    pub input_uncertain: bool,
 }
 
 /// Whether a failure means the link was lost and can be redialled.
@@ -184,7 +188,7 @@ impl From<ClientError> for Failure {
         let (code, message) = classify(&error);
         let fingerprint =
             if let ClientError::UnverifiedHost(value) = error { Some(value) } else { None };
-        Self { code, message: message.into_owned(), fingerprint }
+        Self { code, message: message.into_owned(), fingerprint, input_uncertain: false }
     }
 }
 
@@ -193,9 +197,6 @@ impl From<ClientError> for Failure {
 /// shared client can report is named, here and in the tables this calls:
 /// one added there has to be given both before this compiles, where a
 /// catch-all once made it a lost link worded for a developer.
-///
-/// Keep an explicit access shutdown distinct from a lost link even during
-/// input: the app must warn about delivery without offering an automatic dial.
 fn classify(error: &ClientError) -> (FailureCode, Cow<'static, str>) {
     const UNREADABLE: &str = "That computer sent something this app could not read.";
     let (code, words) = match error {
@@ -923,18 +924,20 @@ impl RemoteSession {
 
     #[flutter_rust_bridge::frb(ignore)]
     async fn input(&self, action: InputAction) -> Result<(), Failure> {
-        match self.request(async { self.observer.lock().await.input(action).await }).await {
-            Ok(InputOutcome::Written | InputOutcome::NoBytes) => Ok(()),
-            Ok(InputOutcome::Uncertain) => Err(failure(
+        let mut input_uncertain = false;
+        let result = self
+            .request(async { self.observer.lock().await.input(action, &mut input_uncertain).await })
+            .await;
+        let mut error = match result {
+            Ok(InputOutcome::Written | InputOutcome::NoBytes) => return Ok(()),
+            Ok(InputOutcome::Uncertain) => failure(
                 FailureCode::InputUncertain,
                 "Delivery is uncertain. Check the session before sending again.",
-            )),
-            Err(error) if link_lost(error.code) => Err(failure(
-                FailureCode::InputUncertain,
-                "Delivery is unconfirmed. Reconnect and check the session before sending again.",
-            )),
-            Err(error) => Err(error),
-        }
+            ),
+            Err(error) => error,
+        };
+        error.input_uncertain = input_uncertain;
+        Err(error)
     }
 
     /// `known_keys` are the images the UI already decoded for scene
@@ -1300,7 +1303,7 @@ fn image_key(definition: &TerminalImageDefinition) -> String {
 }
 
 fn failure(code: FailureCode, message: &str) -> Failure {
-    Failure { code, message: message.into(), fingerprint: None }
+    Failure { code, message: message.into(), fingerprint: None, input_uncertain: false }
 }
 
 fn parse_pin(value: &str) -> Result<[u8; 32], Failure> {
@@ -1492,7 +1495,7 @@ mod tests {
     const BLUE: Color = Color::Indexed(4);
 
     /// What the phone is handed for a screen of one red-on-blue cell.
-    fn shown(underline: Underline, style: u16) -> DisplayFrame {
+    fn one_cell(underline: Underline, style: u16) -> Frame {
         let cell = Cell {
             text: "x".into(),
             foreground: RED,
@@ -1501,7 +1504,7 @@ mod tests {
             underline,
             style: CellStyle(style),
         };
-        let frame = Frame {
+        Frame {
             columns: 1,
             rows: 1,
             lines: vec![vec![Run { count: 1, cell }]],
@@ -1511,8 +1514,100 @@ mod tests {
             history_offset: 0,
             available_history: 0,
             images: None,
+        }
+    }
+
+    fn shown(underline: Underline, style: u16) -> DisplayFrame {
+        display_frame(one_cell(underline, style), &ControlStatus::default())
+    }
+
+    // @lat: [[test#Test Harness#Mobile Session Observer]]
+    #[tokio::test]
+    async fn shutdown_keeps_its_reason_whether_it_interrupts_input_or_a_read() {
+        for (reason, code, sent) in [
+            (Refusal::NotReady, FailureCode::Closed, true),
+            (Refusal::Disabled, FailureCode::AccessDenied, true),
+            (Refusal::AccessRevoked, FailureCode::AccessDenied, false),
+        ] {
+            check_input_shutdown(reason, code, sent).await;
+        }
+    }
+
+    async fn check_input_shutdown(reason: Refusal, code: FailureCode, sent: bool) {
+        use scribe_remote_core::{
+            bootstrap::{PREAMBLE_LIMIT, SESSION_VERSION},
+            framing::{self, REQUEST_LIMIT, RESPONSE_LIMIT},
+            session::{Request, Response},
         };
-        display_frame(frame, &ControlStatus::default())
+        use tokio::io::AsyncReadExt;
+
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let host = async {
+            let attachment_id = "00000000-0000-0000-0000-000000000001".to_owned();
+            framing::write(
+                &mut peer,
+                &Response::Welcome {
+                    version: SESSION_VERSION,
+                    connection_id: "test".into(),
+                    control_available: true,
+                    layout: false,
+                    project: false,
+                },
+                PREAMBLE_LIMIT,
+            )
+            .await
+            .unwrap();
+            let attach: Request = framing::read(&mut peer, REQUEST_LIMIT).await.unwrap();
+            framing::write(
+                &mut peer,
+                &Response::Attached {
+                    request_id: attach.id(),
+                    attachment_id: attachment_id.clone(),
+                    session_id: "one".into(),
+                },
+                RESPONSE_LIMIT,
+            )
+            .await
+            .unwrap();
+            let read: Request = framing::read(&mut peer, REQUEST_LIMIT).await.unwrap();
+            framing::write(
+                &mut peer,
+                &Response::Frame {
+                    request_id: read.id(),
+                    attachment_id,
+                    frame: Box::new(one_cell(Underline::None, 0)),
+                    control: ControlStatus { shared: true, ..ControlStatus::default() },
+                },
+                RESPONSE_LIMIT,
+            )
+            .await
+            .unwrap();
+            let interrupted: Request = framing::read(&mut peer, REQUEST_LIMIT).await.unwrap();
+            assert_eq!(sent, matches!(interrupted, Request::Input { .. }));
+            framing::write(&mut peer, &Response::Shutdown { reason }, RESPONSE_LIMIT)
+                .await
+                .unwrap();
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0, "no further input crossed the link");
+        };
+        let phone = async {
+            let remote = RemoteSession::over(Observer::over(stream).await.unwrap());
+            remote.attach("one".into()).await.unwrap();
+            remote.frame(0, true, None, vec![]).await.unwrap();
+            let error = if sent {
+                remote.send_text("once".into(), true).await.unwrap_err()
+            } else {
+                // Poll the read first so the input must wait for the observer.
+                let (read, input) = tokio::join!(biased;
+                    remote.frame(0, true, None, vec![]),
+                    remote.send_text("once".into(), true),
+                );
+                assert_eq!(read.err().map(|error| error.code), Some(code));
+                input.unwrap_err()
+            };
+            assert_eq!(error.code, code);
+            assert_eq!(error.input_uncertain, sent);
+        };
+        tokio::join!(phone, host);
     }
 
     #[test]

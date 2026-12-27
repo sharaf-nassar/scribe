@@ -3,5 +3,8 @@ model = "gpt-5"
 [features] # experimental toggles
 web_search = true
 
+[projects."/home/\U0001F600"]
+trust_level = "trusted"
+
 [tui]
 notifications = true

@@ -135,6 +135,12 @@ impl LanChrome {
         self.withdrawn_approval.take()
     }
 
+    /// The connection that asked is gone, and every approval with it.
+    pub fn drop_approvals(&mut self) {
+        self.pending_approval = None;
+        self.withdrawn_approval = None;
+    }
+
     /// Whether a prompt is parked and not yet raised.
     #[must_use]
     pub fn approval_pending(&self) -> bool {

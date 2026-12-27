@@ -76,17 +76,20 @@ where
 }
 
 /// Store a preset token. The picker's tokens use underscores where the theme
-/// names use hyphens, and leaving `custom` drops the inline theme.
+/// names use hyphens, and leaving `custom` drops the inline theme. Choosing
+/// `custom` with no inline theme keeps the colors on screen.
 pub(super) fn apply_theme_preset_key(
     config: &mut scribe_common::config::ScribeConfig,
     value: &serde_json::Value,
 ) -> Result<(), String> {
     let preset = value.as_str().ok_or("theme preset must be a string")?;
-    // Convert preset name: "minimal_dark" -> "minimal-dark"
-    config.appearance.theme = preset.replace('_', "-");
     if preset != "custom" {
         config.theme = None;
+    } else if config.theme.is_none() {
+        config.theme = Some(seed_theme_config(config));
     }
+    // Convert preset name: "minimal_dark" -> "minimal-dark"
+    config.appearance.theme = preset.replace('_', "-");
     Ok(())
 }
 
@@ -331,8 +334,12 @@ fn apply_theme_color_key(
 ) -> Result<(), String> {
     let color = canonical_color_value(key, value)?;
 
-    let mut theme =
-        config.theme.clone().unwrap_or_else(|| seed_theme_config(&config.appearance.theme));
+    // An inline theme left over from an earlier choice is not the one in force.
+    let mut theme = config
+        .theme
+        .clone()
+        .filter(|_| config.appearance.theme == "custom")
+        .unwrap_or_else(|| seed_theme_config(config));
     let tc = &mut theme;
 
     match key {
@@ -376,11 +383,13 @@ fn apply_theme_color_key(
     Ok(())
 }
 
-/// Build a `ThemeConfig` seeded from the named preset, converted to hex strings.
-fn seed_theme_config(preset_name: &str) -> scribe_common::config::ThemeConfig {
-    use scribe_common::theme::{minimal_dark, resolve_preset, rgba_to_hex};
+/// Build a `ThemeConfig` from the theme in force, converted to hex strings.
+fn seed_theme_config(
+    config: &scribe_common::config::ScribeConfig,
+) -> scribe_common::config::ThemeConfig {
+    use scribe_common::theme::rgba_to_hex;
 
-    let theme = resolve_preset(preset_name).unwrap_or_else(minimal_dark);
+    let theme = scribe_common::config::resolve_theme(config);
 
     let colors = theme.ansi_colors.iter().map(|c| rgba_to_hex(*c)).collect();
 
@@ -565,6 +574,30 @@ mod tests {
 
         assert_eq!(config.appearance.theme, "custom");
         assert_eq!(config.theme.expect("inline theme").foreground, "#abcdef");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Custom theme seeding]]
+    #[test]
+    fn a_custom_theme_starts_from_the_theme_in_force() {
+        let dracula = scribe_common::theme::resolve_preset("dracula").expect("preset");
+        let background = scribe_common::theme::rgba_to_hex(dracula.background);
+        let mut config = scribe_common::config::ScribeConfig::default();
+        let mut set = |key: &str, value: &str| {
+            apply_config_key(&mut config, key, &serde_json::json!(value)).expect("theme edit");
+            config.theme.clone()
+        };
+
+        set("theme.preset", "dracula");
+        let chosen = set("theme.preset", "custom").expect("custom seeds an inline theme");
+        assert_eq!(chosen.background, background, "choosing custom keeps the colors on screen");
+
+        // A `[theme]` table left behind by a hand edit is not the one in force.
+        set("theme.background", "#010203");
+        config.appearance.theme = "dracula".to_owned();
+        apply_config_key(&mut config, "theme.cursor", &serde_json::json!("#123456"))
+            .expect("theme color should apply");
+        let edited = config.theme.expect("inline theme");
+        assert_eq!((edited.background, edited.cursor.as_str()), (background, "#123456"));
     }
 
     // @lat: [[test#GPUI Settings Window#Prompt bar color overrides#Reset omits optional TOML keys]]

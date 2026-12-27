@@ -5,6 +5,7 @@
 
 use super::*;
 use std::net::Ipv4Addr;
+use std::time::Duration;
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 /// An address of the documentation range, which no machine has: binding it
@@ -35,6 +36,20 @@ impl Rig {
         let lookup = lookup.map(<[IpAddr]>::to_vec).map_err(str::to_owned);
         let target = TailnetTarget { port, lookup };
         control.bind_tailnet(&mut self.state, target, &mut self.runtime, sup).await
+    }
+
+    // A child forked by another test can hold the old listener until exec.
+    async fn bind_when_free(&mut self, port: u16, addrs: &[IpAddr]) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut outcome = self.tailnet(port, Ok(addrs)).await;
+            while outcome == Reconcile::Retry(RetryCause::Bind) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                outcome = self.tailnet(port, Ok(addrs)).await;
+            }
+            assert_eq!(outcome, Reconcile::Converged);
+        })
+        .await
+        .expect("the listener never bound the free port");
     }
 
     async fn lan(&mut self, port: u16, trusted: bool, addrs: &[IpAddr]) -> Reconcile {
@@ -126,7 +141,7 @@ async fn a_listener_binds_once_the_port_is_free_and_is_then_left_alone() {
     assert!(!rig.accepting());
 
     drop(holder);
-    assert_eq!(rig.tailnet(port, Ok(&[LOOPBACK])).await, Reconcile::Converged);
+    rig.bind_when_free(port, &[LOOPBACK]).await;
     assert!(rig.accepting());
     assert_eq!(rig.state.waiting_on, None);
     let first = rig.accept_task();
@@ -152,7 +167,7 @@ async fn a_listener_short_of_one_address_is_rebound_only_by_a_reload() {
     let mut rig = Rig::new(Transport::Tailnet, with_identity());
     let port = free_port();
     let both = [LOOPBACK, NOT_OURS];
-    assert_eq!(rig.tailnet(port, Ok(&both)).await, Reconcile::Converged);
+    rig.bind_when_free(port, &both).await;
     let running = rig.state.running.as_ref().unwrap();
     assert_eq!((running.addrs.as_slice(), running.wanted.as_slice()), (&both[..1], &both[..]));
     let first = rig.accept_task();
@@ -163,7 +178,7 @@ async fn a_listener_short_of_one_address_is_rebound_only_by_a_reload() {
     assert_eq!(rig.accept_task().id(), first.id(), "a timed pass rebound a listener that was up");
 
     rig.state.forget_failed_binds();
-    assert_eq!(rig.tailnet(port, Ok(&both)).await, Reconcile::Converged);
+    rig.bind_when_free(port, &both).await;
     assert_ne!(rig.accept_task().id(), first.id(), "a reload binds the whole set again");
 }
 

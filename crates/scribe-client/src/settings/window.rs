@@ -403,7 +403,10 @@ pub struct SettingsWindow {
     input_selection: NativeInputSelection,
     /// Keyboard traversal is deliberately window-local: Settings claims only
     /// keys while its own window is focused, never terminal-window shortcuts.
-    focus_index: usize,
+    ///
+    /// The target itself rather than its place in the list, which shifts under
+    /// it whenever rows come and go. `None` rests on the first entry.
+    focused: Option<SettingsFocusTarget>,
     keyboard_navigation: bool,
     /// Resize edge the pointer currently sits over, tracked only so a change of
     /// edge forces the repaint that lets the cursor overlay swap glyphs.
@@ -662,7 +665,12 @@ fn focus_targets_match(a: &SettingsFocusTarget, b: &SettingsFocusTarget) -> bool
             SettingsFocusTarget::PromptBarColorReset(b),
         )
         | (SettingsFocusTarget::Action(a), SettingsFocusTarget::Action(b))
-        | (SettingsFocusTarget::ReleaseSource(a), SettingsFocusTarget::ReleaseSource(b)) => a == b,
+        | (SettingsFocusTarget::ReleaseSource(a), SettingsFocusTarget::ReleaseSource(b))
+        // A path is listed once, and other roots can move it to another row.
+        | (
+            SettingsFocusTarget::WorkspaceRootRemove { root: a, .. },
+            SettingsFocusTarget::WorkspaceRootRemove { root: b, .. },
+        ) => a == b,
         (SettingsFocusTarget::ReleaseNewer, SettingsFocusTarget::ReleaseNewer)
         | (SettingsFocusTarget::ReleaseOlder, SettingsFocusTarget::ReleaseOlder)
         | (SettingsFocusTarget::ReleaseRefresh, SettingsFocusTarget::ReleaseRefresh)
@@ -675,10 +683,6 @@ fn focus_targets_match(a: &SettingsFocusTarget, b: &SettingsFocusTarget) -> bool
             SettingsFocusTarget::ReleaseLink { index: b, target: b_target },
         ) => a == b && a_target == b_target,
         (SettingsFocusTarget::SmartAction(a), SettingsFocusTarget::SmartAction(b)) => a == b,
-        (
-            SettingsFocusTarget::WorkspaceRootRemove { index: a, root: a_root },
-            SettingsFocusTarget::WorkspaceRootRemove { index: b, root: b_root },
-        ) => a == b && a_root == b_root,
         _ => false,
     }
 }
@@ -786,30 +790,6 @@ fn workspace_root_focus_index(
                     .position(|target| matches!(target, SettingsFocusTarget::WorkspaceRootInput))
             })?
         })
-}
-
-/// Where focus goes once the roots were read again: the same target, with a
-/// Remove followed by path. Unlike [`workspace_root_focus_index`], a vanished
-/// root never hands focus to the Remove that took its place.
-fn workspace_focus_index_after_reload(
-    targets: &[SettingsFocusTarget],
-    focused: &SettingsFocusTarget,
-) -> usize {
-    targets
-        .iter()
-        .position(|target| match (target, focused) {
-            (
-                SettingsFocusTarget::WorkspaceRootRemove { root: a, .. },
-                SettingsFocusTarget::WorkspaceRootRemove { root: b, .. },
-            ) => a == b,
-            _ => focus_targets_match(target, focused),
-        })
-        .or_else(|| {
-            targets
-                .iter()
-                .position(|target| matches!(target, SettingsFocusTarget::WorkspaceRootInput))
-        })
-        .unwrap_or(0)
 }
 
 fn release_inline_input(
@@ -1088,7 +1068,7 @@ impl SettingsWindow {
             capture_error: None,
             active_input: None,
             input_selection: NativeInputSelection::Caret,
-            focus_index: 0,
+            focused: None,
             keyboard_navigation: false,
             resize_edge: None,
             should_move: false,
@@ -1267,11 +1247,9 @@ impl SettingsWindow {
 
     /// Adopt a fresh read of the file. An indexed editor or menu cannot stay open
     /// over a different rule, even one with the same regex or action parameter.
-    /// Keyboard focus is an index too, so on the Workspaces page it is resolved
-    /// again: changed roots must not leave it on another root's Remove.
+    /// An open field the user has not changed follows the file; a draft stays, and
+    /// Escape then returns to what the file says now.
     fn adopt_config(&mut self, config: ScribeConfig, saved_smart_selection: Option<&Value>) {
-        let focused =
-            (self.page == SettingsPage::Workspaces).then(|| self.focused_target()).flatten();
         let rule_changed = |key: &str| {
             rule_index_for_control(key).is_some_and(|index| {
                 self.config.terminal.smart_selection.rules.get(index)
@@ -1292,7 +1270,7 @@ impl SettingsWindow {
             if stale_menu {
                 self.clear_choice_menu_state();
             }
-            self.focus_index = 0;
+            self.focused = None;
             self.status = Some(
                 "Smart Selection rule changed on disk. Reopen the rule to edit it; your pending \
                  edit was not saved."
@@ -1309,8 +1287,12 @@ impl SettingsWindow {
         .unwrap_or(0);
         self.theme_presets = build_theme_preset_cache();
         self.config_copy = ConfigCopy::File;
-        if let Some(focused) = focused {
-            self.focus_index = workspace_focus_index_after_reload(&self.focus_targets(), &focused);
+        if let Some(control) = self.edit_control.clone() {
+            let stored = self.inline_edit_value(&control);
+            if self.edit.text() == self.edit_original {
+                self.edit.replace(&stored);
+            }
+            self.edit_original = stored;
         }
     }
 
@@ -1442,20 +1424,41 @@ impl SettingsWindow {
         }
         let mut smart_selection = self.config.terminal.smart_selection.clone();
         let before = smart_selection.clone();
-        self.smart_rule_index =
-            apply_smart_action(&mut smart_selection, self.smart_rule_index, action);
+        let selected = apply_smart_action(&mut smart_selection, self.smart_rule_index, action);
         if smart_selection == before {
             cx.notify();
             return;
         }
         match serde_json::to_value(smart_selection) {
             Ok(value) => {
-                self.commit("terminal.smart_selection", value, cx);
+                if self.commit("terminal.smart_selection", value, cx) {
+                    self.smart_rule_index = selected;
+                    self.follow_moved_action(action);
+                }
             }
             Err(error) => {
                 self.status = Some(format!("Smart Selection was not saved — {error}"));
                 cx.notify();
             }
+        }
+    }
+
+    /// Focus follows a moved action as it follows a moved rule, so Enter again
+    /// moves the same action on instead of moving its neighbour back.
+    fn follow_moved_action(&mut self, action: SmartActionTarget) {
+        let moved = match action {
+            SmartActionTarget::MoveActionUp(index) => {
+                SmartActionTarget::MoveActionUp(index.saturating_sub(1))
+            }
+            SmartActionTarget::MoveActionDown(index) => {
+                SmartActionTarget::MoveActionDown(index + 1)
+            }
+            _ => return,
+        };
+        if let Some(SettingsFocusTarget::SmartAction(focused)) = &mut self.focused
+            && *focused == action
+        {
+            *focused = moved;
         }
     }
 
@@ -1563,7 +1566,8 @@ impl SettingsWindow {
     }
 
     /// Put `page` on screen with nothing of the previous page's transient UI
-    /// left over it.
+    /// left over it. Keyboard focus rests on the page's own entry, so Enter can
+    /// never act on a control the user has not reached.
     ///
     /// This is the one list of what a page change clears, shared by every way
     /// a page can change: a click or key in the contents list
@@ -1575,6 +1579,7 @@ impl SettingsWindow {
     /// Remote page's trust refresh.
     fn show_page(&mut self, page: SettingsPage) {
         self.page = page;
+        self.focused = Some(SettingsFocusTarget::Page(page));
         // The status line is cleared with the page, unless it is the pending
         // line of a server action still running: that result is on its way,
         // and clearing the line that announces it would make it appear out of
@@ -1610,10 +1615,6 @@ impl SettingsWindow {
             }
         }
         self.show_page(page);
-        if self.keyboard_navigation {
-            self.focus_index =
-                settings_nav_pages().iter().position(|candidate| *candidate == page).unwrap_or(0);
-        }
         // Opening the Remote page pulls the LAN trust surface in the same way the
         // old webview's `inject_lan_state` did on load, so the lists are populated
         // before the user reaches for Remove/Revoke. Only the first visit auto-
@@ -1827,7 +1828,32 @@ impl SettingsWindow {
 
     fn focused_target(&self) -> Option<SettingsFocusTarget> {
         let targets = self.focus_targets();
-        targets.get(self.focus_index % targets.len().max(1)).cloned()
+        targets.get(self.focus_position(&targets)).cloned()
+    }
+
+    /// Where the focused target sits in `targets` now. One that has left the
+    /// page hands over to a control that is safe to activate, never to whatever
+    /// moved into its place.
+    fn focus_position(&self, targets: &[SettingsFocusTarget]) -> usize {
+        let Some(focused) = &self.focused else { return 0 };
+        let stand_in = match focused {
+            SettingsFocusTarget::WorkspaceRootRemove { .. } => {
+                SettingsFocusTarget::WorkspaceRootInput
+            }
+            SettingsFocusTarget::Action(_) => {
+                SettingsFocusTarget::Action(REFRESH_TRUST_ACTION.to_owned())
+            }
+            SettingsFocusTarget::SmartAction(_) => SettingsFocusTarget::SmartAction(
+                SmartActionTarget::SelectRule(self.smart_rule_index),
+            ),
+            _ => SettingsFocusTarget::Page(self.page),
+        };
+        [focused, &stand_in, &SettingsFocusTarget::Page(self.page)]
+            .into_iter()
+            .find_map(|wanted| {
+                targets.iter().position(|target| focus_targets_match(target, wanted))
+            })
+            .unwrap_or(0)
     }
 
     fn target_is_focused(&self, target: &SettingsFocusTarget) -> bool {
@@ -1838,22 +1864,18 @@ impl SettingsWindow {
     /// Pointer use hides keyboard-only focus styling and records the exact
     /// clicked target so the next Tab/arrow move resumes from a truthful place.
     fn begin_pointer_interaction(&mut self, target: &SettingsFocusTarget) {
-        self.focus_index = self
-            .focus_targets()
-            .iter()
-            .position(|candidate| focus_targets_match(candidate, target))
-            .unwrap_or(0);
+        self.focused = Some(target.clone());
         self.keyboard_navigation = false;
     }
 
     /// A pointer press outside a registered focus target must still clear any
-    /// stale keyboard seam. Registered click handlers replace this index with
-    /// their precise target before applying an action.
+    /// stale keyboard seam. Registered click handlers then record their precise
+    /// target before applying an action.
     fn clear_keyboard_navigation(&mut self, cx: &mut Context<Self>) {
         self.flush_theme_preset(cx);
         let had_visible_focus = self.keyboard_navigation;
         self.keyboard_navigation = false;
-        self.focus_index = 0;
+        self.focused = None;
         // A press anywhere ends a recording: the row that was listening is not
         // where the user is looking any more. The keybinding row's own click
         // handler runs on release, so it still starts its own recording.
@@ -1868,13 +1890,12 @@ impl SettingsWindow {
         if !self.save_stepper_edit_on_blur(cx) {
             return;
         }
-        let count = self.focus_targets().len();
+        let targets = self.focus_targets();
+        let count = targets.len();
         if count > 0 {
-            self.focus_index = if direction.is_negative() {
-                (self.focus_index + count - 1) % count
-            } else {
-                (self.focus_index + 1) % count
-            };
+            let step = if direction.is_negative() { count - 1 } else { 1 };
+            let next = (self.focus_position(&targets) + step) % count;
+            self.focused = targets.into_iter().nth(next);
             self.keyboard_navigation = true;
             self.sync_focus_handle(window, cx);
             cx.notify();
@@ -1930,14 +1951,7 @@ impl SettingsWindow {
     /// Open the shared inline editor on a color, free-text, or numeric control,
     /// seeding it with the saved value that Escape later restores.
     fn begin_inline_edit(&mut self, control: &Control) {
-        let target = SettingsFocusTarget::Control(control.clone());
-        if let Some(index) = self
-            .focus_targets()
-            .iter()
-            .position(|candidate| focus_targets_match(candidate, &target))
-        {
-            self.focus_index = index;
-        }
+        self.focused = Some(SettingsFocusTarget::Control(control.clone()));
         if self.edit_key() != Some(control.key.as_str()) {
             let value = self.inline_edit_value(control);
             self.edit.replace(&value);
@@ -2069,8 +2083,9 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         let targets = self.focus_targets();
-        self.focus_index = workspace_root_focus_index(&targets, intended)
-            .unwrap_or_else(|| self.focus_index.min(targets.len().saturating_sub(1)));
+        if let Some(index) = workspace_root_focus_index(&targets, intended) {
+            self.focused = targets.into_iter().nth(index);
+        }
         self.sync_focus_handle(window, cx);
     }
 
@@ -2080,6 +2095,9 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Pinned, so a row that comes back does not retake focus from the
+        // stand-in the user just activated.
+        self.focused = Some(target.clone());
         match target {
             SettingsFocusTarget::Page(page) => self.select_page(page, window, cx),
             SettingsFocusTarget::PromptBarColorReset(key) => {
@@ -2541,6 +2559,8 @@ impl SettingsWindow {
         {
             self.flush_theme_preset(cx);
             window.focus(&self.search_handle, cx);
+            // The ring goes away, so what it marked must not stay armed.
+            self.focused = Some(SettingsFocusTarget::Page(self.page));
             self.keyboard_navigation = false;
             cx.notify();
             cx.stop_propagation();
@@ -2692,6 +2712,12 @@ impl SettingsWindow {
         let Some(control) = self.edit_control.clone() else {
             return false;
         };
+        // Nothing was edited: writing the text back would pin an inherited
+        // value, or undo another writer's change made while the field was open.
+        if self.edit.text() == self.edit_original {
+            self.input_selection = NativeInputSelection::Caret;
+            return true;
+        }
         let key = control.key.clone();
         let value = match &control.kind {
             ControlKind::Stepper { min, max, decimals, .. } => {
@@ -2965,7 +2991,7 @@ impl SettingsWindow {
         if matches!(self.releases, ReleasePanelState::Loading) {
             return;
         }
-        self.releases = ReleasePanelState::Loading;
+        let shown = self.begin_release_load();
         cx.notify();
         Self::spawn_server_work(
             cx,
@@ -2974,22 +3000,33 @@ impl SettingsWindow {
                     SERVER_ACTION_TIMEOUT,
                 ))
             },
-            |settings, state, ctx| {
+            move |settings, state, ctx| {
                 let state = state.unwrap_or_else(|| {
                     ReleasePanelState::Failed(
                         "release worker stopped before returning a result".to_owned(),
                     )
                 });
-                settings.finish_release_load(state, ctx);
+                settings.finish_release_load(state, shown, ctx);
             },
         );
     }
 
-    fn finish_release_load(&mut self, state: ReleasePanelState, cx: &mut Context<Self>) {
-        let selected_version =
+    /// Clear the list for a load, returning the version it was showing.
+    fn begin_release_load(&mut self) -> Option<String> {
+        let shown =
             self.releases.selected(self.release_index).map(|item| item.release.version.clone());
+        self.releases = ReleasePanelState::Loading;
+        shown
+    }
+
+    fn finish_release_load(
+        &mut self,
+        state: ReleasePanelState,
+        shown: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.releases = state;
-        self.release_index = selected_version
+        self.release_index = shown
             .and_then(|version| match &self.releases {
                 ReleasePanelState::Ready { releases, .. } => {
                     releases.iter().position(|item| item.release.version == version)
@@ -3182,6 +3219,19 @@ impl SettingsWindow {
         true
     }
 
+    /// Write what the window still holds before it closes. Closing draws no
+    /// further frame, so neither the preset's timer nor the field's blur fires.
+    fn save_before_close(&mut self, cx: &mut Context<Self>) {
+        self.flush_theme_preset(cx);
+        self.save_stepper_edit_on_blur(cx);
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_before_close(cx);
+        save_settings_geometry(window);
+        window.remove_window();
+    }
+
     fn discard_theme_preset(&mut self, cx: &mut Context<Self>) -> bool {
         self.theme_preset_task = None;
         let discarded = take_pending_theme_preset(
@@ -3239,19 +3289,9 @@ impl SettingsWindow {
         }
     }
 
-    /// Preserve the focused action across a worker reply. If its row disappeared,
-    /// Refresh is safe to activate. A failed read removes every stale mutation row.
+    /// Show what a worker read. A failed read removes every stale mutation row.
     fn apply_trust(&mut self, fetched: Option<TrustState>) -> bool {
-        let focused = (self.page == SettingsPage::Remote).then(|| self.focused_target()).flatten();
         self.trust = fetched.unwrap_or_default();
-        if let Some(focused) = focused {
-            let targets = self.focus_targets();
-            let index =
-                |intended| targets.iter().position(|target| focus_targets_match(target, &intended));
-            self.focus_index = index(focused)
-                .or_else(|| index(SettingsFocusTarget::Action(REFRESH_TRUST_ACTION.to_owned())))
-                .unwrap_or(0);
-        }
         self.trust.loaded
     }
 
@@ -3360,13 +3400,6 @@ impl SettingsWindow {
             return;
         }
         let edit_was_active = self.clear_inline_edit();
-        self.focus_index = self
-            .focus_targets()
-            .iter()
-            .position(|target| {
-                matches!(target, SettingsFocusTarget::Control(control) if control.key == key)
-            })
-            .unwrap_or(self.focus_index);
         if edit_was_focused || edit_was_active {
             window.focus(&self.focus_handle, cx);
         }
@@ -3564,8 +3597,7 @@ impl Render for SettingsWindow {
             .aria_label("Scribe settings")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &CloseWindow, action_window, ctx| {
-                this.flush_theme_preset(ctx);
-                close_settings_window(action_window);
+                this.close(action_window, ctx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, key_window, ctx| {
                 this.on_key_down(event, key_window, ctx);
@@ -8751,12 +8783,12 @@ fn settings_window_control(
                 ctx.stop_propagation();
             }),
         )
-        .on_click(cx.listener(move |_, _, window, _| match kind {
+        .on_click(cx.listener(move |this, _, window, ctx| match kind {
             SettingsWindowControl::Minimize => window.minimize_window(),
             SettingsWindowControl::Maximize => window.zoom_window(),
-            SettingsWindowControl::Close => close_settings_window(window),
+            SettingsWindowControl::Close => this.close(window, ctx),
         }))
-        .on_key_down(cx.listener(move |_, event: &KeyDownEvent, window, ctx| {
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, ctx| {
             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                 // Activation belongs to this button, but settings-wide keys
                 // (Ctrl+K, Escape, and navigation) must continue along the
@@ -8765,7 +8797,7 @@ fn settings_window_control(
                 match kind {
                     SettingsWindowControl::Minimize => window.minimize_window(),
                     SettingsWindowControl::Maximize => window.zoom_window(),
-                    SettingsWindowControl::Close => close_settings_window(window),
+                    SettingsWindowControl::Close => this.close(window, ctx),
                 }
             }
         }))
@@ -9121,13 +9153,12 @@ fn open_settings_window_at(
             // A close the window manager asks for (Alt+F4, a taskbar close)
             // never reaches the in-window close control, so it does that
             // control's work here: a preset step still waiting on its debounce
-            // is written (its timer dies with the window), and the geometry is
-            // saved.
+            // and an open exact entry are written, and the geometry is saved.
             let closing = view.downgrade();
             window.on_window_should_close(cx, move |closing_window, closing_cx| {
                 closing
                     .update(closing_cx, |settings, settings_cx| {
-                        settings.flush_theme_preset(settings_cx);
+                        settings.save_before_close(settings_cx);
                     })
                     .ok();
                 save_settings_geometry(closing_window);
@@ -9218,16 +9249,10 @@ fn save_settings_geometry(window: &Window) {
     });
 }
 
-/// Close the settings window, saving its geometry first.
-fn close_settings_window(window: &mut Window) {
-    save_settings_geometry(window);
-    window.remove_window();
-}
-
 /// Quit the standalone settings process on its `Quit` action (Cmd+Q, or the
 /// macOS menu item), leaving the window the way every other close does: a
-/// preset step still waiting on its debounce is written and the geometry is
-/// saved. The bare `cx.quit()` this replaces did neither.
+/// preset step still waiting on its debounce and an open exact entry are written
+/// and the geometry is saved. The bare `cx.quit()` this replaces did neither.
 ///
 /// GPUI takes the active window out of its table while it dispatches an action
 /// through it, so the window cannot be reached from inside the handler; the
@@ -9237,7 +9262,7 @@ pub fn quit_settings_process(window: Option<WindowHandle<SettingsWindow>>, cx: &
         if let Some(handle) = window {
             handle
                 .update(cx, |settings, settings_window, settings_cx| {
-                    settings.flush_theme_preset(settings_cx);
+                    settings.save_before_close(settings_cx);
                     save_settings_geometry(settings_window);
                 })
                 .ok();
@@ -9309,7 +9334,7 @@ fn apply_singleton_request(
         SettingsSingletonRequest::Quit => {
             handle
                 .update(app, |settings, window, cx| {
-                    settings.flush_theme_preset(cx);
+                    settings.save_before_close(cx);
                     save_settings_geometry(window);
                 })
                 .ok();
@@ -9394,10 +9419,13 @@ mod tests {
     };
     use gpui::{Bounds, Keystroke, Modifiers, point, size};
     use scribe_common::config::{KeyComboList, ScribeConfig, ThemeConfig};
+    use scribe_common::protocol::Release;
     use scribe_common::settings_window::SettingsWindowAnchor;
     use serde_json::json;
 
     use crate::settings::model::{SettingsPage, page_controls};
+    use crate::settings::release_notes::ReleasePanelItem;
+    use crate::settings::smart_selection_editor::SmartActionTarget;
 
     fn keystroke(modifiers: Modifiers, key: &str) -> Keystroke {
         Keystroke { modifiers, key: key.to_owned(), key_char: None }
@@ -9544,6 +9572,262 @@ mod tests {
                 // Nor may an added root push a Remove under a control below the list.
                 settings.adopt_config(roots(&["/b", "/c", "/d"]), None);
                 assert!(settings.target_is_focused(&SettingsFocusTarget::WorkspaceRootInput));
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Search leaves no hidden keyboard target]]
+    #[gpui::test]
+    fn search_leaves_no_hidden_target_on_a_workspace_root(cx: &mut gpui::TestAppContext) {
+        let key = |modifiers, name: &str| gpui::KeyDownEvent {
+            keystroke: keystroke(modifiers, name),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        settings_window(cx)
+            .update(cx, |settings, window, window_cx| {
+                settings.config = ScribeConfig::default();
+                settings.config.workspaces.roots = vec!["/a".to_owned()];
+                // The first control of any page follows the page entries.
+                for _ in settings_nav_pages() {
+                    settings.move_focus(1, window, window_cx);
+                }
+                settings.search_query = "workspace root".to_owned();
+                settings.align_page_to_search(window_cx);
+                assert_eq!(settings.page, SettingsPage::Workspaces);
+                settings.search_query.clear();
+                assert!(matches!(
+                    settings.focused_target(),
+                    Some(SettingsFocusTarget::Page(SettingsPage::Workspaces))
+                ));
+
+                // A search that stays on the page hides the focus ring too.
+                settings.begin_pointer_interaction(&SettingsFocusTarget::WorkspaceRootRemove {
+                    index: 0,
+                    root: "/a".to_owned(),
+                });
+                settings.on_key_down(&key(Modifiers::control(), "k"), window, window_cx);
+                settings.on_key_down(&key(Modifiers::default(), "escape"), window, window_cx);
+                assert!(matches!(settings.focused_target(), Some(SettingsFocusTarget::Page(_))));
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Focus stays on its control when rows change]]
+    #[gpui::test]
+    fn focus_stays_on_its_control_when_smart_selection_rows_change(cx: &mut gpui::TestAppContext) {
+        settings_window(cx)
+            .update(cx, |settings, _window, _window_cx| {
+                let smart = |action| SettingsFocusTarget::SmartAction(action);
+                settings.page = SettingsPage::Terminal;
+                settings.config = ScribeConfig::default();
+                settings.smart_rule_index = 1;
+                settings.begin_pointer_interaction(&smart(SmartActionTarget::RemoveRule));
+                settings.keyboard_navigation = true;
+                let mut fewer = settings.config.clone();
+                fewer.terminal.smart_selection.rules.remove(1);
+                settings.adopt_config(fewer, None);
+                assert!(settings.target_is_focused(&smart(SmartActionTarget::RemoveRule)));
+
+                // At the top "Move up" is gone, and its rule's own row takes over.
+                settings.begin_pointer_interaction(&smart(SmartActionTarget::MoveRuleUp));
+                settings.keyboard_navigation = true;
+                settings.smart_rule_index = 0;
+                assert!(settings.target_is_focused(&smart(SmartActionTarget::SelectRule(0))));
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#A refused rule action keeps the selected rule]]
+    #[gpui::test]
+    fn a_refused_rule_action_keeps_the_selected_rule(cx: &mut gpui::TestAppContext) {
+        settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                settings.config = crate::config::fail_closed_config();
+                settings.config_copy = super::ConfigCopy::Fallback;
+                settings.run_smart_action(SmartActionTarget::MoveRuleDown, window_cx);
+                assert_eq!(settings.smart_rule_index, 0);
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#An open field follows the file until it is edited]]
+    #[gpui::test]
+    fn an_open_field_follows_the_file_until_it_is_edited(cx: &mut gpui::TestAppContext) {
+        settings_window(cx)
+            .update(cx, |settings, _window, _window_cx| {
+                let font = |family: &str| {
+                    let mut config = ScribeConfig::default();
+                    family.clone_into(&mut config.appearance.font);
+                    config
+                };
+                settings.config = font("Old Mono");
+                let field = page_controls(SettingsPage::Appearance)
+                    .into_iter()
+                    .find(|control| control.key == "appearance.font_family")
+                    .expect("font family row");
+                settings.begin_inline_edit(&field);
+                settings.adopt_config(font("Disk Mono"), None);
+                assert_eq!(settings.edit.text(), "Disk Mono");
+
+                settings.edit.replace("Typed Mo");
+                settings.adopt_config(font("Newer Mono"), None);
+                assert_eq!(settings.edit.text(), "Typed Mo", "a draft is never replaced");
+                assert_eq!(settings.edit_original, "Newer Mono", "Escape returns to the file");
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Refreshing keeps the release on screen]]
+    #[gpui::test]
+    fn refreshing_stale_releases_keeps_the_release_on_screen(cx: &mut gpui::TestAppContext) {
+        settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                let listed = |versions: &[&str]| super::ReleasePanelState::Ready {
+                    releases: versions
+                        .iter()
+                        .map(|&version| {
+                            ReleasePanelItem::from(Release {
+                                version: version.to_owned(),
+                                name: None,
+                                published_at: String::new(),
+                                body_html: String::new(),
+                                prerelease: false,
+                                html_url: String::new(),
+                            })
+                        })
+                        .collect(),
+                    stale_reason: Some("offline".to_owned()),
+                };
+                settings.releases = listed(&["3.0.0", "2.0.0", "1.0.0"]);
+                settings.release_index = 2;
+                let shown = settings.begin_release_load();
+                let fresh = listed(&["4.0.0", "3.0.0", "2.0.0", "1.0.0"]);
+                settings.finish_release_load(fresh, shown, window_cx);
+                assert_eq!(settings.release_index, 3);
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Closing the window saves a typed number]]
+    #[gpui::test]
+    fn closing_the_window_saves_a_typed_number(cx: &mut gpui::TestAppContext) {
+        settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                // The fallback refuses the write, so reaching the refusal is the
+                // proof that closing tried to save.
+                settings.config_copy = super::ConfigCopy::Fallback;
+                settings.status = None;
+                let size = page_controls(SettingsPage::Appearance)
+                    .into_iter()
+                    .find(|control| control.key == "appearance.font_size")
+                    .expect("font size row");
+                settings.begin_inline_edit(&size);
+                settings.edit.set_text("23");
+                settings.save_before_close(window_cx);
+                assert!(settings.status.is_some(), "the typed number was dropped");
+            })
+            .expect("settings window");
+    }
+
+    /// Run `test`, an ignored test below that commits edits, in a child process
+    /// whose config directory is a fresh temporary one.
+    fn run_on_own_config(test: &str) {
+        let home = std::env::temp_dir()
+            .join(format!("scribe-settings-{}", scribe_common::ids::SessionId::new()));
+        std::fs::create_dir(&home).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", &format!("settings::window::tests::{test}")])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        assert!(status.success(), "{test} failed");
+    }
+
+    /// Refuse to write a config that is not a temporary one.
+    fn own_config(config: &ScribeConfig) {
+        let dir = scribe_common::app::current_config_dir().unwrap();
+        assert!(dir.starts_with(std::env::temp_dir()), "not a temporary config: {dir:?}");
+        scribe_common::config::save_config(config).unwrap();
+    }
+
+    // @lat: [[test#GPUI Settings Window#Closing writes back nothing untouched]]
+    #[test]
+    fn closing_the_window_writes_back_nothing_untouched() {
+        run_on_own_config("close_with_untouched_fields_open");
+    }
+
+    #[gpui::test]
+    #[ignore = "spawned by closing_the_window_writes_back_nothing_untouched"]
+    fn close_with_untouched_fields_open(cx: &mut gpui::TestAppContext) {
+        let mut config = ScribeConfig::default();
+        config.appearance.font_size = 14.0;
+        own_config(&config);
+        let stepper = |page, key: &str| {
+            page_controls(page).into_iter().find(|control| control.key == key).unwrap()
+        };
+        settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                // Opened on the size it inherits from the terminal font.
+                settings
+                    .begin_inline_edit(&stepper(SettingsPage::Ai, "terminal.prompt_bar_font_size"));
+                settings.save_before_close(window_cx);
+                // Another writer changes the size while its field is open.
+                settings
+                    .begin_inline_edit(&stepper(SettingsPage::Appearance, "appearance.font_size"));
+                let mut newer = scribe_common::config::load_config().unwrap();
+                newer.appearance.font_size = 18.0;
+                own_config(&newer);
+                settings.save_before_close(window_cx);
+            })
+            .expect("settings window");
+        let saved = scribe_common::config::load_config().unwrap();
+        assert_eq!(saved.terminal.prompt_bar.font_size, None, "an inherited size was pinned");
+        assert!((saved.appearance.font_size - 18.0).abs() < 0.5, "the newer size was overwritten");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Focus follows a moved action]]
+    #[test]
+    fn focus_follows_a_moved_smart_selection_action() {
+        run_on_own_config("move_an_action_twice_with_enter");
+    }
+
+    #[gpui::test]
+    #[ignore = "spawned by focus_follows_a_moved_smart_selection_action"]
+    fn move_an_action_twice_with_enter(cx: &mut gpui::TestAppContext) {
+        let named = |parameter: &str| scribe_common::config::SmartSelectionAction {
+            parameter: parameter.to_owned(),
+            ..Default::default()
+        };
+        let mut config = ScribeConfig::default();
+        config.terminal.smart_selection.rules[0].actions = vec![named("a"), named("b"), named("c")];
+        own_config(&config);
+        settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                let smart = SettingsFocusTarget::SmartAction;
+                let parameters = |window: &super::SettingsWindow| {
+                    window.config.terminal.smart_selection.rules[0]
+                        .actions
+                        .iter()
+                        .map(|action| action.parameter.clone())
+                        .collect::<Vec<_>>()
+                };
+                settings.page = SettingsPage::Terminal;
+                settings.begin_pointer_interaction(&smart(SmartActionTarget::MoveActionDown(0)));
+                settings.keyboard_navigation = true;
+                for moved in [["b", "a", "c"], ["b", "c", "a"]] {
+                    let Some(SettingsFocusTarget::SmartAction(focused)) = settings.focused_target()
+                    else {
+                        panic!("focus left the actions");
+                    };
+                    settings.run_smart_action(focused, window_cx);
+                    assert_eq!(parameters(settings), moved, "Enter moved another action");
+                }
+                // At the bottom "Move down" is gone, and its rule's own row takes over.
+                assert!(settings.target_is_focused(&smart(SmartActionTarget::SelectRule(0))));
             })
             .expect("settings window");
     }
@@ -10428,7 +10712,11 @@ mod tests {
             SettingsFocusTarget::WorkspaceRootRemove { index: 1, root: String::from("/srv/work") };
 
         assert!(focus_targets_match(&first, &same));
-        assert!(!focus_targets_match(&first, &next));
+        assert!(focus_targets_match(&first, &next), "a path keeps its target on any row");
+        assert!(!focus_targets_match(
+            &first,
+            &SettingsFocusTarget::WorkspaceRootRemove { index: 0, root: String::from("/srv/next") },
+        ));
         assert!(focus_targets_match(
             &SettingsFocusTarget::WorkspaceRootInput,
             &SettingsFocusTarget::WorkspaceRootInput,

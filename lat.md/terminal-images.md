@@ -19,8 +19,8 @@ specified left-cell inheritance. The IPC placeholder background byte is
 reserved compatibility data, not a second image-opacity channel.
 
 Kitty delete selectors are exactly `a/A`, `i/I`, `p/P`, `x/X`, `y/Y`, and
-`z/Z`. Any delete aborts an incomplete transfer. `q=0` permits success and
-failure replies, `q=1` suppresses success, and `q=2` suppresses all replies.
+`z/Z`. Any delete aborts an incomplete transfer and still takes effect. `q=0`
+permits success and failure replies, `q=1` suppresses success, and `q=2` suppresses all replies.
 Retransmitting an image id replaces its data and placements; reusing an
 image/placement pair replaces that placement.
 
@@ -261,6 +261,13 @@ Candidate, active, and completed payload buffers always carry a move-only real
 lease. Storage rejection abandons the affected candidate or active string and
 returns `GraphicsStorageRejection` instead of fabricating a protocol failure or
 silently reporting image parsing as successful raw fallback.
+
+Outside a string the framer counts the bytes an open UTF-8 character still
+lacks, because continuation bytes share the values of the C1 introducers. The
+terminal's own parser decodes UTF-8 first, so `原G` is text and must not open an
+APC string that swallows the next image. A C1 byte is an introducer only
+outside a character, and any other byte that breaks into one ends it. The count
+is part of the read transaction and of the handoff state.
 
 Recovery is overlap-safe: a repeated ESC can begin the real seven-bit ST, an
 ESC followed by C1 ST ends with typed malformed framing, and an ESC/C1 control
@@ -588,6 +595,10 @@ command with its own image controls. The marker is not carried
 across a handoff; a successor reads leftover chunks as malformed commands,
 which name no image and are not answered either.
 
+A string cut off by another escape sequence, CAN, or SUB may have been the
+pending transfer's next chunk, so it retires that transfer too, without a reply.
+A delete retires it as well and then runs as an ordinary command.
+
 Repetition is safe by construction. A retired session has no framing state and no
 pending transfer, so a second reset or close produces an empty commit and touches
 no counter, which is what keeps a double close from underflowing the ledger.
@@ -857,6 +868,10 @@ without buffering the excess. A rejected command retires the pending transfer
 immediately, as a valid one that cannot continue it does. Unless it names
 another image, it is answered with the opening `i`, `p`, and `q`. A string that
 never framed to its terminator names nothing and is therefore not answered.
+That includes a string another escape sequence interrupted, even after its
+payload overflowed: when a program is killed inside an image, the `ESC \` that
+ends the string belongs to the shell's next prompt, and a reply would be typed
+into that shell.
 
 [[crates/scribe-server/src/ipc_server.rs#publish_image_commit]] commits canonical
 image mutations and then plans replies from the result, both while ingress
@@ -1171,6 +1186,10 @@ captures the framer's stream cursor and whichever control string it held;
 reinstates both on the successor, re-reserving the retained prefix through its
 own storage budget so the ledger accounts for it exactly as the sender's did.
 
+The state also carries how many bytes an open UTF-8 character still lacks. An
+older sender omits that count and it defaults to zero; an older receiver ignores
+it.
+
 Structured state travels rather than replayed bytes because the raw prefix is
 not recoverable: promoting a candidate to an active string consumes the
 introducer, keeping only the parsed kind and a control-byte count. A successor
@@ -1212,6 +1231,12 @@ half-restored, which is the same bounded degradation an over-ceiling export
 produces. The latch survives the refusal, because the application negotiated it
 independently of any scene.
 
+An older sender hands over a scene without a latch. While the master switch is
+on, [[crates/scribe-server/src/terminal_image_sharing.rs#SessionImageSharing#follows_grid]]
+keeps applying scrolls, erases, and resizes to that scene, but nothing is
+published or answered until a viewer latches the session. The viewer's replay
+then shows the images on the rows their text moved to.
+
 ### Payload ceiling
 
 `HandoffState` is capped at 256 MiB for every session's text replay put
@@ -1225,6 +1250,18 @@ A scene that does not fit is exported *empty*, never truncated, and the session
 still carries its generation, output cursor, and framing. That session shows no
 images after the upgrade while its text is untouched — a bounded, visible
 degradation instead of a scene the successor can never complete.
+
+After its scene, each session's held control string and then its unfinished
+Kitty transfer are charged to the same ceiling at their encoded size:
+MessagePack writes these bytes as integers, two bytes for each value from 0x80
+up. A transfer that does not fit is dropped, and the successor reads its later
+chunks as malformed commands that are never answered. The held string always
+travels, because the successor would print the rest of it as text, but its
+bytes travel only if they fit. Otherwise it travels as the skip state the
+framer enters at its own limit
+([[crates/scribe-pty/src/graphics_framing.rs#PartialFramingState#discard_held_bytes]]):
+the successor, an older one included, swallows the rest of the string and
+prints none of it.
 
 ### Version gating and rollback
 

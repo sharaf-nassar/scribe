@@ -105,8 +105,10 @@ async fn cancelling_input_discards_the_stream_and_cached_control() {
             shared: false,
         },
     };
+    let mut input_uncertain = false;
     {
-        let input = observer.input(InputAction::Text { text: "once".into(), submit: true });
+        let input = observer
+            .input(InputAction::Text { text: "once".into(), submit: true }, &mut input_uncertain);
         tokio::pin!(input);
         tokio::select! {
             biased;
@@ -117,6 +119,7 @@ async fn cancelling_input_discards_the_stream_and_cached_control() {
         }
         // Drop the pending RPC after the peer received it, before any receipt.
     }
+    assert!(input_uncertain);
     assert!(observer.stream.is_none());
     assert!(!observer.control().yours());
     assert!(matches!(observer.sessions().await, Err(ClientError::Closed)));
@@ -146,8 +149,12 @@ async fn a_shared_session_types_with_epoch_zero_and_offers_no_claim() {
         framing::write(&mut peer, &reply, RESPONSE_LIMIT).await.unwrap();
         peer
     });
-    let typed = observer.input(InputAction::Text { text: "ls".into(), submit: true }).await;
+    let mut input_uncertain = false;
+    let typed = observer
+        .input(InputAction::Text { text: "ls".into(), submit: true }, &mut input_uncertain)
+        .await;
     assert_eq!(typed.unwrap(), InputOutcome::Written);
+    assert!(!input_uncertain);
     assert!(observer.control().can_type() && !observer.control().yours());
     // Nothing is sent for a claim the host never offered.
     assert!(matches!(observer.claim().await, Err(ClientError::Refused(Refusal::NotReady))));
@@ -168,6 +175,23 @@ fn project_observer(stream: tokio::io::DuplexStream) -> Observer {
         next_input: 0,
         control: ControlStatus::default(),
     }
+}
+
+// @lat: [[test#Test Harness#Mobile Connection Trust]]
+#[tokio::test]
+async fn input_rejected_by_outgoing_framing_is_not_uncertain() {
+    let (stream, mut peer) = tokio::io::duplex(1024);
+    let mut observer = project_observer(stream);
+    observer.attachment = Some("attachment".into());
+    observer.control.shared = true;
+    let action = InputAction::Text { text: "x".repeat(REQUEST_LIMIT as usize), submit: true };
+    let mut input_uncertain = false;
+    assert!(matches!(
+        observer.input(action, &mut input_uncertain).await,
+        Err(ClientError::Wire(WireError::Limit))
+    ));
+    assert!(!input_uncertain);
+    assert_eq!(tokio::io::AsyncReadExt::read(&mut peer, &mut [0]).await.unwrap(), 0);
 }
 
 /// Read one request and send back `reply`, which is given the request's id.

@@ -158,8 +158,13 @@ async fn admitting_a_connection_that_lost_its_window_removes_its_sink() {
 async fn a_creator_that_lost_its_window_is_not_left_attached_to_what_it_created() {
     let fixture = transfer_fixture([None, None]).await;
     let (writer, mut client) = ci_test_writer();
-    let creator =
-        Creator { writer: &writer, split_direction: None, resume_requested: false, seeded: true };
+    let creator = Creator {
+        writer: &writer,
+        split_direction: None,
+        resume_requested: false,
+        seeded: true,
+        handoff_latch: &fixture.server.handoff_latch,
+    };
     let id = fixture.left_session;
     let ids = StartSessionIds {
         session: id,
@@ -180,9 +185,14 @@ async fn a_creator_that_lost_its_window_is_not_left_attached_to_what_it_created(
     assert!(!has_sink(server, id, &writer).await);
     assert!(!session_attached(&server.live_sessions, id, &writer).await);
     writer.send(&ServerMessage::Bell { session_id: id });
+    let refusal = next_frame(&mut client, "refusal").await;
+    assert!(matches!(refusal, ServerMessage::Error { .. }), "{refusal:?}");
     assert!(matches!(next_frame(&mut client, "marker").await, ServerMessage::Bell { .. }));
 }
 
+/// A create refused at registration is answered by name, so its sender can
+/// retire the pane it opened, and gives back the history it had claimed.
+// @lat: [[protocol#Server Messages#Session Events#Create answers name their request]]
 #[tokio::test]
 async fn a_refused_create_keeps_the_recovered_history_for_retry() {
     let fixture = transfer_fixture([None, None]).await;
@@ -209,7 +219,94 @@ async fn a_refused_create_keeps_the_recovered_history_for_retry() {
     );
     assert!(server.recovered_sessions.lock().unwrap().contains_key(launch));
     writer.send(&ServerMessage::Bell { session_id: fixture.left_session });
+    let refusal = next_frame(&mut client, "refusal").await;
+    assert!(
+        matches!(&refusal, ServerMessage::Error { create_launch_id: Some(id), .. } if id == launch),
+        "{refusal:?}"
+    );
     assert!(matches!(next_frame(&mut client, "marker").await, ServerMessage::Bell { .. }));
+}
+
+/// A create from a connection that no longer controls its window is refused
+/// whether or not it names itself. A peer's launch id was cleared on arrival
+/// and stays cleared in the refusal.
+// @lat: [[protocol#Server Messages#Session Events#Create answers name their request]]
+#[tokio::test]
+async fn a_create_from_a_connection_that_lost_its_window_is_always_answered() {
+    let fixture = transfer_fixture([None, None]).await;
+    let (displaced, mut client) = ci_test_writer();
+    for (is_remote, launch, echoed) in
+        [(true, Some("peer"), None), (false, None, None), (false, Some("local"), Some("local"))]
+    {
+        let mut context = ClientDispatchContext {
+            server: &fixture.server,
+            writer: &displaced,
+            window_id: fixture.source_window,
+            is_remote,
+        };
+        dispatch_message(create_naming(launch, "/bin/cat"), &mut context).await;
+        displaced.send(&ServerMessage::Bell { session_id: fixture.left_session });
+        let refusal = next_frame(&mut client, "refusal").await;
+        let ServerMessage::Error { create_launch_id, .. } = refusal else {
+            panic!("a create from {launch:?} was not answered: {refusal:?}");
+        };
+        assert_eq!(create_launch_id.as_deref(), echoed);
+        assert!(matches!(next_frame(&mut client, "marker").await, ServerMessage::Bell { .. }));
+    }
+    assert_eq!(fixture.server.live_sessions.read().await.len(), 2);
+}
+
+/// An upgrade lists the sessions it hands over once. A create that registered
+/// after that was in nobody's list, and its shell died with this server.
+// @lat: [[server#Server#Handoff#Creates during a handoff]]
+#[tokio::test]
+async fn a_create_that_meets_an_upgrade_is_refused_by_name_until_the_upgrade_fails() {
+    let fixture = transfer_fixture([None, None]).await;
+    let server = &fixture.server;
+    let (mut snapshots, _) = serialize_live_for_handoff(&server.live_sessions).await;
+    let replay = snapshots.pop().unwrap().session_replay.unwrap();
+    server.recovered_sessions.lock().unwrap().insert("late".into(), replay);
+    let (window_id, writer, mut client) = sole_controller_of_a_new_window(server, false).await;
+    let mut context =
+        ClientDispatchContext { server, writer: &writer, window_id, is_remote: false };
+    let answer = |frame| match frame {
+        ServerMessage::Error { message, create_launch_id } => Some((message, create_launch_id)),
+        ServerMessage::SessionCreated { create_launch_id, .. } => {
+            Some(("created".to_owned(), create_launch_id))
+        }
+        _ => None,
+    };
+    let refused = |launch: &str| {
+        ("Scribe is upgrading. Try again in a moment.".to_owned(), Some(launch.to_owned()))
+    };
+
+    // The shell has been spawned and waits for the registry, which the
+    // upgrade is reading, when the upgrade begins.
+    let capture = server.live_sessions.read().await;
+    let upgrade = async {
+        // The create claims the history once its shell exists.
+        while server.recovered_sessions.lock().unwrap().contains_key("late") {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        server.workspace_transfers.lock().await.begin_handoff();
+        drop(capture);
+    };
+    let create = create_naming(Some("late"), "/bin/cat");
+    let create = Box::pin(dispatch_message(create, &mut context));
+    timeout(LIMIT, async { tokio::join!(create, upgrade) }).await.expect("the create hung");
+    assert_eq!(next_frame_matching(&mut client, answer).await, refused("late"));
+    assert_eq!(server.live_sessions.read().await.len(), 2, "a session the upgrade never listed");
+    assert!(server.recovered_sessions.lock().unwrap().contains_key("late"));
+
+    // While it runs, no shell is started at all: this one could not be.
+    let early = create_naming(Some("early"), "/nonexistent/shell");
+    dispatch_message(early, &mut context).await;
+    assert_eq!(next_frame_matching(&mut client, answer).await, refused("early"));
+
+    server.workspace_transfers.lock().await.abort_handoff();
+    dispatch_message(create_naming(Some("after"), "/bin/cat"), &mut context).await;
+    let after = next_frame_matching(&mut client, answer).await;
+    assert_eq!(after, ("created".to_owned(), Some("after".to_owned())));
 }
 
 #[tokio::test]
@@ -498,18 +595,18 @@ async fn a_displaced_controllers_queued_attach_leaves_the_new_controllers_sink()
     assert!(!has_sink(&server, id, &fixture.writer).await, "the displaced connection got a sink");
 }
 
-/// A `CloseSession` the server refuses must change nothing. The dispatcher
-/// used to drop the session's window mapping whether or not the close was
-/// accepted, so a window's controller that had not attached a session could
-/// leave it running and belonging to no window: gone from its owner's window,
-/// and attachable from any other.
+/// Closing takes control of the window and nothing else. A window attaches
+/// only the tabs it shows, so its controller may close one it never attached,
+/// and is told when that session has ended. A connection that has lost the
+/// window is refused, and a refused close changes nothing: the session keeps
+/// running and keeps its window.
 #[tokio::test]
-async fn a_refused_close_leaves_the_session_in_its_window() {
+async fn a_close_takes_control_of_the_window_and_not_an_attachment() {
     let fixture = transfer_fixture([None, None]).await;
     let (server, window_id, id) =
         (fixture.server.clone(), fixture.source_window, fixture.left_session);
     // A peer takes the window over and attaches nothing.
-    let (peer, _peer_client) = ci_test_writer();
+    let (peer, mut peer_client) = ci_test_writer();
     let take = HelloClaim {
         requested_window_id: Some(window_id),
         intent: ClaimIntent::Takeover,
@@ -517,14 +614,62 @@ async fn a_refused_close_leaves_the_session_in_its_window() {
         controller: &ControllerIdentity::Remote { device_name: "peer".to_owned() },
     };
     assert_eq!(handle_client_hello(take, &server, &peer).await, window_id);
-    let mut controller =
-        ClientDispatchContext { server: &server, writer: &peer, window_id, is_remote: true };
 
-    dispatch_message(ClientMessage::CloseSession { session_id: id }, &mut controller).await;
-
+    // The displaced owner's close passed dispatch just before that.
+    let displaced = ClientDispatchContext {
+        server: &server,
+        writer: &fixture.writer,
+        window_id,
+        is_remote: false,
+    };
+    handle_close_session(id, &displaced).await;
     assert!(server.live_sessions.read().await.contains_key(&id), "the session was closed");
     let owner = server.workspace_manager.read().await.window_for_session(id);
     assert_eq!(owner, Some(window_id), "a refused close took the session out of its window");
+
+    let mut controller =
+        ClientDispatchContext { server: &server, writer: &peer, window_id, is_remote: true };
+    dispatch_message(ClientMessage::CloseSession { session_id: id }, &mut controller).await;
+    assert!(!server.live_sessions.read().await.contains_key(&id), "the close did nothing");
+    let exited = |frame| {
+        matches!(frame, ServerMessage::SessionExited { session_id, .. } if session_id == id)
+            .then_some(())
+    };
+    next_frame_matching(&mut peer_client, exited).await;
+}
+
+/// A shell that ends by itself in a tab the window never showed has no sink to
+/// report on. The window hears it all the same, or the dead tab stays in its
+/// strip.
+#[tokio::test]
+async fn a_shell_that_exits_in_a_tab_never_shown_is_reported_to_its_window() {
+    let fixture = transfer_fixture([None, None]).await;
+    let (server, id) = (fixture.server.clone(), fixture.left_session);
+    // A client that has the window and has attached none of its tabs.
+    let (writer, mut client) = ci_test_writer();
+    let claim = HelloClaim {
+        requested_window_id: Some(fixture.source_window),
+        intent: ClaimIntent::Takeover,
+        terminal_images: TerminalImageCapabilities::default(),
+        controller: &ControllerIdentity::Local,
+    };
+    assert_eq!(handle_client_hello(claim, &server, &writer).await, fixture.source_window);
+    assert!(!has_sink(&server, id, &writer).await);
+
+    let handles = server.live_sessions.read().await[&id].exit_handles();
+    let context = SessionExitContext {
+        session_id: id,
+        client_writer: &handles.client_writer,
+        live_sessions: &server.live_sessions,
+        window_shares: &server.window_shares,
+        workspace_manager: &server.workspace_manager,
+    };
+    finalize_session_exit(&handles.exit_gate, context, ChildExit::UNKNOWN).await;
+    let exited = |frame| {
+        matches!(frame, ServerMessage::SessionExited { session_id, .. } if session_id == id)
+            .then_some(())
+    };
+    next_frame_matching(&mut client, exited).await;
 }
 
 /// A session that belongs to no window is an orphan from this machine's own
@@ -730,6 +875,54 @@ async fn a_peer_can_neither_mirror_nor_refile_a_session_no_window_owns() {
     assert!(mirror_feed(&feed), "{feed:?}");
     dispatch_message(refile, &mut as_local).await;
     assert_eq!(filed_under(&server, id).await, Some(other));
+}
+
+/// A peer files its session only under a workspace of its own window, and a
+/// session that leaves the window while the move waits stays where it went.
+#[tokio::test]
+async fn a_move_is_checked_against_the_window_when_it_is_carried_out() {
+    let fixture = transfer_fixture([None, None]).await;
+    let (server, window_id, id) = (&fixture.server, fixture.source_window, fixture.left_session);
+    let hosts = WorkspaceId::new();
+    {
+        let mut workspaces = server.workspace_manager.write().await;
+        let session = SessionId::new();
+        workspaces.add_session(hosts, session, None);
+        workspaces.assign_session_to_window(WindowId::new(), session);
+    }
+    let (peer, _peer_client) = ci_test_writer();
+    let share = WindowShare::new_single_controller(remote_peer(&peer));
+    server.window_shares.write().await.insert(window_id, share);
+    let mut context = ClientDispatchContext { server, writer: &peer, window_id, is_remote: true };
+    let refile = |target_workspace| ClientMessage::MoveSession { session_id: id, target_workspace };
+
+    dispatch_message(refile(hosts), &mut context).await;
+    let home = Some(fixture.left_workspace);
+    assert_eq!(filed_under(server, id).await, home, "filed under another window's workspace");
+
+    let busy = server.live_sessions.read().await;
+    let leave = async {
+        let mut workspaces = server.workspace_manager.write().await;
+        workspaces.assign_session_to_window(WindowId::new(), id);
+        drop(busy);
+    };
+    let queued = dispatch_message(refile(fixture.right_workspace), &mut context);
+    tokio::join!(biased; queued, leave);
+    assert_eq!(filed_under(server, id).await, home, "moved after it had left the window");
+
+    // A takeover while the move waits leaves the window, the session and the
+    // workspace where they were, but the peer is no longer the window's.
+    server.workspace_manager.write().await.assign_session_to_window(window_id, id);
+    let held = server.live_sessions.read().await;
+    let take_over = async {
+        let (owner, _owner_client) = ci_test_writer();
+        let owners = WindowShare::new_single_controller(Participant::local(&owner));
+        server.window_shares.write().await.insert(window_id, owners);
+        drop(held);
+    };
+    let waiting = dispatch_message(refile(fixture.right_workspace), &mut context);
+    tokio::join!(biased; waiting, take_over);
+    assert_eq!(filed_under(server, id).await, home, "a displaced peer moved the session");
 }
 
 /// A local connection that attaches a session no window owns makes it a

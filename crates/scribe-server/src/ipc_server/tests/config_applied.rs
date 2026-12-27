@@ -586,6 +586,150 @@ async fn a_trusted_network_request_makes_the_server_re_read_its_config() {
     assert_eq!(server.config.get().scrollback_lines, 4242);
 }
 
+// @lat: [[test#Test Harness#Env Store Session Lifecycle]]
+#[tokio::test(start_paused = true)]
+async fn a_stalled_first_save_does_not_hold_up_a_stricter_policy_reload() {
+    let _switch = crate::github_ci::SWITCH_TEST_LOCK.lock().await;
+    let file = ConfigFile::new("[terminal.env_persistence]\nenabled = true\n");
+    let (rig, release) = crate::env_store::tests_lifecycle::stalled_first_save().await;
+    let server = IpcServerState {
+        env_store: Arc::clone(&rig.state),
+        ..server_on(file.loaded(), new_window_shares())
+    };
+    file.write("[terminal.clipboard]\nwrite_mode = 'allow'\n");
+    let disable = handle_config_reloaded(&server);
+    tokio::pin!(disable);
+    tokio::select! {
+        () = &mut disable => {},
+        () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+    }
+    let mode = || server.session_manager.session_defaults().clipboard_policy.write_mode;
+    assert_eq!(mode(), ClipboardMode::Allow);
+
+    file.write(
+        "[terminal.clipboard]\nwrite_mode = 'deny'\n[terminal.env_persistence]\nenabled = true\n",
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(1), handle_config_reloaded(&server))
+        .await
+        .expect("policy reload waited for the keystore");
+    assert_eq!(mode(), ClipboardMode::Deny);
+    let late = SessionId::new();
+    let hook = server.env_store.schedule_persist(late, WindowId::new(), "late".into());
+    tokio::pin!(hook);
+    assert!(futures_util::poll!(&mut hook).is_pending(), "enable overtook the wipe");
+    file.write("[terminal.env_persistence]\nenabled = false\n");
+    handle_config_reloaded(&server).await;
+    release();
+    hook.await;
+    assert!(!server.env_store.tracked_sessions().await.contains(&late), "the final disable lost");
+}
+
+/// A first save stuck in the keystore lands after the disable, by when its
+/// window's last shell has ended and left the live registry. The sweep still
+/// deletes it: it goes by what is stored.
+// @lat: [[test#Test Harness#Env Store Session Lifecycle]]
+#[tokio::test(start_paused = true)]
+async fn a_stalled_save_whose_shell_has_ended_is_wiped_by_the_disable() {
+    let (rig, release) = crate::env_store::tests_lifecycle::stalled_first_save().await;
+
+    apply_env_persistence_transition(&rig.state, false).await;
+    rig.state.retire_session(rig.session).await;
+    release();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+    assert_eq!(rig.saved("STAGE"), None, "the envelope outlived the disable");
+}
+
+/// A workspace move copies envelopes to another window. Like a save, it waits
+/// for a sweep at work, which could otherwise miss the copy.
+// @lat: [[test#Test Harness#Env Store Session Lifecycle]]
+#[tokio::test(start_paused = true)]
+async fn an_envelope_is_not_moved_during_a_disable_sweep() {
+    let env_store = Arc::new(crate::env_store::EnvStoreState::default());
+    let rebind = EnvRebind {
+        session_id: SessionId::new(),
+        source_window: WindowId::new(),
+        target_window: WindowId::new(),
+        launch_id: scribe_common::ids::new_launch_id(),
+    };
+    let sweep = env_store.persistence_transition().await;
+    let mut staging = Box::pin(stage_env_rebind(&env_store, &rebind));
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(1), &mut staging).await.is_err());
+    drop(sweep);
+    assert!(!staging.await.unwrap(), "nothing was saved to move");
+}
+
+/// Off and on again while a first save is stuck queues no second sweep, and
+/// a save made once persistence is back on is not deleted by the first.
+// @lat: [[test#Test Harness#Env Store Session Lifecycle]]
+#[tokio::test(start_paused = true)]
+async fn repeated_disables_behind_a_stalled_save_queue_one_sweep() {
+    let (rig, release) = crate::env_store::tests_lifecycle::stalled_first_save().await;
+    apply_env_persistence_transition(&rig.state, false).await;
+    let holders = Arc::strong_count(&rig.state);
+
+    for _ in 0..3 {
+        apply_env_persistence_transition(&rig.state, true).await;
+        apply_env_persistence_transition(&rig.state, false).await;
+    }
+    assert_eq!(Arc::strong_count(&rig.state), holders, "another sweep is waiting");
+
+    release();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    apply_env_persistence_transition(&rig.state, true).await;
+    rig.export("STAGE", "after").await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(rig.saved("STAGE").as_deref(), Some("after"));
+}
+
+// @lat: [[test#GitHub CI Tracking#Git ref-state detection#Live enable seeds the latest directory]]
+#[test]
+fn enabling_ci_watches_a_directory_entered_while_the_watcher_starts() {
+    let _switch = crate::github_ci::SWITCH_TEST_LOCK.blocking_lock();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let repo = ConfigFile::new("[github_ci]\nenabled = true\n");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo.0)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let fixture = transfer_fixture([None, None]).await;
+        let server = IpcServerState { config: Arc::new(repo.loaded()), ..fixture.server.clone() };
+        let (start, paused) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || paused.recv());
+        let reload = apply_current_config(&server);
+        tokio::pin!(reload);
+        assert!(futures_util::poll!(&mut reload).is_pending());
+        assert!(crate::github_ci::github_ci_enabled());
+        assert!(!server.git_ref_watcher.is_running());
+        {
+            let mut live = server.live_sessions.write().await;
+            let pane = live.get_mut(&fixture.left_session).unwrap();
+            assert!(record_cwd_report(pane, &repo.0));
+        }
+        assert!(!server.git_ref_watcher.watch_cwd(&repo.0).unwrap());
+        start.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        reload.await;
+        // The single blocking worker finishes any queued registration first.
+        tokio::task::spawn_blocking(|| {}).await.unwrap();
+        crate::github_ci::set_github_ci_enabled(false);
+        assert!(server.git_ref_watcher.is_running());
+        assert!(
+            !server.git_ref_watcher.watch_cwd(&repo.0).unwrap(),
+            "reload missed the new checkout"
+        );
+    });
+}
+
 /// Just short of, and just past, the moment an empty `config.toml` is looked
 /// at again.
 const BEFORE_SETTLE: std::time::Duration =

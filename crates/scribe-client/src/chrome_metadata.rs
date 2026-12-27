@@ -167,6 +167,14 @@ impl ChromeMetadata {
         self.sessions.entry(session_id).or_default().launch_id = Some(launch_id);
     }
 
+    /// The session the server reported for `launch_id`, if it has.
+    #[must_use]
+    pub fn session_for_launch(&self, launch_id: &str) -> Option<SessionId> {
+        self.sessions.iter().find_map(|(session_id, session)| {
+            (session.launch_id.as_deref() == Some(launch_id)).then_some(*session_id)
+        })
+    }
+
     /// The shell a session runs, as last reported by the server.
     #[must_use]
     pub fn shell_name(&self, session_id: SessionId) -> Option<&str> {
@@ -193,6 +201,17 @@ impl ChromeMetadata {
     /// Drop everything known about an exited session.
     pub fn forget_session(&mut self, session_id: SessionId) {
         self.sessions.remove(&session_id);
+    }
+
+    /// The launches of sessions known here that `sessions`, the full live set,
+    /// no longer has.
+    #[must_use]
+    pub fn ended_launches(&self, sessions: &[SessionInfo]) -> Vec<String> {
+        self.sessions
+            .iter()
+            .filter(|(id, _)| sessions.iter().all(|info| info.session_id != **id))
+            .filter_map(|(_, session)| session.launch_id.clone())
+            .collect()
     }
 
     /// Seed the store from an authoritative `SessionList`.

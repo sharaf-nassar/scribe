@@ -23,14 +23,14 @@ boundaries; those are fixed here too and listed
 
 | | At the base | On this branch |
 |---|---|---|
-| Automated tests (`#[test]` and friends) | 1,936 | about 2,630 |
-| `cargo test --workspace` | 1 failure in this container | 2,601 passed, 0 failed |
-| Installer regression cases | 24, run in no pipeline | 65, run in CI |
+| Automated tests (`#[test]` and friends) | 1,936 | about 2,770 |
+| `cargo test --workspace` | 1 failure in this container | 2,739 passed, 0 failed |
+| Installer regression cases | 24, run in no pipeline | 96, run in CI |
 | `lat check` errors | 28 | 0 |
 | CI Quality jobs | 4 | 8, plus a weekly advisory check |
-| macOS clippy and unit-test job | cancelled at its time limit in every run seen on `main` | passes |
+| macOS clippy and unit-test job | cancelled at its time limit in every run seen on `main` | passes at `f28defea`; not run on anything later (see [verification](#verification)) |
 | Lint suppressions on the allowlist | 12 | 11 |
-| Output lost across a hot upgrade under load | 988 to 4,130 lines in 9 of 11 runs | contiguous in 30 of 30 runs at the final tip |
+| Output lost across a hot upgrade under load | 988 to 4,130 lines in 9 of 11 runs | contiguous in 30 of 30 runs at `9293c5ef` and 10 of 10 on the last build |
 
 The last row is the headline. Sessions surviving an upgrade is the product's
 defining promise, and at the base a pane that was printing during an upgrade
@@ -41,8 +41,8 @@ What did **not** improve much is the size of the two largest files:
 
 | File | Production lines, base | Now | Inline test lines, base | Now |
 |---|---|---|---|---|
-| `crates/scribe-client/src/main.rs` | 21,735 | 22,755 | 3,749 | 7,167 |
-| `crates/scribe-server/src/ipc_server.rs` | 15,645 | 13,985 | 6,141 | 7,362, plus 6,175 in `ipc_server/tests/` |
+| `crates/scribe-client/src/main.rs` | 21,735 | 23,468 | 3,749 | 8,438 |
+| `crates/scribe-server/src/ipc_server.rs` | 15,645 | 14,512 | 6,141 | 7,416, plus 9,621 in `ipc_server/tests/` |
 | `crates/scribe-common/src/protocol.rs` | 5,256 (46% tests) | 2,233, tests in `protocol/tests/` | | |
 
 State that used to be shared by convention now has one owner in many places
@@ -164,9 +164,8 @@ concern remote desktops.
     which counts as a failure. Add `just e2e-func
     func/upgrade-output-continuity.sh` to "Run functional smoke" after one
     green nightly.
-21. `CONTRIBUTING.md` requires `Signed-off-by`. The commits on this branch do
-    not carry one, because that line is a personal certification; add it when
-    you take the branch.
+21. Settled 2026-12-26: commits need no `Signed-off-by` line. The rule is gone
+    from `CONTRIBUTING.md`.
 
 ## What a person still has to check
 
@@ -234,13 +233,13 @@ pull request; nothing was run by hand)
 
 **In CI**
 
-- Every job the pull request triggers ran and passed at the final code tip
-  `1ec101d3`, including the PR-blocking E2E scripts in the project's Docker
-  images and the macOS job. The new weekly `advisories.yml` runs on a
-  schedule and has not run yet.
-- The nightly full E2E suite does not run on a pull request. The scripts it
-  covers were run here natively (see [verification](#verification)); one
-  nightly run on `main` after the merge is the real confirmation.
+- Every job the pull request triggers passed at `f28defea`. At `f9df6e27` all
+  passed but the macOS job, which GitHub cancelled after 15 minutes without a
+  runner. [The last round](#the-last-round-before-merging) has not been through
+  CI at all yet, so the macOS job is the first thing to look at after a push.
+- The new weekly `advisories.yml` runs on a schedule and has not run yet.
+- The nightly full E2E suite does not run on a pull request. Its scripts were
+  run here in the project's Docker images (see [verification](#verification)).
 
 ## How the audit was run
 
@@ -587,6 +586,55 @@ instant, a shell exiting by itself at that instant); and
 `apply_session_resize` checks for a phone's size before it waits for the
 terminal, so a phone that records its size in that wait can be resized over.
 
+### The last round before merging
+
+On 26 December the whole pull request was reviewed again at `f9df6e27`, and
+what that review found was fixed, small items included. The fixes were
+then reviewed three times by reviewers who had not written them. Each of those
+reviews found more, much of it in the fixes themselves. Nearly every defect was
+reproduced by a failing test before it was fixed. The changes made after the
+third review, four small ones, were tested but not reviewed again.
+
+- **A shell could be closed, or run unseen, when tabs and splits overlapped.**
+  A split and a new tab answered within one frame ended with one shell in two
+  tabs, and closing the old tab ended the new one's shell. A window whose last
+  shell ended closed over a shell it had just asked for. The window used to
+  pair new shells with panes by three different rules; now the reader records
+  which request each shell answers, and the window goes by that alone.
+- **An answer could reach a server that had not asked.** A choice on a
+  clipboard, agent or device prompt, and clipboard contents already read, could
+  go to the next connection, where a restarted server reuses its request ids.
+- **A paste could end its own bracket.** Text containing the end marker ran
+  the rest as typed input. Control characters in a bracketed paste now become
+  spaces, as in xterm, on the server and in the client.
+- **Upgrades.** Creates that raced a handoff were lost, a takeover nobody
+  confirmed was reported as done, and unfinished image data could make the
+  successor refuse the whole handoff.
+- **Closing a tab never opened since the client started did nothing**, and
+  windows were not told that such a tab's shell had ended.
+- **The Codex hook installer** could move or drop a user's trust decisions. It
+  now leaves user hooks where they are and publishes `config.toml` first.
+- **Settings, Beads and phones.** Unedited fields were saved over newer values,
+  queued Beads edits were lost without a word, and a phone that found its link
+  dead while sending did not redial.
+- **`visual/terminal-image-apps.sh` had never passed.** It read a debug log
+  line with debug logging off. It now runs the pinned `yazi`, `chafa` and
+  `gnuplot` to the end, locally and over SSH.
+
+Decisions this round made:
+
+29. **Tabs and splits are refused while an upgrade hands over**, with a
+    message, instead of being started and lost.
+30. **Switching saved environments off deletes all of them**, also those of
+    windows with nothing running, as the feature's contract always said.
+31. **Commits need no sign-off** (decision 21).
+
+Left as they are, on purpose: visible bytes of an image a handoff splits; a
+guest displaced while it attaches still gets the screen it was being sent; a
+full lane of about 1,000 quoted control keys can refuse an interrupt; and, on a
+server that names no answers, a list that overtakes a split's answer leaves
+its pane waiting until the next connection.
+
 ### The correction
 
 The first version said four PR-blocking E2E scripts failed only in the audit
@@ -596,41 +644,36 @@ wrong, and the pull request's first CI run showed it; see
 
 ## Verification
 
-- **Gates.** Every push followed a green run of the gate list above. At the
-  final tip all ten pass: 2,601 tests passed, 0 failed and 4 ignored; clippy
-  and the format check are clean; `lat check` reports 0 errors; the installer
-  harness passes its 65 cases. The phone bridge passes its own 28 tests and
-  the Flutter app its 72 (both last run before the pull request; nothing
-  under `apps/mobile` changed since).
-- **The project's CI.** All checks on the pull request pass, among them the
-  macOS clippy and unit-test job, which does not finish on `main`, and the
-  PR-blocking E2E scripts in Docker.
-- **Independent reviews.** Twenty-six reviews (four of them after the pull
-  request opened) by reviewers who had not seen the implementer's reasoning, covering every package that touched
-  concurrency, a trust boundary, a wire format or shared view state. Up
-  to the pull request they rated 21 defects major and about 90 minor, and
-  none a blocker; the four later reviews found one blocker, seven major and
-  21 minor, all fixed or listed in the later section. The fixes for the
-  last two of those reviews were gated and tested but not reviewed again. Every major
-  one is fixed; the minor ones are fixed except the few listed under
-  [what remains](#what-remains). The handoff, the server attachment model and
-  the client input and focus work each went through two to four rounds.
-- **End to end.** The E2E scripts were run natively (Xvfb, software Vulkan)
-  against the base, at several points along the branch, and all of them at
-  the final code tip `1ec101d3`: of 142 scripts 138 pass. The four that do
-  not are the ones this container cannot run: two need tools that are not
-  installed (`yazi`, `chafa`), one is not a standalone script, and
-  `visual/window-chrome-bands.sh` passes in the project's nightly run and
-  fails here on a font difference. Every script that was red on `main`
-  [now passes](#e2e-scripts-that-were-red-before-the-audit), bar the one
-  that needs `yazi`. The upgrade continuity script passed 30 of 30 at
-  `9293c5ef`. The PR-blocking scripts also pass in the project's own Docker
-  CI on the pull request.
+- **Gates.** Every push followed a green run of the gate list above. On the
+  last build all of them pass: 2,739 tests passed, 0 failed and 7 ignored;
+  clippy and the format check are clean; `lat check` reports 0 errors; the
+  installer harness passes its 96 cases. The phone bridge passes its own 29
+  tests and the Flutter app its 88. The server's suite also passed 32 times
+  while four copies of it ran at once.
+- **The project's CI.** All checks passed at `f28defea`, among them the macOS
+  clippy and unit-test job, which does not finish on `main`, and the
+  PR-blocking E2E scripts in Docker. At `f9df6e27` only the macOS job did not
+  pass; it was cancelled without a runner. The last round has not been pushed.
+- **Independent reviews.** Twenty-six reviews up to `f28defea`, by reviewers
+  who had not seen the implementer's reasoning, covering every package that
+  touched concurrency, a trust boundary, a wire format or shared view state.
+  Up to the pull request they rated 21 defects major and about 90 minor, and
+  none a blocker; the four after it found one blocker, seven major and 21
+  minor. Every major one is fixed; the minor ones are fixed except the few
+  listed under [what remains](#what-remains). The last round is described in
+  [its own section](#the-last-round-before-merging).
+- **End to end.** At `1ec101d3` the scripts were run natively (Xvfb, software
+  Vulkan): 138 of 142 passed, and that container could not run the other four.
+  On the last build all of them were run in the project's Docker images:
+  all 35 functional and all 84 visual ones pass, and the upgrade
+  continuity script passed 10 times out of 10.
+  Every script that was red on `main`
+  [now passes](#e2e-scripts-that-were-red-before-the-audit).
 - **Mutation checks.** Regression tests for bug fixes were run against the
   code without the fix and seen to fail; where that was not done the commit
   or its report says so.
 
-Limits: reviewers read code and did not build it; platform behaviour on
+Limits: most reviewers read code and did not build it; platform behaviour on
 Wayland, X11 and macOS was inferred from the vendored GPUI and platform
 sources.
 
@@ -706,7 +749,7 @@ guarded behaviour and seeing the script fail.
 | `visual/session-tooling.sh` | `RequestSnapshot` has been answered with a `SessionReplay` since `53ddcfbd`. | `3804a314`, with `scribe-test replay decode` and one client log line |
 | `visual/settings-scrollbar.sh` | A new palette (`a3b6bff0`) put the thumb under a fixed brightness limit. | `7b5460a6` measures against the page's own ground |
 | `visual/ai-indicator.sh` | The border moved to the card edge (`067e8ae9`); in CI the first check passed only because the baseline screenshot was blank. | `4f6ea0e3` |
-| `visual/terminal-image-apps.sh` | The second client started while the first still held the singleton and exited at once. | `e3cdc533`; verified here only up to the relaunch (yazi, chafa and gnuplot are not installed) |
+| `visual/terminal-image-apps.sh` | The second client started while the first still held the singleton and exited at once. Behind that, the script read a debug log line with debug logging off. | `e3cdc533`, and the log level it needs in [the last round](#the-last-round-before-merging) |
 | `func/pi-ai-lifecycle.sh` | An AI tab's process is now the shell, which exits 137 (`ed2cf71f`). | `ac64fb86` |
 
 Still failing in the audit harness only:
