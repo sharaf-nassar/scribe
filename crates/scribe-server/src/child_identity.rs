@@ -252,12 +252,20 @@ mod tests {
             .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let comm = std::fs::read(format!("/proc/{}/comm", child.id())).unwrap();
+        // `spawn` can return just before the kernel has renamed the process.
+        let comm = format!("/proc/{}/comm", child.id());
+        let cut = || String::from_utf8(std::fs::read(&comm).unwrap()).is_err();
+        let mut waits = 0;
+        while !cut() && waits < 500 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            waits += 1;
+        }
+        let was_cut = cut();
         let ancestors = read_ancestors(child.id());
         child.kill().unwrap();
         child.wait().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(String::from_utf8(comm).is_err(), "the name was not cut");
+        assert!(was_cut, "the name was not cut");
         assert_eq!(ancestors.first().map(|parent| parent.0), Some(std::process::id()));
     }
 
