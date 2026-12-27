@@ -69,6 +69,13 @@ ignore = [
   "RUSTSEC-2026-0370", # zvariant
   "RUSTSEC-2026-0371", # zbus_names
   "RUSTSEC-2026-0372", # zvariant_derive
+  # Owner: Scribe maintainers. Review by 2027-03-01 or when the gpui pin moves to
+  # zbus >=6.9 (the fix version; accesskit_unix, ashpd and oo7 pin 5).
+  # zbus stops reading a connection after a message with an unknown header field.
+  # Local denial of service only: the sender must already be on the user's
+  # session bus, and the client loses notifications, portals, the secret service
+  # and screen-reader support until it restarts. No data is read and no code run.
+  "RUSTSEC-2026-0724", # zbus
   # Owner: Scribe maintainers. Review by 2027-01-01 or when hyper drops it.
   # pin-utils unmaintained, no safe upgrade — a tiny pinning helper hyper 1.x
   # still depends on, transitive via reqwest (release checks); no unsafe
