@@ -702,8 +702,7 @@ impl BeadsBoards {
             // exactly as it does for a closed region, and so do the pins and
             // height a previous run recorded for it. Only the state itself is
             // kept, set below, so the absence stays known.
-            self.forget_where(|candidate| candidate == workspace_id);
-            self.restored.remove(&workspace_id);
+            self.retire(workspace_id);
         }
         let board = self.workspaces.entry(workspace_id).or_default();
         if !matches!(state, BeadsBoardState::Unavailable { .. }) {
@@ -724,6 +723,25 @@ impl BeadsBoards {
         }
         board.state = Some(state);
         classifier_won
+    }
+
+    /// End the board of a region whose project changed. What the new project
+    /// has is unknown until the server says, so no state is left behind:
+    /// [`Self::claim_request`] then has it asked for.
+    pub fn retire(&mut self, workspace_id: WorkspaceId) {
+        self.forget_where(|candidate| candidate == workspace_id);
+        self.restored.remove(&workspace_id);
+    }
+
+    /// Whether `workspace_id`'s board is unknown and nobody has asked for it.
+    /// A `true` counts as asking, so the caller has to send the request.
+    pub fn claim_request(&mut self, workspace_id: WorkspaceId) -> bool {
+        let state = &mut self.workspaces.entry(workspace_id).or_default().state;
+        let unknown = state.is_none();
+        if unknown {
+            *state = Some(BeadsBoardState::Loading { cached: None });
+        }
+        unknown
     }
 
     /// End the board of every workspace `gone` names.

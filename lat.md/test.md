@@ -6363,6 +6363,14 @@ An empty lane is painted and hit at the head width the window's text system meas
 
 The test in `crates/scribe-client/src/beads_board.rs` measures through a headless window, whose text system gives every glyph 0.6 em, and drags a card across the edge of an empty Backlog: the last pixel of the measured head is Backlog and the next one is the gap. Later frames keep the stored widths. The pure matrix in `beads_board_a2.rs` takes widths measured on Linux as data. Its starved-pin case also covers half a default window at text scale 1.0, where every head fits but the rows do not: the pin must still fold there, and must not at the 592px floor.
 
+### A dropped board is asked for again
+
+A board the client had to drop is requested again exactly once, and never for a region without a project.
+
+It is dropped when it arrives while a region shows a tab of a project the region is not filed under yet, and when the region loses and regains its project in one frame.
+
+The real board E2E used to miss a Beads button after a split in about one run of six on a busy machine, because nothing asked again.
+
 ### Lower region tab bar keyboard access
 
 A lower region's tabs answer the titlebar's keys, on focus handles that outlive a repaint and leave with their tab.

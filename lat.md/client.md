@@ -1906,6 +1906,15 @@ and the window-wide 0.1 text-scale step through
 where needed, while `update` and
 [[crates/scribe-client/src/beads_board.rs#BeadsBoards#retain_regions]] clear
 workspace-owned pin/height state on workspace loss and region removal.
+A region whose shown tab belongs to another project than the region is filed
+under counts as removed for that frame, so a board that lands while a new
+region waits for its project is dropped too. So is one that landed before a
+frame that adopts two project changes at once. Dropping leaves the board
+unknown, never `NotDetected`, which only the server may say, and every frame
+[[crates/scribe-client/src/main.rs#TerminalView#request_unknown_boards]] asks
+once for each region that has a project and an unknown board. Without that the
+region kept a plain dot where its Beads button belongs, because only the button
+could have asked.
 [[crates/scribe-client/src/beads_board.rs#collapsed_tab]] paints an unpinned
 Blocked/Done's count, fading seam, one-glyph-per-line spine (A2-G7), and
 `‹` cue; a pinned one paints as an ordinary

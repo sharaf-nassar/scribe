@@ -9986,7 +9986,8 @@ impl TerminalView {
     }
 
     /// A new board might already have arrived behind the name. Retire the
-    /// old issue IDs and queued edits before requesting an unambiguous copy.
+    /// old issue IDs and queued edits; [`Self::request_unknown_boards`] then
+    /// asks for an unambiguous copy.
     fn retire_project_board(&self, info: &WorkspaceInfo, cx: &App) {
         let mut remaining = self.shell.region_workspaces(cx);
         remaining.remove(&info.workspace_id);
@@ -9994,10 +9995,7 @@ impl TerminalView {
             panels.retain_regions(&remaining);
         }
         if let Ok(mut boards) = self.shared.beads_boards.lock() {
-            boards.update(info.workspace_id, scribe_common::protocol::BeadsBoardState::NotDetected);
-        }
-        if info.project_root.is_some() {
-            request_beads_board_or_log(&self.sink, info.workspace_id, "project changed");
+            boards.retire(info.workspace_id);
         }
     }
 
@@ -16389,6 +16387,27 @@ impl TerminalView {
             })
             .unwrap_or_default();
         self.shell.set_pinned_boards(strips);
+        self.request_unknown_boards(&live, cx);
+    }
+
+    /// Ask for the board of every region that has a project and no answer.
+    ///
+    /// A board can be dropped after its answer landed: the region was between
+    /// projects, or two project changes were adopted in one frame. The request
+    /// that answer belonged to is spent by then, and without a board there is
+    /// no Beads button to ask again with.
+    fn request_unknown_boards(&self, live: &HashSet<WorkspaceId>, cx: &App) {
+        for &region in live {
+            if self.shell.region_project_root(region, cx).is_some()
+                && self
+                    .shared
+                    .beads_boards
+                    .lock()
+                    .is_ok_and(|mut boards| boards.claim_request(region))
+            {
+                request_beads_board_or_log(&self.sink, region, "board unknown");
+            }
+        }
     }
 
     /// Carry out what the Beads boards and panels queued for the window: the
@@ -22590,6 +22609,10 @@ fn park_workspace_info(ctx: &ReaderCtx, infos: impl IntoIterator<Item = Workspac
         parked.get(first_new..).unwrap_or_default().iter().map(|info| info.workspace_id).collect();
     drop(parked);
     for workspace_id in updated {
+        // Asked for here, so the next frame need not ask as well.
+        if let Ok(mut boards) = ctx.shared.beads_boards.lock() {
+            boards.claim_request(workspace_id);
+        }
         request_beads_board_or_log(&ctx.sink, workspace_id, "workspace metadata parked");
     }
 }
@@ -31670,6 +31693,68 @@ mod tests {
                 });
             })
             .unwrap();
+    }
+
+    /// A board that answered for a region can still be dropped: by a frame that
+    /// ran while the region was between projects, or because the region lost
+    /// and regained its project in one frame. Its Beads button must come back.
+    // @lat: [[test#Test Harness#GPUI Client Headless Suites#A dropped board is asked for again]]
+    #[gpui::test]
+    fn a_dropped_board_is_asked_for_again(cx: &mut gpui::TestAppContext) {
+        let mut backend = suspend_test_backend();
+        let shared = backend.shared.clone();
+        let window = suspend_test_window(cx, &backend);
+        let (region, tab) = (WorkspaceId::new(), SessionId::new());
+        shared.tabs.lock().unwrap().insert_active(TabEntry::new(tab, region, "bash".into()));
+        shared.chrome_metadata.lock().unwrap().set_cwd(tab, "/work/api".into());
+        let info = |root: Option<&str>| WorkspaceInfo {
+            workspace_id: region,
+            name: root.map(|_| "api".into()),
+            accent: None,
+            project_root: root.map(Into::into),
+        };
+        // The reader stores each answer whenever it lands.
+        let answer = || {
+            let ready = scribe_common::protocol::BeadsBoardState::Loading { cached: None };
+            let _ = shared.beads_boards.lock().unwrap().update(region, ready);
+        };
+        let frame = |view: &mut TerminalView, view_cx: &mut Context<TerminalView>| {
+            view.adopt_workspace_info(view_cx);
+            view.sync_tabs(view_cx);
+            view.sync_beads_board_strips(view_cx);
+        };
+        let mut asked = || {
+            let sent = drain_outbound(&mut backend);
+            sent.iter()
+                .filter(|message| {
+                    matches!(message, ClientMessage::RequestBeadsBoard { workspace_id, .. } if *workspace_id == region)
+                })
+                .count()
+        };
+        with_view(window, cx, |view, view_cx| {
+            let mut config = scribe_common::config::ScribeConfig::default();
+            config.workspaces.roots = vec!["/work".into()];
+            view.config =
+                ConfigRuntime::detached(scribe_client::config::ClientConfig::from_config(config));
+            let tree = topology_leaf(region, vec![tab]);
+            view.shell.adopt_server_tree(&tree, &std::iter::once(tab).collect(), view_cx);
+            view.shell.show_tab(region, tab, view_cx);
+
+            shared.workspaces.lock().unwrap().push(info(None));
+            answer();
+            frame(view, view_cx);
+            assert_eq!(asked(), 0, "a region without a project has no board to ask for");
+            shared.workspaces.lock().unwrap().push(info(Some("/work/api")));
+            frame(view, view_cx);
+            frame(view, view_cx);
+            assert_eq!(asked(), 1, "the board that landed between projects was lost");
+
+            answer();
+            shared.workspaces.lock().unwrap().extend([info(None), info(Some("/work/api"))]);
+            frame(view, view_cx);
+            frame(view, view_cx);
+            assert_eq!(asked(), 1, "losing and regaining the project in one frame lost it");
+        });
     }
 
     // @lat: [[client#Client#GPUI Client Spike#Project groups in one region]]

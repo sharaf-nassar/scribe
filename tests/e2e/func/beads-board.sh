@@ -107,13 +107,13 @@ else
     BOARD=$(scribe-test beads-board)
 fi
 
-printf '%s\n' "$BOARD" | grep -q '"Ready"' \
+grep -q '"Ready"' <<<"$BOARD" \
     || fail "board refresh did not reach Ready: $BOARD"
 READY_LANE=${BOARD#*'"ready":['}
 READY_LANE=${READY_LANE%%'],"in_progress"'*}
-printf '%s\n' "$READY_LANE" | grep -Fq '"id":"e2e-ready","title":"Real board refresh"' \
+grep -Fq '"id":"e2e-ready","title":"Real board refresh"' <<<"$READY_LANE" \
     || fail "seeded ready issue was absent from the Ready lane: $BOARD"
-printf '%s\n' "$BOARD" | grep -Fq '"ready_total":5' \
+grep -Fq '"ready_total":5' <<<"$BOARD" \
     || fail "Ready total included the epic record: $BOARD"
 python3 - "$BOARD" <<'PY'
 import json
@@ -135,10 +135,10 @@ PY
     cd "$PROJECT"
     bd delete e2e-order-old e2e-order-new --force >/dev/null
 )
-if printf '%s\n' "$BOARD" | grep -Fq '"id":"e2e-epic"'; then
+if grep -Fq '"id":"e2e-epic"' <<<"$BOARD"; then
     fail "epic appeared as a standalone board card: $BOARD"
 fi
-printf '%s\n' "$BOARD" | grep -Fq '"id":"e2e-detail","title":"Complete card detail","priority":1,"blocker_ids":["e2e-blocker"],"parent_epic_name":"Card detail epic"' \
+grep -Fq '"id":"e2e-detail","title":"Complete card detail","priority":1,"blocker_ids":["e2e-blocker"],"parent_epic_name":"Card detail epic"' <<<"$BOARD" \
     || fail "child card lost its parent epic name: $BOARD"
 
 DETAIL=$(cd "$PROJECT" && bd show e2e-detail --json --include-comments --include-dependents)
@@ -172,24 +172,24 @@ for expected in \
     '"author": "Fixture Reviewer"' \
     '"text": "Newest deterministic fixture comment."'
 do
-    printf '%s\n' "$DETAIL" | grep -Fq "$expected" \
+    grep -Fq "$expected" <<<"$DETAIL" \
         || fail "seeded detail omitted $expected: $DETAIL"
 done
-printf '%s\n' "$DETAIL" | grep -Fq '"beads"' \
+grep -Fq '"beads"' <<<"$DETAIL" \
     || fail "seeded detail omitted beads label: $DETAIL"
-printf '%s\n' "$DETAIL" | grep -Fq '"detail-fixture"' \
+grep -Fq '"detail-fixture"' <<<"$DETAIL" \
     || fail "seeded detail omitted detail-fixture label: $DETAIL"
-printf '%s\n' "$DETAIL" | grep -Eq '"created_at": "[0-9]{4}-[0-9]{2}-[0-9]{2}T' \
+grep -Eq '"created_at": "[0-9]{4}-[0-9]{2}-[0-9]{2}T' <<<"$DETAIL" \
     || fail "seeded detail omitted created_at: $DETAIL"
-printf '%s\n' "$DETAIL" | grep -Eq '"updated_at": "[0-9]{4}-[0-9]{2}-[0-9]{2}T' \
+grep -Eq '"updated_at": "[0-9]{4}-[0-9]{2}-[0-9]{2}T' <<<"$DETAIL" \
     || fail "seeded detail omitted updated_at: $DETAIL"
-printf '%s\n' "$CLOSED" | grep -Fq '"status": "closed"' \
+grep -Fq '"status": "closed"' <<<"$CLOSED" \
     || fail "closed fixture stayed open: $CLOSED"
-printf '%s\n' "$CLOSED" | grep -Fq '"close_reason": "Closed fixture reason."' \
+grep -Fq '"close_reason": "Closed fixture reason."' <<<"$CLOSED" \
     || fail "closed fixture omitted its reason: $CLOSED"
-printf '%s\n' "$CLOSED" | grep -Eq '"closed_at": "[0-9]{4}-[0-9]{2}-[0-9]{2}T' \
+grep -Eq '"closed_at": "[0-9]{4}-[0-9]{2}-[0-9]{2}T' <<<"$CLOSED" \
     || fail "closed fixture omitted closed_at: $CLOSED"
-printf '%s\n' "$DEFERRED" | grep -Fq '"defer_until": "2030-03-01T00:00:00Z"' \
+grep -Fq '"defer_until": "2030-03-01T00:00:00Z"' <<<"$DEFERRED" \
     || fail "deferred fixture omitted defer_until: $DEFERRED"
 
 # @lat: [[test#Test Harness#E2E Functional Tests#Real Beads Board Refresh#Flow epic admission]]
@@ -212,9 +212,9 @@ graph_outcome() {
 # Same epic id, a region that never seeded it: the server resolves the graph
 # from the requesting workspace's own root, so this must not leak across.
 ISOLATED=$(graph_outcome flow-epic)
-printf '%s\n' "$ISOLATED" | grep -Fq '"no_graph"' \
+grep -Fq '"no_graph"' <<<"$ISOLATED" \
     || fail "flow-epic leaked into the real-board region: $ISOLATED"
-printf '%s\n' "$ISOLATED" | grep -Fq '"no_epic"' \
+grep -Fq '"no_epic"' <<<"$ISOLATED" \
     || fail "cross-region epic miss was not reported as no_epic: $ISOLATED"
 
 # The create is what binds the new workspace to the Flow project root, and a
@@ -222,7 +222,7 @@ printf '%s\n' "$ISOLATED" | grep -Fq '"no_epic"' \
 # cached list rather than issuing a second `bd` query.
 scribe-test session create --cwd "$BEADS_FLOW_PROJECT" >/dev/null
 FLOW_BOARD=$(scribe-test beads-board)
-printf '%s\n' "$FLOW_BOARD" | grep -Fq '"id":"flow-release"' \
+grep -Fq '"id":"flow-release"' <<<"$FLOW_BOARD" \
     || fail "the Flow workspace board never carried its own issues: $FLOW_BOARD"
 
 ADMITTED=$(graph_outcome flow-epic)
@@ -260,13 +260,13 @@ PY
 # Both tracker-representable refusals leave the board in lanes. bd cannot store
 # a cycle, so that admission arm stays a unit case over an in-memory graph.
 REFUSED=$(graph_outcome flow-inadmissible-epic)
-printf '%s\n' "$REFUSED" | grep -Fq '"no_graph"' \
+grep -Fq '"no_graph"' <<<"$REFUSED" \
     || fail "inadmissible epic was not refused: $REFUSED"
-printf '%s\n' "$REFUSED" | grep -Eq '"(disconnected|external_blocker)"' \
+grep -Eq '"(disconnected|external_blocker)"' <<<"$REFUSED" \
     || fail "inadmissible epic gave no admission reason: $REFUSED"
 
 NOT_AN_EPIC=$(graph_outcome flow-external-blocker)
-printf '%s\n' "$NOT_AN_EPIC" | grep -Fq '"no_epic"' \
+grep -Fq '"no_epic"' <<<"$NOT_AN_EPIC" \
     || fail "a non-epic issue returned something other than no_epic: $NOT_AN_EPIC"
 
 echo 'PASS: real bd admitted the Flow epic with its satisfied blocker edge, refused both' \
@@ -335,7 +335,9 @@ measure_rail() {
     BOARD_INSET=$(board_inset "${PRIMARY_WORKSPACE:-}")
     report=$(rail_report "${1:-/output/beads-rail.png}") \
         || fail "the painted board exposed no A2 seam row to measure"
-    STRIP_TOP=$(printf '%s\n' "$report" | head -1)
+    # Not `| head -1`: it can close the pipe on `printf`, and `pipefail` then
+    # ends the script without a word.
+    STRIP_TOP=${report%%$'\n'*}
     RAIL_TRACKS=$(printf '%s\n' "$report" | tail -n +2)
     tracks=$(printf '%s\n' "$RAIL_TRACKS" | wc -l)
     [ "$tracks" -eq 5 ] || fail "the painted rail showed $tracks tracks, not five"
@@ -651,7 +653,7 @@ wait_for_applied_line() {
     [ -n "${result:-}" ] || fail "$issue returned no write result"
     line=${result%% *}
     payload=${result#* }
-    printf '%s\n' "$payload" | grep -Fq '"applied"' \
+    grep -Fq '"applied"' <<<"$payload" \
         || fail "$issue returned non-Applied result: $payload"
     printf '%s\n' "$line"
 }
@@ -943,7 +945,7 @@ xdotool key --clearmodifiers Return
 wait_for_write e2e-detail set_title "$EDITOR_WRITES_BEFORE"
 wait_for_applied e2e-detail "$EDITOR_APPLIED_BEFORE"
 EDITOR_SHOW=$(cd "$PROJECT" && bd show e2e-detail --json)
-printf '%s\n' "$EDITOR_SHOW" | grep -Fq "\"title\": \"$EDITOR_TITLE\"" \
+grep -Fq "\"title\": \"$EDITOR_TITLE\"" <<<"$EDITOR_SHOW" \
     || fail "pointer title edit did not persist exactly once: $EDITOR_SHOW"
 printf '%s\n' \
     'PASS: real pointer editor painted caret and selection, then committed set_title without KeyInput leakage' \
@@ -988,7 +990,7 @@ xdotool click 1
 panel_move_outside
 sleep 0.3
 NONZERO_SHOW=$(cd "$PROJECT" && bd show e2e-detail --json)
-printf '%s\n' "$NONZERO_SHOW" | grep -Fq "\"title\": \"$EDITOR_TITLE\"" \
+grep -Fq "\"title\": \"$EDITOR_TITLE\"" <<<"$NONZERO_SHOW" \
     || fail "GPUI nonzero write replaced last-good detail: $NONZERO_SHOW"
 
 # Timeout convergence must request both board and detail again while the
@@ -1022,7 +1024,7 @@ done
 [ "$(board_request_count)" -gt "$TIMEOUT_BOARD_BEFORE" ] \
     || fail "timeout did not request an authoritative board"
 TIMEOUT_SHOW=$(cd "$PROJECT" && bd show e2e-detail --json)
-printf '%s\n' "$TIMEOUT_SHOW" | grep -Fq "\"title\": \"$EDITOR_TITLE\"" \
+grep -Fq "\"title\": \"$EDITOR_TITLE\"" <<<"$TIMEOUT_SHOW" \
     || fail "GPUI timeout write replaced last-good detail: $TIMEOUT_SHOW"
 printf '%s\n' "$TIMEOUT_SHOW" >/output/beads-write-gpui-final-show.json
 
@@ -1059,11 +1061,11 @@ wait_for_write e2e-ready claim "$CLAIM_BEFORE"
 wait_for_applied e2e-ready "$CLAIM_APPLIED_BEFORE"
 wait_for_lane e2e-ready 2
 CLAIMED=$(cd "$PROJECT" && bd show e2e-ready --json)
-printf '%s\n' "$CLAIMED" | grep -Fq '"status": "in_progress"' \
+grep -Fq '"status": "in_progress"' <<<"$CLAIMED" \
     || fail "Ready drag did not claim through native bd: $CLAIMED"
-printf '%s\n' "$CLAIMED" | grep -Fq '"assignee": "Scribe E2E"' \
+grep -Fq '"assignee": "Scribe E2E"' <<<"$CLAIMED" \
     || fail "native claim did not resolve the local actor: $CLAIMED"
-printf '%s\n' "$CLAIMED" | grep -Eq '"started_at": "[0-9]{4}-[0-9]{2}-[0-9]{2}T' \
+grep -Eq '"started_at": "[0-9]{4}-[0-9]{2}-[0-9]{2}T' <<<"$CLAIMED" \
     || fail "native claim omitted started_at: $CLAIMED"
 
 CLOSE_BEFORE=$(issue_write_count e2e-close close_issue)
@@ -1087,9 +1089,9 @@ wait_for_write e2e-close undo_close "$UNDO_BEFORE"
 UNDO_RESULT_LINE=$(wait_for_applied_line e2e-close "$UNDO_RECORD_BEFORE")
 wait_for_lane_after_result e2e-close 1 "$UNDO_RESULT_LINE"
 REOPENED_DROP=$(cd "$PROJECT" && bd show e2e-close --json)
-printf '%s\n' "$REOPENED_DROP" | grep -Fq '"status": "open"' \
+grep -Fq '"status": "open"' <<<"$REOPENED_DROP" \
     || fail "board-side Undo did not restore open: $REOPENED_DROP"
-if printf '%s\n' "$REOPENED_DROP" | grep -Eq '"closed_at": "'; then
+if grep -Eq '"closed_at": "' <<<"$REOPENED_DROP"; then
     fail "board-side Undo retained closed_at: $REOPENED_DROP"
 fi
 
@@ -1098,9 +1100,9 @@ drag_issue e2e-deferred 1
 wait_for_write e2e-deferred set_status "$DEFER_BEFORE"
 wait_for_lane e2e-deferred 1
 CLEARED=$(cd "$PROJECT" && bd show e2e-deferred --json)
-printf '%s\n' "$CLEARED" | grep -Fq '"status": "open"' \
+grep -Fq '"status": "open"' <<<"$CLEARED" \
     || fail "Backlog drag did not restore open: $CLEARED"
-if printf '%s\n' "$CLEARED" | grep -Eq '"defer_until": "'; then
+if grep -Eq '"defer_until": "' <<<"$CLEARED"; then
     fail "Backlog drag retained defer_until: $CLEARED"
 fi
 
@@ -1121,7 +1123,7 @@ NOTICE_CHANGED=$(crop_diff /output/beads-drag-classifier-before.png \
 [ "${NOTICE_CHANGED:-0}" -ge 1000 ] \
     || fail "classifier-won notice changed only ${NOTICE_CHANGED:-0}px"
 CLASSIFIED=$(cd "$PROJECT" && bd show e2e-classifier --json)
-printf '%s\n' "$CLASSIFIED" | grep -Fq '"status": "open"' \
+grep -Fq '"status": "open"' <<<"$CLASSIFIED" \
     || fail "classifier fixture did not stay open: $CLASSIFIED"
 
 # Same-lane, derived-lane, and collapsed-Blocked drops never enter the write
@@ -1135,7 +1137,7 @@ sleep 0.8
 [ "$(issue_write_count e2e-close)" -eq "$REJECT_BEFORE" ] \
     || fail "rejected or no-op drop queued an issue write"
 REJECTED=$(cd "$PROJECT" && bd show e2e-close --json)
-printf '%s\n' "$REJECTED" | grep -Fq '"status": "open"' \
+grep -Fq '"status": "open"' <<<"$REJECTED" \
     || fail "rejected or no-op drop changed persisted state: $REJECTED"
 
 import -window "$WID" /output/beads-drag-functional.png
@@ -1286,9 +1288,9 @@ drag_issue e2e-deferred 4
 wait_for_write e2e-deferred close_issue "$PINNED_CLOSE_BEFORE"
 wait_for_applied e2e-deferred "$PINNED_APPLIED_BEFORE"
 PINNED_CLOSED=$(cd "$PROJECT" && bd show e2e-deferred --json)
-printf '%s\n' "$PINNED_CLOSED" | grep -Fq '"status": "closed"' \
+grep -Fq '"status": "closed"' <<<"$PINNED_CLOSED" \
     || fail "a drop on the pinned Done lane did not close through bd: $PINNED_CLOSED"
-printf '%s\n' "$PINNED_CLOSED" | grep -Eq '"closed_at": "[0-9]{4}-' \
+grep -Eq '"closed_at": "[0-9]{4}-' <<<"$PINNED_CLOSED" \
     || fail "a Done drop omitted native closed_at: $PINNED_CLOSED"
 
 # The pinned head's own `×` unpins by pointer. Dropping keyboard focus
@@ -1377,7 +1379,7 @@ wait_for_write e2e-ready set_status "$KEY_STATUS_BEFORE"
 wait_for_applied e2e-ready "$KEY_APPLIED_BEFORE"
 wait_for_lane e2e-ready 1
 KEY_MOVED=$(cd "$PROJECT" && bd show e2e-ready --json)
-printf '%s\n' "$KEY_MOVED" | grep -Fq '"status": "open"' \
+grep -Fq '"status": "open"' <<<"$KEY_MOVED" \
     || fail "the keyboard drop on Ready did not reopen through native bd: $KEY_MOVED"
 
 # Escape cancels the next move with no write at all.
@@ -1393,7 +1395,7 @@ sleep 0.8
 [ "$(key_input_count)" -eq "$KEY_INPUT_BEFORE" ] \
     || fail "the keyboard move leaked keystrokes to the pane program"
 CANCELLED=$(cd "$PROJECT" && bd show e2e-ready --json)
-printf '%s\n' "$CANCELLED" | grep -Fq '"status": "open"' \
+grep -Fq '"status": "open"' <<<"$CANCELLED" \
     || fail "the cancelled keyboard move changed persisted state: $CANCELLED"
 
 # Leave the rail as the pointer phases found it: unpin, then drop focus so the
@@ -2057,7 +2059,7 @@ region_measure() {
         BOARD_INSET=$(board_inset "${SECOND_WORKSPACE:-}")
     fi
     report=$(rail_search_board "$REGION_IMAGE" "$REGION_WIDTH") || return 1
-    REGION_TOP=$(printf '%s\n' "$report" | head -1)
+    REGION_TOP=${report%%$'\n'*}
     REGION_TRACKS=$(printf '%s\n' "$report" | tail -n +2)
     tracks=$(printf '%s\n' "$REGION_TRACKS" | wc -l)
     [ "$tracks" -eq 5 ]
@@ -2326,7 +2328,7 @@ sleep 0.8
 # as the oracle for what the board persisted and the painted rail as the oracle
 # for what it allocated.
 #
-# A2-R2's threshold is each active lane's own measured legible header width, so
+# A2-R2's limit applies to an active lane that holds work, so
 # a lane holding nothing is never starved and an empty Backlog or In-progress
 # board can never reach the auto-collapse rule at all. The phases above leave
 # both of those lanes empty, so this one seeds its own card into each: without
