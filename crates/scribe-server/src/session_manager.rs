@@ -1458,9 +1458,10 @@ fn launch_exec_command(
 /// shell exits with the provider status instead of leaving a stray prompt.
 fn tool_exec_args(kind: ShellKind, exec: &str) -> Vec<String> {
     match kind {
-        // Nushell rejects the grouped short form and takes no integration
-        // under any `-c` variant (its vendor autoload is REPL-only).
-        ShellKind::Nushell => vec![String::from("-i"), String::from("-c"), exec.to_owned()],
+        // `nu -c` reads no startup file and no integration, whatever it is
+        // combined with; `-e` runs its text after the same ones a plain tab
+        // reads, the restored environment included.
+        ShellKind::Nushell => vec![String::from("-e"), exec.to_owned()],
         // Zsh and fish schedule their restore-delta apply for the first
         // `precmd` so it lands after the user's rc; such a tab runs its
         // provider before any prompt, so that consumer never runs and both the
@@ -1571,15 +1572,11 @@ fn resume_exec(kind: ShellKind) -> Option<(&'static str, Option<&'static str>)> 
         // zsh's `exec` would run a function or builtin; `command` does not.
         ShellKind::Zsh => Some(("\\command \"$@\"; \\exit $?", Some("scribe-resume"))),
         ShellKind::Fish => Some(("command $argv; exit $status", None)),
-        // `^cat` and `^rm` because users alias `open` and `rm`. Nushell raises
-        // a failing status as an error, and any error behind `-e` would leave
-        // a prompt, so `catch` ends the tab with that status.
+        // `^cat` and `^rm` because users alias `open` and `rm`.
         ShellKind::Nushell => Some((
-            "try { let argv = (^cat $env.SCRIBE_RESUME_ARGS_FILE | from json); \
+            "let argv = (^cat $env.SCRIBE_RESUME_ARGS_FILE | from json); \
              ^rm -f $env.SCRIBE_RESUME_ARGS_FILE; hide-env SCRIBE_RESUME_ARGS_FILE; \
-             run-external ...$argv } catch {|error| \
-             if $error.exit_code? == null { print --stderr $error.rendered }; \
-             exit ($error.exit_code? | default 1) }; exit 0",
+             run-external ...$argv",
             None,
         )),
         // `&` would expand `*` and `~` in an argument, so the process is
@@ -1610,9 +1607,7 @@ fn resume_exec(kind: ShellKind) -> Option<(&'static str, Option<&'static str>)> 
 fn resume_exec_args(kind: ShellKind, program: &ResumeProgram) -> Option<Vec<String>> {
     let (exec, name) = resume_exec(kind)?;
     let mut args = match kind {
-        // `nu -c` reads no startup file, whatever it is combined with; `-e`
-        // runs its text after the same ones a plain tab reads.
-        ShellKind::Nushell => vec![String::from("-e"), exec.to_owned()],
+        ShellKind::Nushell => tool_exec_args(kind, &shell_command_with_exit(kind, exec)),
         _ => tool_exec_args(kind, exec),
     };
     if !reads_resume_args_file(kind) {
@@ -1626,11 +1621,17 @@ fn resume_exec_args(kind: ShellKind, program: &ResumeProgram) -> Option<Vec<Stri
 ///
 /// Pi must occupy command position so shell functions and aliases loaded by
 /// startup files resolve before the external binary. PowerShell exits when its
-/// `-Command` returns, so it needs no explicit exit form.
+/// `-Command` returns, so it needs no explicit exit form. Nushell raises a
+/// failing status as an error, and any error behind `-e` would leave a prompt,
+/// so `catch` ends the tab with that status.
 fn shell_command_with_exit(kind: ShellKind, command: &str) -> String {
     match kind {
         ShellKind::Fish => format!("{command}; exit $status"),
-        ShellKind::Nushell => format!("{command}; exit $env.LAST_EXIT_CODE"),
+        ShellKind::Nushell => format!(
+            "try {{ {command} }} catch {{|error| \
+             if $error.exit_code? == null {{ print --stderr $error.rendered }}; \
+             exit ($error.exit_code? | default 1) }}; exit 0"
+        ),
         ShellKind::PowerShell => command.to_owned(),
         ShellKind::Bash | ShellKind::Zsh | ShellKind::Unknown => format!("{command}; exit $?"),
     }
@@ -2559,11 +2560,10 @@ mod tests {
         // A conversation id is quoted in the language the shell speaks.
         let fish = ai_argv(ShellKind::Fish, None, &claude_targeted);
         assert!(fish[1].ends_with("claude --resume 'it\\'s mine'; exit $status"), "{}", fish[1]);
-        // Nushell rejects the grouped short form.
-        assert_eq!(
-            ai_argv(ShellKind::Nushell, None, &codex_new),
-            ["-i", "-c", "codex; exit $env.LAST_EXIT_CODE"]
-        );
+        // `nu -c` would skip the user's config.
+        let nushell = ai_argv(ShellKind::Nushell, None, &codex_new);
+        assert_eq!(nushell[0], "-e");
+        assert!(nushell[1].starts_with("try { codex } catch "), "{}", nushell[1]);
         // PowerShell speaks neither `-i` nor `exec`, and its `-File` attachment
         // has to be last, so an AI launch drops the script for `-Command`.
         assert_eq!(
@@ -2638,10 +2638,8 @@ mod tests {
         let fish = ai_argv(ShellKind::Fish, None, &launch);
         assert!(fish[1].contains("SCRIBE_RESTORE_ENV_DELTA_FILE"), "{}", fish[1]);
         assert!(fish[1].ends_with("pi; exit $status"), "{}", fish[1]);
-        assert_eq!(
-            ai_argv(ShellKind::Nushell, None, &launch),
-            ["-i", "-c", "pi; exit $env.LAST_EXIT_CODE"]
-        );
+        let nushell = ai_argv(ShellKind::Nushell, None, &launch);
+        assert!(nushell[1].starts_with("try { pi } catch "), "{}", nushell[1]);
         assert_eq!(ai_argv(ShellKind::Unknown, None, &launch), ["-ic", "pi; exit $?"]);
         assert_eq!(
             powershell_command(&ai_argv(ShellKind::PowerShell, Some("/s/scribe.ps1"), &launch)),
@@ -2666,10 +2664,8 @@ mod tests {
         let fish = tool_argv(ShellKind::Fish, None);
         assert!(fish[1].contains("SCRIBE_RESTORE_ENV_DELTA_FILE"), "{}", fish[1]);
         assert!(fish[1].ends_with("pi; exit $status"), "{}", fish[1]);
-        assert_eq!(
-            tool_argv(ShellKind::Nushell, None),
-            ["-i", "-c", "pi; exit $env.LAST_EXIT_CODE"]
-        );
+        let nushell = tool_argv(ShellKind::Nushell, None);
+        assert!(nushell[1].starts_with("try { pi } catch "), "{}", nushell[1]);
         assert_eq!(tool_argv(ShellKind::Unknown, None), ["-ic", "pi; exit $?"]);
         assert_eq!(
             powershell_command(&tool_argv(ShellKind::PowerShell, Some("/s/scribe.ps1"))),
@@ -3812,6 +3808,40 @@ mod tests_apply_shells {
             let missing = command.output().expect("run shell without program");
             assert!(!missing.status.success(), "{shell} hid a missing program");
         }
+        std::fs::remove_dir_all(&dir).expect("clean scratch dir");
+    }
+
+    /// An AI tab has to resolve its provider the way the tab beside it would,
+    /// through the user's config, and still end with the provider's status.
+    // @lat: [[server#Server#Sessions#Session Creation#Tool tabs are plain tabs that run through their shell]]
+    #[test]
+    fn a_nushell_tool_tab_reads_the_user_s_config() {
+        if !interpreter_available("nu") {
+            return;
+        }
+        let dir = scratch_dir("nu-tool");
+        let config = dir.join("nushell");
+        std::fs::create_dir_all(&config).expect("config dir");
+        std::fs::write(
+            config.join("config.nu"),
+            "$env.RC_RAN = 'yes'\ndef provider [] { ^sh -c 'printf %s \"$RC_RAN\" > \"$OUT\"; exit 7' }\n",
+        )
+        .expect("write config");
+        let exec = super::shell_command_with_exit(ShellKind::Nushell, "provider");
+        let mut command = Command::new("nu");
+        command
+            .args(super::tool_exec_args(ShellKind::Nushell, &exec))
+            .env("HOME", &dir)
+            .env("XDG_CONFIG_HOME", &dir)
+            .env("OUT", dir.join("out"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        scrub_desktop_env(&mut command);
+        let result = command.output().expect("run nu");
+        let recorded = std::fs::read_to_string(dir.join("out")).unwrap_or_default();
+        assert_eq!(recorded, "yes", "{}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(result.status.code(), Some(7));
         std::fs::remove_dir_all(&dir).expect("clean scratch dir");
     }
 

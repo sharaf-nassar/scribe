@@ -2849,7 +2849,8 @@ A focused terminal consumes plain Tab and Shift+Tab as PTY input (`\t` /
 gate. Titlebar controls keep their own key handlers, so traversal continues to
 work from any focused chrome stop.
 
-Enter or Space activates the focused control. On a tab, Left/Right move focus
+Enter or Space activates the focused control once, and the press never goes on
+to the terminal. On a tab, Left/Right move focus
 between tabs, while Ctrl+Shift+Left/Right reorders the focused tab and retains
 focus on it; neither route reaches the PTY. Closing a focused tab preserves
 the active-tab invariant; the nearest remaining tab receives focus, while GPUI

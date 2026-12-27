@@ -6371,6 +6371,12 @@ It is dropped when it arrives while a region shows a tab of a project the region
 
 The real board E2E used to miss a Beads button after a split in about one run of six on a busy machine, because nothing asked again.
 
+### Titlebar controls answer Enter once
+
+Pressing and releasing Enter on the magnifier, the equalize button, a tab's Beads button or an empty region's one raises its event exactly once, and the press never reaches the window's root, which would type it into the terminal.
+
+GPUI turns the release into the click, so a control that also acts on the press runs twice.
+
 ### Lower region tab bar keyboard access
 
 A lower region's tabs answer the titlebar's keys, on focus handles that outlive a repaint and leave with their tab.

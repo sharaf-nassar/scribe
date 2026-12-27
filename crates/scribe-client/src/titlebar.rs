@@ -22,6 +22,7 @@ use gpui::{
 };
 use scribe_common::ids::{SessionId, WorkspaceId};
 
+use crate::button::stop_activation_key;
 use crate::painted_tabs::PaintedTabs;
 use crate::tab_bar::{
     GroupBadge, TabBarColors, TabData, TabDevice, TabShown, flash_blend, lifted_tone, pill_fill,
@@ -1626,14 +1627,10 @@ impl TitlebarView {
             .on_click(
                 cx.listener(move |_, _, _window, ctx| ctx.emit(TitlebarEvent::MirrorTab(index))),
             )
-            .on_key_down(cx.listener(move |_, event: &KeyDownEvent, window, ctx| {
+            // GPUI turns the release of Enter or Space into `on_click`.
+            .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, ctx| {
                 ctx.stop_propagation();
-                if Self::focus_next_or_previous(event, window, ctx) {
-                    return;
-                }
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    ctx.emit(TitlebarEvent::MirrorTab(index));
-                }
+                Self::focus_next_or_previous(event, window, ctx);
             }))
             .into_any_element()
     }
@@ -1764,10 +1761,9 @@ impl TitlebarView {
         &self,
         button: IconButton,
         cx: &mut Context<Self>,
-        on_click: impl Fn(&mut Context<Self>) + Clone + 'static,
+        on_click: impl Fn(&mut Context<Self>) + 'static,
     ) -> AnyElement {
         let hover_bg = self.colors.gradient_top;
-        let key_activate = on_click.clone();
         let IconButton { id, glyph, label, focus, focused } = button;
         div()
             .id(id)
@@ -1789,14 +1785,10 @@ impl TitlebarView {
                 win.focus(&focus, ctx);
                 on_click(ctx);
             }))
-            .on_key_down(cx.listener(move |_, event: &KeyDownEvent, win, ctx| {
+            // GPUI turns the release of Enter or Space into `on_click`.
+            .on_key_down(cx.listener(|_, event: &KeyDownEvent, win, ctx| {
                 ctx.stop_propagation();
-                if Self::focus_next_or_previous(event, win, ctx) {
-                    return;
-                }
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    key_activate(ctx);
-                }
+                Self::focus_next_or_previous(event, win, ctx);
             }))
             .into_any_element()
     }
@@ -1998,6 +1990,7 @@ impl TitlebarView {
             .on_mouse_down(MouseButton::Left, |_, _window, ctx| {
                 ctx.stop_propagation();
             })
+            .on_key_down(stop_activation_key)
             .on_click(cx.listener(move |_this, _, window, ctx| {
                 window.focus(&focus, ctx);
                 ctx.emit(TitlebarEvent::ToggleBeadsBoard { index });
@@ -2106,6 +2099,7 @@ impl TitlebarView {
                     .on_mouse_down(MouseButton::Left, |_, _window, ctx| {
                         ctx.stop_propagation();
                     })
+                    .on_key_down(stop_activation_key)
                     .on_click(cx.listener(move |_this, _, window, ctx| {
                         window.focus(&focus, ctx);
                         ctx.emit(TitlebarEvent::ToggleStandaloneBeadsBoard(workspace_id));
@@ -2667,6 +2661,71 @@ mod tests {
             assert_eq!(bar.tabs()[2].title, "tab-2");
         });
         assert_eq!(log.lock().unwrap().as_slice(), &[TitlebarEvent::ReorderTab { from: 0, to: 1 }]);
+    }
+
+    /// The titlebar under a root that counts the presses reaching it, which is
+    /// where the window sends a key on to the terminal.
+    struct KeyHost {
+        bar: Entity<TitlebarView>,
+        leaked: usize,
+    }
+
+    impl gpui::Render for KeyHost {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::prelude::*;
+
+            gpui::div()
+                .size_full()
+                .on_key_down(cx.listener(|host, _: &gpui::KeyDownEvent, _, _| host.leaked += 1))
+                .child(self.bar.clone())
+        }
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Titlebar controls answer Enter once]]
+    #[gpui::test]
+    fn enter_activates_a_control_once_and_is_never_typed(cx: &mut TestAppContext) {
+        let (bar, log) = titlebar_with_tabs(1, cx);
+        let workspace_id = WorkspaceId::new();
+        let stops = bar.update(cx, |bar, cx| {
+            let badge =
+                GroupBadge { label: "scribe".to_owned(), accent: bar.colors.accent, beads: true };
+            let mut tabs = bar.tabs.clone();
+            tabs[0].badge = Some(badge.clone());
+            bar.set_tabs(tabs, cx);
+            bar.set_standalone_badges(
+                vec![StandaloneBadge { workspace_id, region_x: 600.0, badge }],
+                cx,
+            );
+            bar.set_show_equalize(true, cx);
+            [
+                (bar.tab_mirror_focus_handles[0].clone(), TitlebarEvent::MirrorTab(0)),
+                (bar.equalize_focus_handle.clone(), TitlebarEvent::Equalize),
+                (bar.beads_focus_handles[0].clone(), TitlebarEvent::ToggleBeadsBoard { index: 0 }),
+                (
+                    bar.standalone_beads_focus_handles[0].clone(),
+                    TitlebarEvent::ToggleStandaloneBeadsBoard(workspace_id),
+                ),
+            ]
+        });
+        let (host, visual) = cx.add_window_view(|_, _| KeyHost { bar, leaked: 0 });
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        for (focus, event) in stops {
+            log.lock().unwrap().clear();
+            visual.update(|window, app| window.focus(&focus, app));
+            visual.run_until_parked();
+            visual.simulate_event(gpui::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            visual.simulate_event(gpui::KeyUpEvent { keystroke: keystroke.clone() });
+            assert_eq!(*log.lock().unwrap(), [event]);
+            assert_eq!(host.read_with(visual, |host, _| host.leaked), 0, "{event:?} was typed");
+        }
     }
 
     #[gpui::test]
