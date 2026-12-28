@@ -49,6 +49,10 @@ pub enum StateError {
     /// TOML serialization failure.
     #[error("TOML serialize error: {0}")]
     Serialize(#[from] toml::ser::Error),
+    /// Another window still held the restore index when the wait ran out.
+    /// Nothing was written; the caller may try again.
+    #[error("the restore index is in use by another window")]
+    LockBusy,
 }
 
 /// How a window was last displayed.
@@ -127,6 +131,29 @@ pub struct SavedRect {
 /// when the user later runs on X11. `titlebar_normalized` defaults to `false`
 /// so legacy files written by the old client trigger the one-time
 /// geometry-compat normalization.
+/// What a window remembers about its Beads boards across a restart: which are
+/// pinned open, which collapsed lane is pinned, the boards resized away from
+/// the default height, and the window-wide text scale.
+///
+/// The four travel together everywhere: the board store produces them, the
+/// geometry record persists them and the board store takes them back. Before
+/// this type each was threaded separately through a builder here, a getter in
+/// the capture and a line in each of the two restore sites, and a new one
+/// meant finding all of those. The record still stores them as its own four
+/// keys, so the file is unchanged; a new piece of furniture is a field here, a
+/// key there, and the two conversions between them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoardFurniture {
+    /// Workspaces whose board is pinned open.
+    pub pinned: Vec<WorkspaceId>,
+    /// Workspaces whose collapsed Blocked or Done lane is pinned open.
+    pub lane_pinned: Vec<(WorkspaceId, BeadsIssueQueue)>,
+    /// Non-default board heights, in whole logical pixels.
+    pub heights: Vec<(WorkspaceId, u16)>,
+    /// The text scale, as 0.1 steps from 1.0.
+    pub text_scale_steps: i8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowGeometry {
     pub x: Option<i32>,
@@ -258,38 +285,33 @@ impl WindowGeometry {
         Self { zoom, ..self }
     }
 
-    /// The same record with the workspaces whose boards are pinned open.
+    /// The same record with the window's Beads board furniture filled in.
     ///
     /// A sibling of [`Self::at_zoom`], captured the same way and for the same
-    /// reason: it rides the frame's equality check, so a pin arms the debounce
-    /// exactly as a move or a resize does and there is no second write path.
+    /// reason: it rides the frame's equality check, so a pin, a resized board
+    /// or a text-scale step arms the debounce exactly as a move or a resize
+    /// does and there is no second write path.
     #[must_use]
-    pub fn with_pinned_boards(self, beads_pinned: Vec<WorkspaceId>) -> Self {
-        Self { beads_pinned, ..self }
+    pub fn with_boards(self, boards: BoardFurniture) -> Self {
+        Self {
+            beads_pinned: boards.pinned,
+            beads_lane_pinned: boards.lane_pinned,
+            beads_heights: boards.heights,
+            beads_text_scale_steps: boards.text_scale_steps,
+            ..self
+        }
     }
 
-    /// The same record with the workspaces whose collapsed lane is pinned
-    /// open, and which queue.
-    ///
-    /// A sibling of [`Self::with_pinned_boards`], captured the same way and for
-    /// the same reason: it rides the frame's equality check, so a lane pin
-    /// arms the debounce exactly as a board pin does and there is no second
-    /// write path.
+    /// The Beads board furniture this record carries, for
+    /// [`crate::beads_board::BeadsBoards::restore`].
     #[must_use]
-    pub fn with_pinned_lanes(self, beads_lane_pinned: Vec<(WorkspaceId, BeadsIssueQueue)>) -> Self {
-        Self { beads_lane_pinned, ..self }
-    }
-
-    /// The same record with non-default per-workspace board heights.
-    #[must_use]
-    pub fn with_board_heights(self, beads_heights: Vec<(WorkspaceId, u16)>) -> Self {
-        Self { beads_heights, ..self }
-    }
-
-    /// The same record with the window-wide board text scale step.
-    #[must_use]
-    pub fn at_board_text_scale(self, beads_text_scale_steps: i8) -> Self {
-        Self { beads_text_scale_steps, ..self }
+    pub fn boards(&self) -> BoardFurniture {
+        BoardFurniture {
+            pinned: self.beads_pinned.clone(),
+            lane_pinned: self.beads_lane_pinned.clone(),
+            heights: self.beads_heights.clone(),
+            text_scale_steps: self.beads_text_scale_steps,
+        }
     }
 
     /// The origin a restore re-asserts, or `None` when none was captured.
@@ -739,7 +761,12 @@ impl WindowRegistry {
             std::fs::create_dir_all(parent)?;
         }
         let content = toml::to_string_pretty(geom)?;
-        std::fs::write(&path, content)?;
+        // Through a temp file, fsync and rename, like the config and the
+        // restore snapshots: written in place, a crash or a full disk left a
+        // truncated record, which does not parse, and the window came back at
+        // the default size without its zoom or its board pins.
+        scribe_common::config::write_atomic(&path, content.as_bytes())
+            .map_err(|error| StateError::Io(std::io::Error::other(error)))?;
         tracing::debug!(path = %path.display(), %window_id, "window geometry saved");
         Ok(())
     }
@@ -1195,7 +1222,8 @@ titlebar_normalized = true
         // Taken with `restore_rect` present: an array is a bare key, and one
         // written after a table would be read back as part of it.
         let pinned = vec![WorkspaceId::new(), WorkspaceId::new()];
-        let geom = captured.with_pinned_boards(pinned.clone());
+        let geom = captured
+            .with_boards(BoardFurniture { pinned: pinned.clone(), ..BoardFurniture::default() });
         assert!(geom.restore_rect.is_some(), "the round trip needs the table present");
         let text = toml::to_string_pretty(&geom).expect("serialize");
         assert_eq!(toml::from_str::<WindowGeometry>(&text).expect("round-trip"), geom, "{text}");
@@ -1230,7 +1258,10 @@ titlebar_normalized = true
             (WorkspaceId::new(), BeadsIssueQueue::Blocked),
             (WorkspaceId::new(), BeadsIssueQueue::Done),
         ];
-        let geom = captured.with_pinned_lanes(pinned.clone());
+        let geom = captured.with_boards(BoardFurniture {
+            lane_pinned: pinned.clone(),
+            ..BoardFurniture::default()
+        });
         assert!(geom.restore_rect.is_some(), "the round trip needs the table present");
         let text = toml::to_string_pretty(&geom).expect("serialize");
         assert_eq!(toml::from_str::<WindowGeometry>(&text).expect("round-trip"), geom, "{text}");
@@ -1256,7 +1287,11 @@ titlebar_normalized = true
             }),
         );
         let heights = vec![(WorkspaceId::new(), 116), (WorkspaceId::new(), 420)];
-        let geom = captured.with_board_heights(heights.clone()).at_board_text_scale(6);
+        let geom = captured.with_boards(BoardFurniture {
+            heights: heights.clone(),
+            text_scale_steps: 6,
+            ..BoardFurniture::default()
+        });
         let text = toml::to_string_pretty(&geom).expect("serialize");
         assert_eq!(toml::from_str::<WindowGeometry>(&text).expect("round-trip"), geom, "{text}");
         assert_eq!(geom.beads_heights, heights);
@@ -1266,6 +1301,104 @@ titlebar_normalized = true
             toml::from_str("width = 800\nheight = 600\n").expect("parse legacy toml");
         assert!(legacy.beads_heights.is_empty());
         assert_eq!(legacy.beads_text_scale_steps, 0);
+    }
+
+    /// A record with every field set, board furniture included.
+    fn full_record() -> (WindowGeometry, BoardFurniture) {
+        let furniture = BoardFurniture {
+            pinned: vec![WorkspaceId::new()],
+            lane_pinned: vec![(WorkspaceId::new(), BeadsIssueQueue::Done)],
+            heights: vec![(WorkspaceId::new(), 240)],
+            text_scale_steps: -2,
+        };
+        let record = WindowGeometry {
+            x: Some(40),
+            y: Some(60),
+            monitor_name: Some("DP-1".to_owned()),
+            desktop: Some(2),
+            restore_rect: Some(SavedRect { x: Some(10), y: Some(20), width: 800, height: 600 }),
+            ..WindowGeometry::default()
+        }
+        .at_zoom(3)
+        .with_boards(furniture.clone());
+        (record, furniture)
+    }
+
+    // @lat: [[test#Window geometry compat#The record's keys are a file format]]
+    #[test]
+    fn the_record_is_written_under_the_keys_it_always_had() {
+        let (record, furniture) = full_record();
+        assert_eq!(record.boards(), furniture, "furniture goes in and comes out whole");
+
+        // The keys of a record on disk, in the order they are written. Records
+        // from every earlier build are read back by these names, so a rename
+        // or a regrouping here is a file-format change, not a refactor.
+        let text = toml::to_string_pretty(&record).expect("serialize");
+        let table = text.split("\n[").next().unwrap_or_default();
+        let keys: Vec<&str> =
+            table.lines().filter_map(|line| line.split_once(" = ")).map(|(key, _)| key).collect();
+        assert_eq!(
+            keys,
+            [
+                "x",
+                "y",
+                "width",
+                "height",
+                "state",
+                "restore_state",
+                "monitor_name",
+                "desktop",
+                "titlebar_normalized",
+                "zoom",
+                "beads_pinned",
+                "beads_lane_pinned",
+                "beads_heights",
+                "beads_text_scale_steps",
+            ],
+            "{text}"
+        );
+        assert!(text.contains("\n[restore_rect]\n"), "the one table comes last: {text}");
+        assert_eq!(toml::from_str::<WindowGeometry>(&text).expect("round-trip"), record);
+    }
+
+    // @lat: [[test#Window geometry compat#A save replaces the record whole]]
+    #[test]
+    fn a_save_replaces_the_record_and_never_rewrites_it_in_place() {
+        let dir = std::env::temp_dir().join(format!("scribe-geometry-save-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let registry = WindowRegistry { dir: Some(dir.clone()) };
+        let window = WindowId::new();
+        let (first, _) = full_record();
+        registry.save(window, &first).expect("first save");
+        let path = registry.window_path(window).expect("record path");
+
+        // A second name for the file as first written stands in for a reader
+        // that has it open, and for what a crash mid-save would leave behind.
+        let held = dir.join("held-open");
+        std::fs::hard_link(&path, &held).expect("second name for the first record");
+        let second = first.clone().at_zoom(-4);
+        registry.save(window, &second).expect("second save");
+
+        // Written in place, the old name would now show the new bytes, and for
+        // a moment none at all. Renamed over, it still holds the whole first
+        // record and the path holds the whole second.
+        let read = |file: &std::path::Path| {
+            toml::from_str::<WindowGeometry>(&std::fs::read_to_string(file).expect("read"))
+                .expect("a complete record")
+        };
+        assert_eq!(read(&held), first);
+        assert_eq!(read(&path), second);
+        // And no temp file is left beside it.
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .expect("list")
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .collect();
+        names.sort();
+        let mut expected =
+            vec![held.file_name().map(ToOwned::to_owned), path.file_name().map(ToOwned::to_owned)];
+        expected.sort();
+        assert_eq!(names.into_iter().map(Some).collect::<Vec<_>>(), expected);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     // @lat: [[test#Window geometry compat#A window off the layout is clamped back onto it]]

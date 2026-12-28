@@ -1,0 +1,1538 @@
+diff --git a/gpui/Cargo.toml b/gpui/Cargo.toml
+index bcf992a5316d893a69753c697023417eb7bfb800..8fd1aaf802fd505c422a31dab4e85724ba31cfdb 100644
+--- a/gpui/Cargo.toml
++++ b/gpui/Cargo.toml
+@@ -12,30 +12,25 @@ readme = "README.md"
+ keywords = ["desktop", "gui", "immediate"]
+ categories = ["gui"]
+ 
+-
+ [lints]
+ workspace = true
+ 
+ [features]
+ default = ["font-kit", "wayland", "x11", "windows-manifest"]
+ test-support = [
+-    "leak-detection",
+-    "collections/test-support",
+-    "http_client/test-support",
+-    "wayland",
+-    "x11",
+-    "proptest",
++  "leak-detection",
++  "collections/test-support",
++  "http_client/test-support",
++  "wayland",
++  "x11",
++  "proptest",
+ ]
+ bench = ["test-support", "dep:criterion", "dep:hdrhistogram"]
+ inspector = ["gpui_macros/inspector"]
+ leak-detection = ["backtrace"]
+ wayland = []
+-x11 = [
+-    "scap?/x11",
+-]
+-screen-capture = [
+-    "scap",
+-]
++x11 = ["scap?/x11"]
++screen-capture = ["scap"]
+ windows-manifest = ["dep:embed-resource"]
+ input-latency-histogram = ["dep:hdrhistogram"]
+ profiler = []
+@@ -109,7 +104,6 @@ heapless.workspace = true
+ getrandom = { version = "0.3.4", features = ["wasm_js"] }
+ uuid = { workspace = true, features = ["js"] }
+ 
+-
+ [target.'cfg(target_os = "macos")'.dependencies]
+ block = "0.1"
+ cocoa.workspace = true
+@@ -137,11 +131,11 @@ pathfinder_geometry = "0.5"
+ [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))'.dependencies]
+ scap = { workspace = true, optional = true }
+ 
+-
+-
+ [target.'cfg(target_os = "windows")'.dependencies]
+-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Power"] }
+-
++windows = { version = "0.61", features = [
++  "Win32_Foundation",
++  "Win32_System_Power",
++] }
+ 
+ [dev-dependencies]
+ backtrace.workspace = true
+@@ -169,96 +163,3 @@ embed-resource = { version = "3.0", optional = true }
+ [target.'cfg(target_os = "macos")'.build-dependencies]
+ bindgen = "0.71"
+ cbindgen = { version = "0.28.0", default-features = false }
+-
+-
+-
+-
+-
+-
+-[[example]]
+-name = "hello_world"
+-path = "examples/hello_world.rs"
+-
+-[[example]]
+-name = "move_entity_between_windows"
+-path = "examples/move_entity_between_windows.rs"
+-
+-[[example]]
+-name = "image"
+-path = "examples/image/image.rs"
+-
+-[[example]]
+-name = "input"
+-path = "examples/input.rs"
+-
+-[[example]]
+-name = "on_window_close_quit"
+-path = "examples/on_window_close_quit.rs"
+-
+-[[example]]
+-name = "window_movable"
+-path = "examples/window_movable.rs"
+-
+-[[example]]
+-name = "opacity"
+-path = "examples/opacity.rs"
+-
+-[[example]]
+-name = "pattern"
+-path = "examples/pattern.rs"
+-
+-[[example]]
+-name = "set_menus"
+-path = "examples/set_menus.rs"
+-
+-[[example]]
+-name = "shadow"
+-path = "examples/shadow.rs"
+-
+-[[example]]
+-name = "svg"
+-path = "examples/svg/svg.rs"
+-
+-[[example]]
+-name = "tab_stop"
+-path = "examples/tab_stop.rs"
+-
+-[[example]]
+-name = "text"
+-path = "examples/text.rs"
+-
+-[[example]]
+-name = "text_wrapper"
+-path = "examples/text_wrapper.rs"
+-
+-[[example]]
+-name = "tree"
+-path = "examples/tree.rs"
+-
+-[[example]]
+-name = "uniform_list"
+-path = "examples/uniform_list.rs"
+-
+-[[example]]
+-name = "window_shadow"
+-path = "examples/window_shadow.rs"
+-
+-[[example]]
+-name = "grid_layout"
+-path = "examples/grid_layout.rs"
+-
+-[[example]]
+-name = "list_example"
+-path = "examples/list_example.rs"
+-
+-[[example]]
+-name = "mouse_pressure"
+-path = "examples/mouse_pressure.rs"
+-
+-[[example]]
+-name = "a11y"
+-path = "examples/a11y.rs"
+-
+-[[example]]
+-name = "view_example"
+-path = "examples/view_example/view_example_main.rs"
+diff --git a/gpui/src/scene.rs b/gpui/src/scene.rs
+index ea2ad7b2b9051918820ea777793054ca6c8b0e06..13975978fc3214bd507a1edce19f3d5ebeca7c94 100644
+--- a/gpui/src/scene.rs
++++ b/gpui/src/scene.rs
+@@ -50,6 +50,26 @@ pub struct Scene {
+     pub subpixel_sprites: Vec<SubpixelSprite>,
+     pub polychrome_sprites: Vec<PolychromeSprite>,
+     pub surfaces: Vec<PaintSurface>,
++    #[cfg(target_os = "linux")]
++    pub retained_layers: Vec<RetainedLayer>,
++}
++
++/// An immutable terminal paint capture, composited atomically by Linux WGPU.
++#[cfg(target_os = "linux")]
++#[derive(Clone)]
++pub struct RetainedLayer {
++    /// Stable view owning at most one retained base.
++    pub owner: crate::EntityId,
++    /// Unique capture generation, including geometry and style invalidations.
++    pub revision: u64,
++    /// Outward-rounded capture envelope in window device pixels.
++    pub bounds: Bounds<ScaledPixels>,
++    /// Original clipping envelope.
++    pub content_mask: ContentMask<ScaledPixels>,
++    /// Outer scene ordering slot.
++    pub order: DrawOrder,
++    /// Finished scene with supported, non-nested primitives only.
++    pub scene: std::sync::Arc<Scene>,
+ }
+ 
+ #[expect(missing_docs)]
+@@ -66,6 +86,23 @@ impl Scene {
+         self.subpixel_sprites.clear();
+         self.polychrome_sprites.clear();
+         self.surfaces.clear();
++        #[cfg(target_os = "linux")]
++        self.retained_layers.clear();
++    }
++
++    #[cfg(target_os = "linux")]
++    pub(crate) fn inside_paint_layer(&self) -> bool {
++        !self.layer_stack.is_empty()
++    }
++
++    #[cfg(target_os = "linux")]
++    pub(crate) fn supports_retained_capture(&self) -> bool {
++        self.shadows.is_empty()
++            && self.paths.is_empty()
++            && self.subpixel_sprites.is_empty()
++            && self.surfaces.is_empty()
++            && self.retained_layers.is_empty()
++            && self.layer_stack.is_empty()
+     }
+ 
+     pub fn len(&self) -> usize {
+@@ -133,6 +170,11 @@ impl Scene {
+                 surface.order = order;
+                 self.surfaces.push(surface.clone());
+             }
++            #[cfg(target_os = "linux")]
++            Primitive::RetainedLayer(layer) => {
++                layer.order = order;
++                self.retained_layers.push(layer.clone());
++            }
+         }
+         self.paint_operations
+             .push(PaintOperation::Primitive(primitive));
+@@ -153,13 +195,32 @@ impl Scene {
+         self.quads.sort_by_key(|quad| quad.order);
+         self.paths.sort_by_key(|path| path.order);
+         self.underlines.sort_by_key(|underline| underline.order);
++        // Sprites are grouped by the atlas *texture* they sample, not by
++        // their individual tile.
++        //
++        // A tile id records where a glyph landed in the atlas, which depends on
++        // the order glyphs were first rasterized, and that order varies between
++        // launches: identical sessions were measured allocating 86 shared
++        // glyphs at different origins, diverging as early as the ninth miss.
++        // Sorting on it reordered equal-order sprites from run to run, and
++        // blending overlapping sprites in a different sequence left rounding
++        // differences of one channel level, so two launches of one binary
++        // disagreed in 56-78 pixels. That denies any exact-pixel oracle.
++        //
++        // The batch iterator only needs sprites sharing a texture to be
++        // contiguous, and `sort_by_key` is stable, so keying on the texture
++        // index keeps batching intact while ties hold their paint order. Glyph
++        // rasterization is already deterministic: every glyph sampled across
++        // those launches had an identical bitmap checksum.
+         self.monochrome_sprites
+-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
++            .sort_by_key(|sprite| (sprite.order, sprite.tile.texture_id.index));
+         self.subpixel_sprites
+-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
++            .sort_by_key(|sprite| (sprite.order, sprite.tile.texture_id.index));
+         self.polychrome_sprites
+-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
++            .sort_by_key(|sprite| (sprite.order, sprite.tile.texture_id.index));
+         self.surfaces.sort_by_key(|surface| surface.order);
++        #[cfg(target_os = "linux")]
++        self.retained_layers.sort_by_key(|layer| layer.order);
+     }
+ 
+     #[cfg_attr(
+@@ -187,6 +248,10 @@ impl Scene {
+             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
+             surfaces_start: 0,
+             surfaces_iter: self.surfaces.iter().peekable(),
++            #[cfg(target_os = "linux")]
++            retained_layers_start: 0,
++            #[cfg(target_os = "linux")]
++            retained_layers_iter: self.retained_layers.iter().peekable(),
+         }
+     }
+ }
+@@ -209,6 +274,8 @@ pub(crate) enum PrimitiveKind {
+     SubpixelSprite,
+     PolychromeSprite,
+     Surface,
++    #[cfg(target_os = "linux")]
++    RetainedLayer,
+ }
+ 
+ pub(crate) enum PaintOperation {
+@@ -228,6 +295,8 @@ pub enum Primitive {
+     SubpixelSprite(SubpixelSprite),
+     PolychromeSprite(PolychromeSprite),
+     Surface(PaintSurface),
++    #[cfg(target_os = "linux")]
++    RetainedLayer(RetainedLayer),
+ }
+ 
+ #[expect(missing_docs)]
+@@ -242,6 +311,8 @@ impl Primitive {
+             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
+             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
+             Primitive::Surface(surface) => &surface.bounds,
++            #[cfg(target_os = "linux")]
++            Primitive::RetainedLayer(layer) => &layer.bounds,
+         }
+     }
+ 
+@@ -255,6 +326,8 @@ impl Primitive {
+             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
+             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
+             Primitive::Surface(surface) => &surface.content_mask,
++            #[cfg(target_os = "linux")]
++            Primitive::RetainedLayer(layer) => &layer.content_mask,
+         }
+     }
+ }
+@@ -283,6 +356,10 @@ struct BatchIterator<'a> {
+     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
+     surfaces_start: usize,
+     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
++    #[cfg(target_os = "linux")]
++    retained_layers_start: usize,
++    #[cfg(target_os = "linux")]
++    retained_layers_iter: Peekable<slice::Iter<'a, RetainedLayer>>,
+ }
+ 
+ impl<'a> Iterator for BatchIterator<'a> {
+@@ -316,6 +393,11 @@ impl<'a> Iterator for BatchIterator<'a> {
+                 self.surfaces_iter.peek().map(|s| s.order),
+                 PrimitiveKind::Surface,
+             ),
++            #[cfg(target_os = "linux")]
++            (
++                self.retained_layers_iter.peek().map(|layer| layer.order),
++                PrimitiveKind::RetainedLayer,
++            ),
+         ];
+         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
+ 
+@@ -461,6 +543,13 @@ impl<'a> Iterator for BatchIterator<'a> {
+                 self.surfaces_start = surfaces_end;
+                 Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
+             }
++            #[cfg(target_os = "linux")]
++            PrimitiveKind::RetainedLayer => {
++                let start = self.retained_layers_start;
++                self.retained_layers_iter.next();
++                self.retained_layers_start += 1;
++                Some(PrimitiveBatch::RetainedLayers(start..start + 1))
++            }
+         }
+     }
+ }
+@@ -477,6 +566,8 @@ impl<'a> Iterator for BatchIterator<'a> {
+ pub enum PrimitiveBatch {
+     Shadows(Range<usize>),
+     Quads(Range<usize>),
++    #[cfg(target_os = "linux")]
++    RetainedLayers(Range<usize>),
+     Paths(Range<usize>),
+     Underlines(Range<usize>),
+     MonochromeSprites {
+diff --git a/gpui/src/window.rs b/gpui/src/window.rs
+index 4c8b4651c8c2a24d8fc275f950665f669e77f331..231ccd2ad47c0b3e0e84662081df694a1e5d2ee4 100644
+--- a/gpui/src/window.rs
++++ b/gpui/src/window.rs
+@@ -3737,6 +3737,56 @@ impl Window {
+         result
+     }
+ 
++    /// Capture one paint-only base per view for Linux GPU texture retention.
++    ///
++    /// Existing layer scopes and unsupported primitives retain direct painting.
++    /// Bounds must conservatively enclose the closure's clipped output. Input
++    /// handlers and element trees must remain outside this paint-only closure.
++    #[cfg(target_os = "linux")]
++    pub fn paint_retained_layer(&mut self, bounds: Bounds<Pixels>, paint: impl FnOnce(&mut Self)) {
++        use std::sync::atomic::{AtomicU64, Ordering};
++        static REVISION: AtomicU64 = AtomicU64::new(1);
++        self.invalidator.debug_assert_paint();
++        let clipped = bounds.intersect(&self.content_mask().bounds);
++        if clipped.is_empty() || self.next_frame.scene.inside_paint_layer() {
++            paint(self);
++            return;
++        }
++        let bounds = self.cover_bounds(clipped);
++        let content_mask = self.snapped_content_mask();
++        let outer = std::mem::take(&mut self.next_frame.scene);
++        paint(self);
++        let mut inner = std::mem::replace(&mut self.next_frame.scene, outer);
++        if !inner.supports_retained_capture() {
++            self.next_frame.scene.replay(0..inner.len(), &inner);
++            return;
++        }
++        inner.finish();
++        let owner = self.current_view();
++        // The renderer caches one texture per owner; a second layer would
++        // evict the first every frame and silently paint direct.
++        debug_assert!(
++            !self
++                .next_frame
++                .scene
++                .retained_layers
++                .iter()
++                .any(|layer| layer.owner == owner),
++            "a view may paint at most one retained layer per frame"
++        );
++        let layer = crate::RetainedLayer {
++            owner,
++            revision: REVISION.fetch_add(1, Ordering::Relaxed),
++            bounds,
++            content_mask,
++            order: 0,
++            scene: std::sync::Arc::new(inner),
++        };
++        self.next_frame
++            .scene
++            .insert_primitive(crate::Primitive::RetainedLayer(layer));
++    }
++
+     /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current
+     /// z-index. Inset shadows are skipped; paint those with [`Self::paint_inset_shadows`]
+     /// after the element's background so they layer on top of the fill.
+diff --git a/gpui_wgpu/Cargo.toml b/gpui_wgpu/Cargo.toml
+index 61a5746df35c6abab124642f6a29dbc7d95b23e5..b0da375b17054f4a1288106cbee6420fa390958b 100644
+--- a/gpui_wgpu/Cargo.toml
++++ b/gpui_wgpu/Cargo.toml
+@@ -48,7 +48,3 @@ js-sys = "0.3"
+ 
+ [dev-dependencies]
+ criterion.workspace = true
+-
+-[[bench]]
+-name = "layout_line"
+-harness = false
+diff --git a/gpui_wgpu/src/cosmic_text_system.rs b/gpui_wgpu/src/cosmic_text_system.rs
+index 735a052a553eaf669474a8df3248aa28240a876a..bbb10b10e79f1a7d560ba50855f85649cd50b7cc 100644
+--- a/gpui_wgpu/src/cosmic_text_system.rs
++++ b/gpui_wgpu/src/cosmic_text_system.rs
+@@ -291,7 +291,10 @@ impl CosmicTextSystemState {
+                 "Segoe Fluent Icons",
+             ];
+ 
++            // @lat: [[rendering#GPUI Cell-Accurate Paint Path#Font Fallbacks#Color Emoji Face Admission]]
++            // Emoji faces need not contain Latin glyphs to be valid fallbacks.
+             if font.as_swash().charmap().map('m') == 0
++                && !check_is_known_emoji_font(&postscript_name)
+                 && !allowed_bad_font_names.contains(&postscript_name.as_str())
+             {
+                 self.font_system.db_mut().remove_face(font.id());
+@@ -858,8 +861,11 @@ fn face_info_into_properties(
+ }
+ 
+ fn check_is_known_emoji_font(postscript_name: &str) -> bool {
+-    // TODO: Include other common emoji fonts
+-    postscript_name == "NotoColorEmoji"
++    // PostScript names, not family names: fontdb reports nameID 6.
++    matches!(
++        postscript_name,
++        "NotoColorEmoji" | "TwemojiMozilla" | "AppleColorEmoji" | "SegoeUIEmoji"
++    )
+ }
+ 
+ #[cfg(test)]
+diff --git a/gpui_wgpu/src/gpu_timing.rs b/gpui_wgpu/src/gpu_timing.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2fb552de8a0470b3305938b20801c9a6744bb89b
+--- /dev/null
++++ b/gpui_wgpu/src/gpu_timing.rs
+@@ -0,0 +1,223 @@
++//! Opt-in dev diagnostics. Bounded readback pools never wait for the GPU.
++
++use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
++use std::sync::{Arc, OnceLock};
++
++static SAMPLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++static NANOSECONDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++static SKIPPED: AtomicU64 = AtomicU64::new(0);
++static ERRORS: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        std::env::var("SCRIBE_DEV_GPU_TIMESTAMPS").is_ok_and(|value| value == "1")
++            && std::env::current_exe()
++                .is_ok_and(|path| path.file_stem().is_some_and(|name| name == "scribe-dev"))
++    })
++}
++
++#[derive(Clone, Copy)]
++pub(crate) enum Kind {
++    Main = 0,
++    Capture = 1,
++}
++
++struct Slot {
++    queries: wgpu::QuerySet,
++    resolve: wgpu::Buffer,
++    readback: wgpu::Buffer,
++    // 0 free, 1 reserved/pending, 2 mapped, 3 mapping failed.
++    state: Arc<AtomicU8>,
++}
++
++// Process-global totals mix windows of very different sizes and frame shares, so
++// they cannot show whether one window's frames became cheaper. These counters
++// cost no GPU work: they only split samples that are already collected.
++const RENDERERS: usize = 4;
++static NEXT_RENDERER: AtomicUsize = AtomicUsize::new(0);
++static MAIN_SAMPLES_BY_RENDERER: [AtomicU64; RENDERERS] =
++    [const { AtomicU64::new(0) }; RENDERERS];
++static MAIN_NS_BY_RENDERER: [AtomicU64; RENDERERS] = [const { AtomicU64::new(0) }; RENDERERS];
++
++pub(crate) struct GpuTimings {
++    // Separate pools prevent capture-heavy frames from starving main samples.
++    pools: [Vec<Slot>; 2],
++    period_ns: f64,
++    // Renderers past the split share the last bucket, so totals stay exact.
++    index: usize,
++}
++
++impl GpuTimings {
++    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
++        if !enabled() || !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
++            return None;
++        }
++        let period_ns = f64::from(queue.get_timestamp_period());
++        if !period_ns.is_finite() || period_ns <= 0.0 {
++            log::warn!("dev GPU timestamps unavailable: invalid period {period_ns}");
++            return None;
++        }
++        let pools = [4, 32].map(|count| {
++            (0..count)
++                .map(|_| Slot {
++                    queries: device.create_query_set(&wgpu::QuerySetDescriptor {
++                        label: Some("dev_gpu_timestamps"),
++                        ty: wgpu::QueryType::Timestamp,
++                        count: 2,
++                    }),
++                    resolve: device.create_buffer(&wgpu::BufferDescriptor {
++                        label: Some("dev_gpu_timestamp_resolve"),
++                        size: 256,
++                        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
++                        mapped_at_creation: false,
++                    }),
++                    readback: device.create_buffer(&wgpu::BufferDescriptor {
++                        label: Some("dev_gpu_timestamp_readback"),
++                        size: 16,
++                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
++                        mapped_at_creation: false,
++                    }),
++                    state: Arc::new(AtomicU8::new(0)),
++                })
++                .collect()
++        });
++        log::info!(
++            "dev GPU timestamps enabled: period_ns={period_ns}, main_slots=4, capture_slots=32"
++        );
++        let index = NEXT_RENDERER
++            .fetch_add(1, Ordering::Relaxed)
++            .min(RENDERERS - 1);
++        Some(Self {
++            pools,
++            period_ns,
++            index,
++        })
++    }
++
++    pub(crate) fn collect(&self, device: &wgpu::Device) {
++        if let Err(error) = device.poll(wgpu::PollType::Poll) {
++            ERRORS.fetch_add(1, Ordering::Relaxed);
++            log::warn!("dev GPU timestamp poll failed: {error}");
++            return;
++        }
++        for (kind, pool) in self.pools.iter().enumerate() {
++            for slot in pool {
++                match slot.state.load(Ordering::Acquire) {
++                    2 => {
++                        let mapped = slot.readback.slice(..).get_mapped_range();
++                        let start = u64::from_ne_bytes(mapped[..8].try_into().unwrap());
++                        let end = u64::from_ne_bytes(mapped[8..16].try_into().unwrap());
++                        if let Some(ticks) = end.checked_sub(start) {
++                            let ns = (ticks as f64 * self.period_ns).round() as u64;
++                            NANOSECONDS[kind].fetch_add(ns, Ordering::Relaxed);
++                            SAMPLES[kind].fetch_add(1, Ordering::Relaxed);
++                            if kind == Kind::Main as usize {
++                                MAIN_NS_BY_RENDERER[self.index].fetch_add(ns, Ordering::Relaxed);
++                                MAIN_SAMPLES_BY_RENDERER[self.index]
++                                    .fetch_add(1, Ordering::Relaxed);
++                            }
++                        } else {
++                            ERRORS.fetch_add(1, Ordering::Relaxed);
++                        }
++                        drop(mapped);
++                        slot.readback.unmap();
++                        slot.state.store(0, Ordering::Release);
++                    }
++                    3 => {
++                        ERRORS.fetch_add(1, Ordering::Relaxed);
++                        slot.readback.unmap();
++                        slot.state.store(0, Ordering::Release);
++                    }
++                    _ => {}
++                }
++            }
++        }
++    }
++
++    pub(crate) fn begin(&self, kind: Kind) -> Option<Ticket<'_>> {
++        for slot in &self.pools[kind as usize] {
++            if slot
++                .state
++                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
++                .is_ok()
++            {
++                return Some(Ticket {
++                    slot,
++                    submitted: false,
++                });
++            }
++        }
++        SKIPPED.fetch_add(1, Ordering::Relaxed);
++        None
++    }
++
++    pub(crate) fn index(&self) -> usize {
++        self.index
++    }
++}
++
++pub(crate) struct Ticket<'a> {
++    slot: &'a Slot,
++    submitted: bool,
++}
++
++impl Ticket<'_> {
++    pub(crate) fn writes(
++        &self,
++        begin: bool,
++        end: bool,
++    ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
++        (begin || end).then_some(wgpu::RenderPassTimestampWrites {
++            query_set: &self.slot.queries,
++            beginning_of_pass_write_index: begin.then_some(0),
++            end_of_pass_write_index: end.then_some(1),
++        })
++    }
++
++    pub(crate) fn resolve(&self, encoder: &mut wgpu::CommandEncoder) {
++        encoder.resolve_query_set(&self.slot.queries, 0..2, &self.slot.resolve, 0);
++        encoder.copy_buffer_to_buffer(&self.slot.resolve, 0, &self.slot.readback, 0, 16);
++    }
++
++    pub(crate) fn submitted(mut self) {
++        self.submitted = true;
++        let state = Arc::clone(&self.slot.state);
++        self.slot
++            .readback
++            .slice(..)
++            .map_async(wgpu::MapMode::Read, move |result| {
++                state.store(if result.is_ok() { 2 } else { 3 }, Ordering::Release);
++            });
++    }
++}
++
++impl Drop for Ticket<'_> {
++    fn drop(&mut self) {
++        if !self.submitted {
++            // Aborted encoders never map their readback buffer.
++            self.slot.state.store(0, Ordering::Release);
++        }
++    }
++}
++
++pub(crate) fn report() -> String {
++    let mut per_renderer = String::new();
++    for index in 0..RENDERERS {
++        let samples = MAIN_SAMPLES_BY_RENDERER[index].load(Ordering::Relaxed);
++        let ns = MAIN_NS_BY_RENDERER[index].load(Ordering::Relaxed);
++        per_renderer.push_str(&format!(
++            "gpu_main_samples_r{index}={samples}\ngpu_main_ns_r{index}={ns}\n"
++        ));
++    }
++    per_renderer
++        + &format!(
++        "gpu_main_samples={}\ngpu_main_ns={}\ngpu_capture_samples={}\ngpu_capture_ns={}\ngpu_timestamp_skips={}\ngpu_timestamp_errors={}\n",
++        SAMPLES[0].load(Ordering::Relaxed),
++        NANOSECONDS[0].load(Ordering::Relaxed),
++        SAMPLES[1].load(Ordering::Relaxed),
++        NANOSECONDS[1].load(Ordering::Relaxed),
++        SKIPPED.load(Ordering::Relaxed),
++        ERRORS.load(Ordering::Relaxed),
++    )
++}
+diff --git a/gpui_wgpu/src/gpui_wgpu.rs b/gpui_wgpu/src/gpui_wgpu.rs
+index 452c3c03f51282c34368527dd503b90b92193586..2d46018f432b9510f43731a96357ea8c25a5211b 100644
+--- a/gpui_wgpu/src/gpui_wgpu.rs
++++ b/gpui_wgpu/src/gpui_wgpu.rs
+@@ -1,4 +1,6 @@
+ mod cosmic_text_system;
++#[cfg(target_os = "linux")]
++mod gpu_timing;
+ mod wgpu_atlas;
+ mod wgpu_context;
+ mod wgpu_renderer;
+diff --git a/gpui_wgpu/src/shaders.wgsl b/gpui_wgpu/src/shaders.wgsl
+index 747a34d81e08ac370569b74b5ca9bc847c75ce9b..bbd21b1a32fb3ab42d96c74f62513673e44bc60c 100644
+--- a/gpui_wgpu/src/shaders.wgsl
++++ b/gpui_wgpu/src/shaders.wgsl
+@@ -81,6 +81,8 @@ struct GlobalParams {
+     viewport_size: vec2<f32>,
+     premultiplied_alpha: u32,
+     pad: u32,
++    viewport_origin: vec2<f32>,
++    origin_pad: vec2<u32>,
+ }
+ 
+ struct GammaParams {
+@@ -168,7 +170,7 @@ struct TransformationMatrix {
+ }
+ 
+ fn to_device_position_impl(position: vec2<f32>) -> vec4<f32> {
+-    let device_position = position / globals.viewport_size * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
++    let device_position = (position - globals.viewport_origin) / globals.viewport_size * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+     return vec4<f32>(device_position, 0.0, 1.0);
+ }
+ 
+@@ -571,7 +573,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
+ 
+     let quad = b_quads[input.quad_id];
+ 
+-    let background_color = gradient_color(quad.background, input.position.xy, quad.bounds,
++    let background_color = gradient_color(quad.background, input.position.xy + globals.viewport_origin, quad.bounds,
+         input.background_solid, input.background_color0, input.background_color1);
+ 
+     let unrounded = quad.corner_radii.top_left == 0.0 &&
+@@ -590,7 +592,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
+ 
+     let size = quad.bounds.size;
+     let half_size = size / 2.0;
+-    let point = input.position.xy - quad.bounds.origin;
++    let point = input.position.xy + globals.viewport_origin - quad.bounds.origin;
+     let center_to_point = point - half_size;
+ 
+     // Signed distance field threshold for inclusion of pixels. 0.5 is the
+@@ -1008,13 +1010,13 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
+     let shadow = b_shadows[input.shadow_id];
+     let half_size = shadow.bounds.size / 2.0;
+     let center = shadow.bounds.origin + half_size;
+-    let center_to_point = input.position.xy - center;
++    let center_to_point = input.position.xy + globals.viewport_origin - center;
+ 
+     let corner_radius = pick_corner_radius(center_to_point, shadow.corner_radii);
+ 
+     var alpha: f32;
+     if (shadow.blur_radius == 0.0) {
+-        let distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
++        let distance = quad_sdf(input.position.xy + globals.viewport_origin, shadow.bounds, shadow.corner_radii);
+         alpha = saturate(0.5 - distance);
+     } else {
+         // The signal is only non-zero in a limited range, so don't waste samples
+@@ -1039,7 +1041,7 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
+         // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
+         // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
+         alpha = 1.0 - alpha;
+-        let element_distance = quad_sdf(input.position.xy, shadow.element_bounds,
++        let element_distance = quad_sdf(input.position.xy + globals.viewport_origin, shadow.element_bounds,
+                                         shadow.element_corner_radii);
+         alpha *= saturate(0.5 - element_distance);
+     }
+@@ -1106,7 +1108,7 @@ fn fs_path_rasterization(input: PathRasterizationVarying) -> @location(0) vec4<f
+         background.solid,
+         background.colors,
+     );
+-    let color = gradient_color(background, input.position.xy, bounds,
++    let color = gradient_color(background, input.position.xy + globals.viewport_origin, bounds,
+         prepared_gradient.solid, prepared_gradient.color0, prepared_gradient.color1);
+     return vec4<f32>(color.rgb * color.a * alpha, color.a * alpha);
+ }
+@@ -1198,7 +1200,7 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
+ 
+     let half_thickness = underline.thickness * 0.5;
+ 
+-    let st = (input.position.xy - underline.bounds.origin) / underline.bounds.size.y - vec2<f32>(0.0, 0.5);
++    let st = (input.position.xy + globals.viewport_origin - underline.bounds.origin) / underline.bounds.size.y - vec2<f32>(0.0, 0.5);
+     let frequency = M_PI_F * WAVE_FREQUENCY * underline.thickness / underline.bounds.size.y;
+     let amplitude = (underline.thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.y;
+ 
+@@ -1302,7 +1304,7 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
+     }
+ 
+     let sprite = b_poly_sprites[input.sprite_id];
+-    let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
++    let distance = quad_sdf(input.position.xy + globals.viewport_origin, sprite.bounds, sprite.corner_radii);
+ 
+     var color = sample;
+     if (sprite.grayscale != 0u) {
+@@ -1312,6 +1314,41 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
+     return blend_color(color, sprite.opacity * saturate(0.5 - distance));
+ }
+ 
++// --- retained premultiplied layers --- //
++
++struct RetainedLayerParams {
++    bounds: Bounds,
++    content_mask: Bounds,
++}
++@group(1) @binding(0) var<storage, read> b_retained_layers: array<RetainedLayerParams>;
++
++struct RetainedLayerVarying {
++    @builtin(position) position: vec4<f32>,
++    @location(0) texture_position: vec2<f32>,
++    @location(1) clip_distances: vec4<f32>,
++}
++
++@vertex
++fn vs_retained_layer(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> RetainedLayerVarying {
++    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
++    let layer = b_retained_layers[instance_id];
++    var out = RetainedLayerVarying();
++    out.position = to_device_position(unit_vertex, layer.bounds);
++    out.texture_position = unit_vertex;
++    out.clip_distances = distance_from_clip_rect(unit_vertex, layer.bounds, layer.content_mask);
++    return out;
++}
++
++@fragment
++fn fs_retained_layer(input: RetainedLayerVarying) -> @location(0) vec4<f32> {
++    let color = textureSample(t_sprite, s_sprite, input.texture_position);
++    if (any(input.clip_distances < vec4<f32>(0.0))) {
++        return vec4<f32>(0.0);
++    }
++    // Capture already applied opacity, text gamma, and premultiplication.
++    return color;
++}
++
+ // --- surfaces --- //
+ 
+ struct SurfaceParams {
+diff --git a/gpui_wgpu/src/wgpu_context.rs b/gpui_wgpu/src/wgpu_context.rs
+index 9dd559939340b9867ebd3701fc695b7110816e9b..b061927e4043c2248361e4dc8181741f6ef18a9e 100644
+--- a/gpui_wgpu/src/wgpu_context.rs
++++ b/gpui_wgpu/src/wgpu_context.rs
+@@ -156,6 +156,15 @@ impl WgpuContext {
+             );
+         }
+ 
++        #[cfg(target_os = "linux")]
++        if crate::gpu_timing::enabled() {
++            if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
++                required_features |= wgpu::Features::TIMESTAMP_QUERY;
++            } else {
++                log::warn!("dev GPU timestamp queries unsupported by this adapter");
++            }
++        }
++
+         let color_atlas_texture_format = Self::select_color_texture_format(adapter)?;
+ 
+         let (device, queue) = adapter
+diff --git a/gpui_wgpu/src/wgpu_renderer/retained_gpu.rs b/gpui_wgpu/src/wgpu_renderer/retained_gpu.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9aaadc557da7969582c76d553db31edf7332b378
+--- /dev/null
++++ b/gpui_wgpu/src/wgpu_renderer/retained_gpu.rs
+@@ -0,0 +1,423 @@
++//! Linux-only paint captures. Normal scenes and unsupported targets stay direct.
++
++use super::{GlobalParams, SurfaceParams, WgpuRenderer};
++use gpui::{EntityId, PrimitiveBatch, RetainedLayer, Scene};
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++const LAYER_BUDGET: u64 = 64 * 1024 * 1024;
++static CAPTURES: AtomicU64 = AtomicU64::new(0);
++static DEFERRED: AtomicU64 = AtomicU64::new(0);
++static HITS: AtomicU64 = AtomicU64::new(0);
++static COMPOSITES: AtomicU64 = AtomicU64::new(0);
++static FALLBACKS: AtomicU64 = AtomicU64::new(0);
++static UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
++static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
++static CAPTURE_OPERATIONS: AtomicU64 = AtomicU64::new(0);
++
++pub(super) struct CachedLayer {
++    revision: u64,
++    width: u32,
++    height: u32,
++    bytes: u64,
++    /// Whether this texture was ever composited. A texture that is replaced
++    /// having never been reused cost a capture and bought nothing.
++    reused: bool,
++    // Keep the render attachment alive alongside its sampled view.
++    _texture: wgpu::Texture,
++    view: wgpu::TextureView,
++}
++
++/// How many consecutive repeats of one revision earn a capture, and how that
++/// grows for an owner whose captures keep going to waste.
++///
++/// A pane that changes every frame can still pause for a single frame, which is
++/// all the base rule asks for, so it is captured and invalidated immediately
++/// and forever: the concurrent-output workload recorded captures with zero
++/// hits. Doubling the requirement after each wasted texture makes that cost
++/// self-limiting, while a pane that goes quiet still gets retained within a few
++/// frames. Reuse resets it, so a pane is never permanently punished for a busy
++/// period.
++#[derive(Clone, Copy)]
++pub(super) struct Admission {
++    revision: u64,
++    /// Consecutive frames this owner has presented `revision`.
++    streak: u32,
++    /// Repeats currently required before capturing.
++    required: u32,
++}
++
++impl Admission {
++    /// A revision has to survive into a second frame before it is worth a
++    /// texture. Capturing on first sight would pay for every transient frame.
++    const BASE_REQUIRED: u32 = 2;
++
++    /// Never wait longer than this, so a pane that settles is always retained.
++    const MAX_REQUIRED: u32 = 16;
++
++    const fn first_seen(revision: u64) -> Self {
++        Self {
++            revision,
++            streak: 1,
++            required: Self::BASE_REQUIRED,
++        }
++    }
++
++    /// Count another frame of the same revision, or restart on a new one.
++    fn observe(&mut self, revision: u64) {
++        if self.revision == revision {
++            self.streak = self.streak.saturating_add(1);
++        } else {
++            self.revision = revision;
++            self.streak = 1;
++        }
++    }
++
++    const fn earned(self) -> bool {
++        self.streak >= self.required
++    }
++
++    /// A capture went unused: ask for twice as much stability next time.
++    fn penalise(&mut self) {
++        self.required = self
++            .required
++            .saturating_mul(2)
++            .clamp(Self::BASE_REQUIRED, Self::MAX_REQUIRED);
++    }
++
++    /// A texture was composited, so this owner's content really does rest.
++    fn reward(&mut self) {
++        self.required = Self::BASE_REQUIRED;
++    }
++}
++
++impl Drop for CachedLayer {
++    fn drop(&mut self) {
++        LIVE_BYTES.fetch_sub(self.bytes, Relaxed);
++    }
++}
++
++pub(super) type LayerCache = HashMap<EntityId, CachedLayer>;
++pub(super) type RevisionHistory = HashMap<EntityId, Admission>;
++
++impl WgpuRenderer {
++    // Captures submit independently before main-frame writes. No shared globals
++    // or instance range can be overwritten ahead of an unsubmitted capture.
++    pub(super) fn prepare_retained_layers(&mut self, scene: &Scene, globals: GlobalParams) -> bool {
++        let present = |owner: &EntityId| scene.retained_layers.iter().any(|l| l.owner == *owner);
++        self.resources_mut()
++            .retained
++            .retain(|owner, _| present(owner));
++        self.resources_mut()
++            .retained_revisions
++            .retain(|owner, _| present(owner));
++        // Both existing pipeline modes store premultiplied attachment pixels:
++        // PreMultiplied multiplies in blend_color; other modes multiply through
++        // ALPHA_BLENDING's SrcAlpha factor. Surface presentation mode does not
++        // change that offscreen representation. Composite it with factor One.
++        if !matches!(
++            self.surface_config.format,
++            wgpu::TextureFormat::Bgra8Unorm
++                | wgpu::TextureFormat::Bgra8UnormSrgb
++                | wgpu::TextureFormat::Rgba8Unorm
++                | wgpu::TextureFormat::Rgba8UnormSrgb
++        ) {
++            self.resources_mut().retained.clear();
++            self.resources_mut().retained_revisions.clear();
++            return false;
++        }
++        let mut wrote_globals = false;
++        for layer in &scene.retained_layers {
++            let admission = self
++                .resources_mut()
++                .retained_revisions
++                .entry(layer.owner)
++                .and_modify(|admission| admission.observe(layer.revision))
++                .or_insert_with(|| Admission::first_seen(layer.revision));
++            let earned = admission.earned();
++            let width = layer.bounds.size.width.0 as u32;
++            let height = layer.bounds.size.height.0 as u32;
++            if let Some(entry) = self.resources_mut().retained.get_mut(&layer.owner)
++                && entry.revision == layer.revision
++                && entry.width == width
++                && entry.height == height
++            {
++                entry.reused = true;
++                HITS.fetch_add(1, Relaxed);
++                if let Some(admission) = self
++                    .resources_mut()
++                    .retained_revisions
++                    .get_mut(&layer.owner)
++                {
++                    admission.reward();
++                }
++                continue;
++            }
++            // Paint changing bases directly. Pay for a texture only after the
++            // same revision has survived long enough to be worth one; never
++            // delay its display.
++            if !earned {
++                DEFERRED.fetch_add(1, Relaxed);
++                continue;
++            }
++            if width == 0
++                || height == 0
++                || width > self.max_texture_size
++                || height > self.max_texture_size
++            {
++                self.resources_mut().retained.remove(&layer.owner);
++                continue;
++            }
++            let bytes = u64::from(width) * u64::from(height) * 4;
++            let previous_bytes = self
++                .resources()
++                .retained
++                .get(&layer.owner)
++                .map_or(0, |entry| entry.bytes);
++            let used: u64 = self
++                .resources()
++                .retained
++                .values()
++                .map(|entry| entry.bytes)
++                .sum();
++            if bytes > LAYER_BUDGET || used - previous_bytes + bytes > LAYER_BUDGET {
++                self.resources_mut().retained.remove(&layer.owner);
++                continue;
++            }
++            let previous = self.resources_mut().retained.remove(&layer.owner);
++            // Replacing a texture nothing ever composited means the last
++            // capture was spent on content that did not rest. Charge for it
++            // before spending another.
++            if previous.as_ref().is_some_and(|entry| !entry.reused)
++                && let Some(admission) = self
++                    .resources_mut()
++                    .retained_revisions
++                    .get_mut(&layer.owner)
++            {
++                admission.penalise();
++            }
++            let mut entry = match previous {
++                Some(mut entry) if entry.width == width && entry.height == height => {
++                    // The texture survives, but it is about to hold different
++                    // content. Carrying the old flag forward would let an
++                    // owner that never reuses anything keep escaping the
++                    // backoff by reusing the same allocation each time.
++                    entry.reused = false;
++                    entry
++                }
++                previous => {
++                    drop(previous);
++                    let texture =
++                        self.resources()
++                            .device
++                            .create_texture(&wgpu::TextureDescriptor {
++                                label: Some("retained_terminal_base"),
++                                size: wgpu::Extent3d {
++                                    width,
++                                    height,
++                                    depth_or_array_layers: 1,
++                                },
++                                mip_level_count: 1,
++                                sample_count: 1,
++                                dimension: wgpu::TextureDimension::D2,
++                                format: self.surface_config.format,
++                                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
++                                    | wgpu::TextureUsages::TEXTURE_BINDING,
++                                view_formats: &[],
++                            });
++                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
++                    LIVE_BYTES.fetch_add(bytes, Relaxed);
++                    CachedLayer {
++                        revision: 0,
++                        reused: false,
++                        width,
++                        height,
++                        bytes,
++                        _texture: texture,
++                        view,
++                    }
++                }
++            };
++            let capture_globals = GlobalParams {
++                viewport_size: [width as f32, height as f32],
++                viewport_origin: [layer.bounds.origin.x.0, layer.bounds.origin.y.0],
++                ..globals
++            };
++            wrote_globals = true;
++            self.resources().queue.write_buffer(
++                &self.resources().globals_buffer,
++                0,
++                bytemuck::bytes_of(&capture_globals),
++            );
++            loop {
++                let mut encoder = self.resources().device.create_command_encoder(
++                    &wgpu::CommandEncoderDescriptor {
++                        label: Some("retained_terminal_capture"),
++                    },
++                );
++                let mut timing = self
++                    .resources()
++                    .gpu_timings
++                    .as_ref()
++                    .and_then(|timings| timings.begin(crate::gpu_timing::Kind::Capture));
++                let mut offset = 0;
++                let ok = {
++                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++                        label: Some("retained_terminal_capture"),
++                        timestamp_writes: timing
++                            .as_ref()
++                            .and_then(|timing| timing.writes(true, true)),
++                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
++                            view: &entry.view,
++                            resolve_target: None,
++                            ops: wgpu::Operations {
++                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
++                                store: wgpu::StoreOp::Store,
++                            },
++                            depth_slice: None,
++                        })],
++                        depth_stencil_attachment: None,
++                        ..Default::default()
++                    });
++                    self.draw_retained_contents(&layer.scene, &mut offset, &mut pass)
++                };
++                // Includes aligned spans written during an overflow attempt.
++                UPLOAD_BYTES.fetch_add(offset, Relaxed);
++                if ok {
++                    if let Some(timing) = &timing {
++                        timing.resolve(&mut encoder);
++                    }
++                    self.resources()
++                        .queue
++                        .submit(std::iter::once(encoder.finish()));
++                    if let Some(ticket) = timing.take() {
++                        ticket.submitted();
++                    }
++                    // Ends the borrow of `self` the ticket holds before resources_mut.
++                    drop(timing);
++                    entry.revision = layer.revision;
++                    CAPTURES.fetch_add(1, Relaxed);
++                    CAPTURE_OPERATIONS.fetch_add(layer.scene.len() as u64, Relaxed);
++                    self.resources_mut().retained.insert(layer.owner, entry);
++                    break;
++                }
++                drop(encoder);
++                drop(timing);
++                if self.instance_buffer_capacity >= self.max_buffer_size {
++                    // The capture never landed. Keep the allocation for the
++                    // next attempt, but with no revision so it is never
++                    // composited until a capture succeeds.
++                    entry.revision = 0;
++                    self.resources_mut().retained.insert(layer.owner, entry);
++                    break;
++                }
++                self.grow_instance_buffer();
++            }
++        }
++        wrote_globals
++    }
++
++    fn draw_retained_contents(
++        &self,
++        scene: &Scene,
++        offset: &mut u64,
++        pass: &mut wgpu::RenderPass<'_>,
++    ) -> bool {
++        scene.batches().all(|batch| match batch {
++            PrimitiveBatch::Quads(range) => self.draw_quads(&scene.quads[range], offset, pass),
++            PrimitiveBatch::Underlines(range) => {
++                self.draw_underlines(&scene.underlines[range], offset, pass)
++            }
++            PrimitiveBatch::MonochromeSprites { texture_id, range } => self
++                .draw_monochrome_sprites(
++                    &scene.monochrome_sprites[range],
++                    texture_id,
++                    offset,
++                    pass,
++                ),
++            PrimitiveBatch::PolychromeSprites { texture_id, range } => self
++                .draw_polychrome_sprites(
++                    &scene.polychrome_sprites[range],
++                    texture_id,
++                    offset,
++                    pass,
++                ),
++            // Window::paint_retained_layer rejects these before emitting a layer.
++            _ => false,
++        })
++    }
++
++    pub(super) fn draw_retained_layer(
++        &self,
++        layer: &RetainedLayer,
++        offset: &mut u64,
++        pass: &mut wgpu::RenderPass<'_>,
++    ) -> bool {
++        if let Some(entry) = self
++            .resources()
++            .retained
++            .get(&layer.owner)
++            .filter(|entry| entry.revision == layer.revision)
++        {
++            let params = SurfaceParams {
++                bounds: layer.bounds.into(),
++                content_mask: layer.content_mask.bounds.into(),
++            };
++            let ok = self.draw_instances_with_texture(
++                bytemuck::bytes_of(&params),
++                1,
++                &entry.view,
++                &self.resources().pipelines.retained_layers,
++                offset,
++                pass,
++            );
++            if ok {
++                COMPOSITES.fetch_add(1, Relaxed);
++            }
++            ok
++        } else {
++            FALLBACKS.fetch_add(1, Relaxed);
++            self.draw_retained_contents(&layer.scene, offset, pass)
++        }
++    }
++}
++
++// Opt-in diagnostic only. Logical live bytes exclude driver-held in-flight
++// references after a cache entry is dropped, not an absolute VRAM ceiling.
++pub(super) fn flush_probe() {
++    struct Probe {
++        path: std::path::PathBuf,
++        last: Mutex<Instant>,
++    }
++    static PROBE: OnceLock<Option<Probe>> = OnceLock::new();
++    let Some(probe) = PROBE.get_or_init(|| {
++        std::env::var_os("GPUI_RETAINED_LAYER_PROBE").map(|path| Probe {
++            path: path.into(),
++            last: Mutex::new(Instant::now() - Duration::from_secs(1)),
++        })
++    }) else {
++        return;
++    };
++    let mut last = probe.last.lock().unwrap();
++    if last.elapsed() < Duration::from_millis(200) {
++        return;
++    }
++    *last = Instant::now();
++    let mut report = format!(
++        "captures={}\nhits={}\ncomposites={}\nfallbacks={}\nupload_span_bytes={}\nlive_bytes={}\ncapture_operations={}\n",
++        CAPTURES.load(Relaxed),
++        HITS.load(Relaxed),
++        COMPOSITES.load(Relaxed),
++        FALLBACKS.load(Relaxed),
++        UPLOAD_BYTES.load(Relaxed),
++        LIVE_BYTES.load(Relaxed),
++        CAPTURE_OPERATIONS.load(Relaxed),
++    );
++    report.push_str(&format!("capture_deferrals={}\n", DEFERRED.load(Relaxed)));
++    report.push_str(&crate::gpu_timing::report());
++    if let Err(error) = std::fs::write(&probe.path, report) {
++        log::warn!("retained layer probe: {error}");
++    }
++}
+diff --git a/gpui_wgpu/src/wgpu_renderer.rs b/gpui_wgpu/src/wgpu_renderer.rs
+index 587315debfa89ba89a56bdd241fdcccef89a828c..438050739c6c657bb0f99f5c03dce99f66518d04 100644
+--- a/gpui_wgpu/src/wgpu_renderer.rs
++++ b/gpui_wgpu/src/wgpu_renderer.rs
+@@ -1,3 +1,6 @@
++#[cfg(target_os = "linux")]
++mod retained_gpu;
++
+ use crate::{CompositorGpuHint, WgpuAtlas, WgpuContext};
+ use bytemuck::{Pod, Zeroable};
+ use gpui::{
+@@ -19,6 +22,8 @@ struct GlobalParams {
+     viewport_size: [f32; 2],
+     premultiplied_alpha: u32,
+     pad: u32,
++    viewport_origin: [f32; 2],
++    origin_pad: [u32; 2],
+ }
+ 
+ #[repr(C)]
+@@ -90,6 +95,8 @@ struct WgpuPipelines {
+     mono_sprites: wgpu::RenderPipeline,
+     subpixel_sprites: Option<wgpu::RenderPipeline>,
+     poly_sprites: wgpu::RenderPipeline,
++    #[cfg(target_os = "linux")]
++    retained_layers: wgpu::RenderPipeline,
+     #[allow(dead_code)]
+     surfaces: wgpu::RenderPipeline,
+ }
+@@ -120,6 +127,12 @@ struct WgpuResources {
+     path_intermediate_view: Option<wgpu::TextureView>,
+     path_msaa_texture: Option<wgpu::Texture>,
+     path_msaa_view: Option<wgpu::TextureView>,
++    #[cfg(target_os = "linux")]
++    retained: retained_gpu::LayerCache,
++    #[cfg(target_os = "linux")]
++    retained_revisions: retained_gpu::RevisionHistory,
++    #[cfg(target_os = "linux")]
++    gpu_timings: Option<crate::gpu_timing::GpuTimings>,
+ }
+ 
+ impl WgpuResources {
+@@ -128,6 +141,11 @@ impl WgpuResources {
+         self.path_intermediate_view = None;
+         self.path_msaa_texture = None;
+         self.path_msaa_view = None;
++        #[cfg(target_os = "linux")]
++        {
++            self.retained.clear();
++            self.retained_revisions.clear();
++        }
+     }
+ }
+ 
+@@ -343,6 +361,13 @@ impl WgpuRenderer {
+             alpha_mode,
+             view_formats: vec![],
+         };
++        #[cfg(target_os = "linux")]
++        if std::env::var_os("GPUI_RETAINED_LAYER_PROBE").is_some() {
++            log::info!(
++                "retained layer target: format={surface_format:?} alpha={alpha_mode:?} max_dimension={max_texture_size} supported_alpha={:?}",
++                surface_caps.alpha_modes,
++            );
++        }
+         // Configure the surface immediately. The adapter selection process already validated
+         // that this adapter can successfully configure this surface.
+         surface.configure(&context.device, &surface_config);
+@@ -446,6 +471,17 @@ impl WgpuRenderer {
+             *guard = Some(error.to_string());
+         }));
+ 
++        #[cfg(target_os = "linux")]
++        let gpu_timings = crate::gpu_timing::GpuTimings::new(&device, &queue);
++        #[cfg(target_os = "linux")]
++        if let Some(timings) = &gpu_timings {
++            log::info!(
++                "dev GPU timings renderer index={} width={} height={}",
++                timings.index(),
++                surface_config.width,
++                surface_config.height
++            );
++        }
+         let resources = WgpuResources {
+             device,
+             queue,
+@@ -463,6 +499,12 @@ impl WgpuRenderer {
+             path_intermediate_view: None,
+             path_msaa_texture: None,
+             path_msaa_view: None,
++            #[cfg(target_os = "linux")]
++            retained: Default::default(),
++            #[cfg(target_os = "linux")]
++            retained_revisions: Default::default(),
++            #[cfg(target_os = "linux")]
++            gpu_timings,
+         };
+ 
+         Ok(Self {
+@@ -865,6 +907,23 @@ impl WgpuRenderer {
+             &shader_module,
+         );
+ 
++        #[cfg(target_os = "linux")]
++        let retained_layers = create_pipeline(
++            "retained_layers",
++            "vs_retained_layer",
++            "fs_retained_layer",
++            &layouts.globals,
++            &layouts.instances_with_texture,
++            wgpu::PrimitiveTopology::TriangleStrip,
++            &[Some(wgpu::ColorTargetState {
++                format: surface_format,
++                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
++                write_mask: wgpu::ColorWrites::ALL,
++            })],
++            1,
++            &shader_module,
++        );
++
+         let surfaces = create_pipeline(
+             "surfaces",
+             "vs_surface",
+@@ -886,6 +945,8 @@ impl WgpuRenderer {
+             mono_sprites,
+             subpixel_sprites,
+             poly_sprites,
++            #[cfg(target_os = "linux")]
++            retained_layers,
+             surfaces,
+         }
+     }
+@@ -1092,6 +1153,11 @@ impl WgpuRenderer {
+             return false;
+         }
+ 
++        #[cfg(target_os = "linux")]
++        if let Some(timings) = &self.resources().gpu_timings {
++            timings.collect(&self.resources().device);
++        }
++
+         let last_error = self.last_error.lock().unwrap().take();
+         if let Some(error) = last_error {
+             self.failed_frame_count += 1;
+@@ -1176,6 +1242,8 @@ impl WgpuRenderer {
+                 0
+             },
+             pad: 0,
++            viewport_origin: [0.0; 2],
++            origin_pad: [0; 2],
+         };
+ 
+         let path_globals = GlobalParams {
+@@ -1202,6 +1270,16 @@ impl WgpuRenderer {
+             );
+         }
+ 
++        #[cfg(target_os = "linux")]
++        if self.prepare_retained_layers(scene, globals) {
++            // Capture submissions use their own globals before this main write.
++            self.resources().queue.write_buffer(
++                &self.resources().globals_buffer,
++                0,
++                bytemuck::bytes_of(&globals),
++            );
++        }
++
+         loop {
+             let mut instance_offset: u64 = 0;
+             let mut overflow = false;
+@@ -1213,9 +1291,19 @@ impl WgpuRenderer {
+                         label: Some("main_encoder"),
+                     });
+ 
++            #[cfg(target_os = "linux")]
++            let timing = self
++                .resources()
++                .gpu_timings
++                .as_ref()
++                .and_then(|timings| timings.begin(crate::gpu_timing::Kind::Main));
+             {
+                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                     label: Some("main_pass"),
++                    #[cfg(target_os = "linux")]
++                    timestamp_writes: timing
++                        .as_ref()
++                        .and_then(|timing| timing.writes(true, scene.paths.is_empty())),
+                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                         view: &frame_view,
+                         resolve_target: None,
+@@ -1240,6 +1328,8 @@ impl WgpuRenderer {
+                             &mut pass,
+                         ),
+                         PrimitiveBatch::Paths(range) => {
++                            #[cfg(target_os = "linux")]
++                            let last_paths = range.end == scene.paths.len();
+                             let paths = &scene.paths[range];
+                             if paths.is_empty() {
+                                 continue;
+@@ -1255,6 +1345,10 @@ impl WgpuRenderer {
+ 
+                             pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                 label: Some("main_pass_continued"),
++                                #[cfg(target_os = "linux")]
++                                timestamp_writes: timing
++                                    .as_ref()
++                                    .and_then(|timing| timing.writes(false, last_paths)),
+                                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                     view: &frame_view,
+                                     resolve_target: None,
+@@ -1304,6 +1398,12 @@ impl WgpuRenderer {
+                                 &mut instance_offset,
+                                 &mut pass,
+                             ),
++                        #[cfg(target_os = "linux")]
++                        PrimitiveBatch::RetainedLayers(range) => {
++                            scene.retained_layers[range].iter().all(|layer| {
++                                self.draw_retained_layer(layer, &mut instance_offset, &mut pass)
++                            })
++                        }
+                         PrimitiveBatch::Surfaces(_surfaces) => {
+                             // Surfaces are macOS-only for video playback
+                             // Not implemented for Linux/wgpu
+@@ -1319,6 +1419,8 @@ impl WgpuRenderer {
+ 
+             if overflow {
+                 drop(encoder);
++                #[cfg(target_os = "linux")]
++                drop(timing);
+                 if self.instance_buffer_capacity >= self.max_buffer_size {
+                     log::error!(
+                         "instance buffer size grew too large: {}",
+@@ -1331,10 +1433,20 @@ impl WgpuRenderer {
+                 continue;
+             }
+ 
++            #[cfg(target_os = "linux")]
++            if let Some(timing) = &timing {
++                timing.resolve(&mut encoder);
++            }
+             self.resources()
+                 .queue
+                 .submit(std::iter::once(encoder.finish()));
++            #[cfg(target_os = "linux")]
++            if let Some(timing) = timing {
++                timing.submitted();
++            }
+             frame.present();
++            #[cfg(target_os = "linux")]
++            retained_gpu::flush_probe();
+             return true;
+         }
+     }

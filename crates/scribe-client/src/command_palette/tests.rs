@@ -238,24 +238,6 @@ fn confirm_on_empty_filter_is_a_noop(cx: &mut TestAppContext) {
     assert!(log.lock().unwrap().is_empty());
 }
 
-#[gpui::test]
-fn set_entries_resets_query_and_selection(cx: &mut TestAppContext) {
-    let (view, _log) = palette(cx);
-    view.update(cx, |view, cx| {
-        view.push_str("split", cx);
-        view.next_item(cx);
-        view.set_entries(
-            vec![CommandPaletteEntry::automation("Only", AutomationAction::NewTab)],
-            cx,
-        );
-    });
-    view.read_with(cx, |view, _| {
-        assert_eq!(view.query(), "");
-        assert_eq!(view.selected_index(), 0);
-        assert_eq!(view.filtered().len(), 1);
-    });
-}
-
 fn window_row(label: &str, badge: &str) -> CommandPaletteEntry {
     let mut row = CommandPaletteEntry::new(
         label,

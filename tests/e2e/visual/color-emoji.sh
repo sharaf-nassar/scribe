@@ -1,6 +1,9 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-env: SCRIBE_SHARED_PANE=1
 set -e
+
+. /tests/visual/lib.bash
 
 # Visual E2E: assert the GPUI client renders color emoji in color, not as
 # monochrome/tinted glyphs in the foreground text color. This is the US3
@@ -61,13 +64,6 @@ WIN_Y=0
 WIN_W=0
 WIN_H=0
 
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
-
 # Focus the client and cache its on-screen geometry so the full-screen capture
 # can be cropped down to just the client window.
 focus() {
@@ -98,18 +94,6 @@ capture_window() {
     scrot -o /output/emoji-grid-fullscreen.png
     convert /output/emoji-grid-fullscreen.png \
         -crop "${WIN_W}x${WIN_H}+${WIN_X}+${WIN_Y}" +repage "$out"
-}
-
-# Lit (non-background) pixels in the client's grid: rendered text is near-white
-# on a near-black background, so a luminance threshold separates ink from pane.
-# The status-bar band is dropped first — it is lit whether or not a pane is
-# attached, and counting it would let an empty grid clear any floor.
-window_ink() {
-    local value
-    value=$(convert "$1" \
-        -gravity North -crop "${WIN_W}x$(( WIN_H - STATUS_BAR_INSET_PX ))+0+0" +repage \
-        -colorspace Gray -threshold 35% -format "%[fx:mean*w*h]" info:)
-    printf '%s' "${value%.*}"
 }
 
 # Strongly saturated pixels in the cropped window. Separate the HSL saturation

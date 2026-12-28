@@ -22,15 +22,18 @@
 //! [`ConfigRuntime::poll_reload`] and reapplies the returned plan.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 use scribe_common::app::current_config_dir;
-use scribe_common::config::{ScribeConfig, load_config, resolve_theme};
+use scribe_common::config::{
+    EMPTY_CONFIG_SETTLE, ScribeConfig, load_config, read_config_text, resolve_theme,
+};
 use scribe_common::theme::{ChromeColors, Theme};
 
 use crate::keybindings::Bindings;
@@ -55,7 +58,7 @@ pub fn is_relevant_config_event_path(config_dir: &Path, path: &Path) -> bool {
 ///
 /// Watches the whole config directory (not just the file) because editors often
 /// delete + recreate files on save. `on_change` is invoked once per relevant
-/// modify/create event — the GPUI caller forwards it to the UI thread to run
+/// modify/create/remove event — the GPUI caller forwards it to the UI thread to run
 /// [`ClientConfig::reload`]. The relevance filter matches the legacy client via
 /// [`is_relevant_config_event_path`].
 ///
@@ -67,11 +70,22 @@ where
     F: Fn() + Send + 'static,
 {
     let config_path = current_config_dir()?;
-    let watched_config_dir = config_path.clone();
+    start_config_watcher_at(&config_path, on_change)
+}
+
+fn start_config_watcher_at(
+    config_path: &Path,
+    on_change: impl Fn() + Send + 'static,
+) -> Option<RecommendedWatcher> {
+    let watched_config_dir = config_path.to_owned();
 
     let mut watcher = notify::recommended_watcher(move |res: Result<notify::Event, _>| {
         let Ok(event) = res else { return };
-        if !event.kind.is_modify() && !event.kind.is_create() {
+        if event.need_rescan() {
+            on_change();
+            return;
+        }
+        if !event.kind.is_modify() && !event.kind.is_create() && !event.kind.is_remove() {
             return;
         }
         let relevant =
@@ -82,7 +96,7 @@ where
     })
     .ok()?;
 
-    watcher.watch(&config_path, RecursiveMode::NonRecursive).ok()?;
+    watcher.watch(config_path, RecursiveMode::NonRecursive).ok()?;
 
     tracing::info!(?config_path, "config file watcher started");
     Some(watcher)
@@ -114,6 +128,11 @@ impl ConfigReloadPlan {
     const OPACITY_CHANGED: u8 = 1 << 2;
     /// A tab-row or status-band height input changed.
     const CHROME_GEOMETRY_CHANGED: u8 = 1 << 3;
+    /// The file could not be read, so the config in force was kept. Not a
+    /// change: it says the other bits compare the old config with itself.
+    const FILE_REJECTED: u8 = 1 << 4;
+    const FILE_UNSETTLED: u8 = 1 << 5;
+    const SERVER_ALREADY_SETTLING: u8 = 1 << 6;
 
     fn analyze(old: &ScribeConfig, new: &ScribeConfig) -> Self {
         let mut bits = 0;
@@ -163,10 +182,40 @@ impl ConfigReloadPlan {
         self.bits & Self::CHROME_GEOMETRY_CHANGED != 0
     }
 
+    /// This plan, marked as the outcome of a reload that could not read
+    /// `config.toml`.
+    #[must_use]
+    pub const fn rejected(self) -> Self {
+        Self { bits: self.bits | Self::FILE_REJECTED }
+    }
+
+    /// `true` when the reload could not read `config.toml` and kept the
+    /// config already in force, as [`ClientConfig::reload_from`] does for
+    /// a file caught half-written or left broken.
+    #[must_use]
+    pub const fn file_rejected(self) -> bool {
+        self.bits & Self::FILE_REJECTED != 0
+    }
+
+    /// `true` when this machine's server should be told to read the file too.
+    ///
+    /// A blank or absent file starts the server’s own settle interval. When
+    /// the client sees it still blank at the deadline, no second frame is due.
+    #[must_use]
+    pub const fn announces_to_server(self) -> bool {
+        self.bits & Self::FILE_UNSETTLED != 0
+            || (!self.file_rejected() && self.bits & Self::SERVER_ALREADY_SETTLING == 0)
+    }
+
     /// `true` when any live surface changed and a repaint is warranted.
     #[must_use]
     pub const fn any_changed(self) -> bool {
-        self.bits != 0
+        self.bits
+            & (Self::THEME_CHANGED
+                | Self::FONT_CHANGED
+                | Self::OPACITY_CHANGED
+                | Self::CHROME_GEOMETRY_CHANGED)
+            != 0
     }
 }
 
@@ -212,6 +261,66 @@ pub struct ClientConfig {
     pub bindings: Bindings,
     /// Expanded once, never during tab strip layout.
     pub workspace_roots: Vec<std::path::PathBuf>,
+    /// Why this snapshot is [`fail_closed_config`] rather than the user's
+    /// file: the first line of the load error. `None` for a config that
+    /// loaded, and for one that was never there.
+    pub load_failure: Option<String>,
+}
+
+/// The config the client runs on when `config.toml` exists but cannot be read
+/// or parsed.
+///
+/// It is not `Default`. The defaults are permissive in places, and the file
+/// that failed to load may have tightened exactly those, so falling back to
+/// them would silently switch a protection off. Every setting through which
+/// the client itself guards a trust boundary takes its most restrictive value
+/// here, written out so a later change of a default cannot loosen it:
+///
+/// - a risky paste always asks first (`terminal.paste_confirmation`, default
+///   off);
+/// - an OSC 52 clipboard write from a pane is dropped while the window is not
+///   focused (`terminal.clipboard.focus_gate_writes`, default off), and both
+///   clipboard modes read `deny` wherever the client consults them, matching
+///   what the server falls back to for the same file;
+/// - Smart Selection still selects text but offers no action. The default
+///   rules open files, URLs and mail links, and the user's own rules, which
+///   may have removed those or added commands, are not known;
+/// - the remote surfaces stay off, as they are by default.
+///
+/// Link opening has no setting to tighten. Appearance, keybindings and
+/// everything else keep their defaults: a wrong font is not a hazard.
+#[must_use]
+pub fn fail_closed_config() -> ScribeConfig {
+    use scribe_common::config::ClipboardMode;
+
+    let mut config = ScribeConfig::default();
+    config.terminal.paste_confirmation = true;
+    config.terminal.clipboard_policy.read_mode = ClipboardMode::Deny;
+    config.terminal.clipboard_policy.write_mode = ClipboardMode::Deny;
+    config.terminal.clipboard_policy.focus_gate_writes = true;
+    for rule in &mut config.terminal.smart_selection.rules {
+        rule.actions.clear();
+    }
+    config.remote.enabled = false;
+    config.remote.lan.enabled = false;
+    config
+}
+
+/// The one line of a load error fit to show: a TOML error quotes the file, so
+/// only its first line is kept, without control characters, and not at length.
+///
+/// Every place that puts a load error in front of the user goes through this:
+/// the terminal window's toast and status-bar notice, and the settings
+/// window's status line.
+#[must_use]
+pub fn failure_summary(error: &scribe_common::error::ScribeError) -> String {
+    const MAX_CHARS: usize = 120;
+    let text = match error {
+        scribe_common::error::ScribeError::ConfigError { reason } => reason.clone(),
+        other => other.to_string(),
+    };
+    let line = text.lines().next().unwrap_or_default();
+    line.chars().filter(|c| !c.is_control()).take(MAX_CHARS).collect()
 }
 
 impl ClientConfig {
@@ -222,20 +331,38 @@ impl ClientConfig {
         let chrome = theme.chrome;
         let bindings = Bindings::parse(&config.keybindings);
         let workspace_roots = config.workspaces.expanded_roots();
-        Self { config, theme, chrome, bindings, workspace_roots }
+        Self { config, theme, chrome, bindings, workspace_roots, load_failure: None }
     }
 
     /// Load the active config from disk and resolve it into a snapshot.
     ///
-    /// Falls back to [`ScribeConfig::default`] if loading fails, matching the
-    /// legacy startup path (a broken config never blocks the client).
+    /// A broken config never blocks the client, but it does not get the
+    /// defaults either: see [`Self::from_load`].
     #[must_use]
     pub fn load() -> Self {
-        let config = load_config().unwrap_or_else(|error| {
-            tracing::warn!("config load failed, using defaults: {error}");
-            ScribeConfig::default()
-        });
-        Self::from_config(config)
+        Self::from_load(load_config())
+    }
+
+    /// Resolve the result of a config load.
+    ///
+    /// [`load_config`] answers `Ok` with the defaults when there is no file,
+    /// so an `Err` means a file is there and could not be read or parsed. That
+    /// case starts on [`fail_closed_config`] and remembers why, so the window
+    /// can tell the user.
+    #[must_use]
+    pub fn from_load(loaded: Result<ScribeConfig, scribe_common::error::ScribeError>) -> Self {
+        match loaded {
+            Ok(config) => Self::from_config(config),
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "config.toml could not be loaded; starting on fail-closed settings"
+                );
+                let mut snapshot = Self::from_config(fail_closed_config());
+                snapshot.load_failure = Some(failure_summary(&error));
+                snapshot
+            }
+        }
     }
 
     /// Replace this snapshot with a freshly parsed config, returning the plan of
@@ -251,14 +378,27 @@ impl ClientConfig {
         plan
     }
 
-    /// Reload from disk, returning the change plan.
-    #[must_use]
-    pub fn reload_from_disk(&mut self) -> ConfigReloadPlan {
-        let new_config = load_config().unwrap_or_else(|error| {
-            tracing::warn!("config reload failed, keeping current config: {error}");
-            self.config.clone()
-        });
-        self.reload(new_config)
+    /// Apply the result of a reload. A failed one keeps the config in force,
+    /// whichever it is: the user's last good one, or the fail-closed one this
+    /// snapshot started on, whose reason is kept with it. The first load that
+    /// succeeds replaces it entirely.
+    pub fn reload_from(
+        &mut self,
+        loaded: Result<ScribeConfig, scribe_common::error::ScribeError>,
+    ) -> ConfigReloadPlan {
+        match loaded {
+            Ok(new_config) => self.reload(new_config),
+            Err(error) => {
+                tracing::warn!("config reload failed, keeping current config: {error}");
+                // Still on the fallback: keep that, and say what is wrong with
+                // the file now rather than what was wrong when the window
+                // started.
+                if self.load_failure.is_some() {
+                    self.load_failure = Some(failure_summary(&error));
+                }
+                ConfigReloadPlan::default().rejected()
+            }
+        }
     }
 }
 
@@ -319,7 +459,31 @@ pub struct ConfigRuntime {
     /// Kept alive for its side effect: dropping it stops the file watcher.
     _watcher: Option<RecommendedWatcher>,
     seen: u64,
+    settle_at: Option<Instant>,
+    /// Something the user should be told, once: that the window started on
+    /// fail-closed settings, that a reload was refused, or that their own
+    /// settings are back.
+    notice: Option<String>,
 }
+
+/// What the window says when it starts on [`fail_closed_config`].
+fn fail_closed_notice(reason: &str) -> String {
+    format!("config.toml was not loaded ({reason}). Safe settings are in use until it is fixed.")
+}
+
+/// What the window says when a reload could not read the file. The config in
+/// force did not change, which is the user's own unless the window is still
+/// on the fail-closed one it started with.
+fn reload_refused_notice(reason: &str, fail_closed: bool) -> String {
+    if fail_closed {
+        format!("config.toml still cannot be loaded ({reason}). Safe settings stay in use.")
+    } else {
+        format!("config.toml was not reloaded ({reason}). Your previous settings stay in use.")
+    }
+}
+
+/// What the window says when a reload ends the fail-closed state.
+const RESTORED_NOTICE: &str = "config.toml loaded. Your settings are in use again.";
 
 impl ConfigRuntime {
     /// Load the active config and start watching its directory for edits.
@@ -335,7 +499,16 @@ impl ConfigRuntime {
         if watcher.is_none() {
             tracing::warn!("config file watcher unavailable; live reload disabled");
         }
-        Self { config: ClientConfig::load(), signal, _watcher: watcher, seen: 0 }
+        Self::around(ClientConfig::load(), signal, watcher)
+    }
+
+    fn around(
+        config: ClientConfig,
+        signal: ConfigChangeSignal,
+        watcher: Option<RecommendedWatcher>,
+    ) -> Self {
+        let notice = config.load_failure.as_deref().map(fail_closed_notice);
+        Self { config, signal, _watcher: watcher, seen: 0, settle_at: None, notice }
     }
 
     /// Build a runtime around an already-resolved snapshot with no watcher.
@@ -345,7 +518,13 @@ impl ConfigRuntime {
     /// directory.
     #[must_use]
     pub fn detached(config: ClientConfig) -> Self {
-        Self { config, signal: ConfigChangeSignal::new(), _watcher: None, seen: 0 }
+        Self::around(config, ConfigChangeSignal::new(), None)
+    }
+
+    /// Take the pending notice for the user, if there is one. The window shows
+    /// it as a toast.
+    pub const fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
     }
 
     /// The signal the watcher bumps; clone it to drive reloads by hand.
@@ -387,14 +566,67 @@ impl ConfigRuntime {
         self.signal.take_change(&mut self.seen)
     }
 
-    /// Poll the watcher and, when a change is pending, reload from disk.
-    ///
-    /// Returns the [`ConfigReloadPlan`] for the reload, or `None` when nothing
-    /// changed. A failed parse keeps the current config (see
-    /// [`ClientConfig::reload_from_disk`]) and reports an empty plan, so a
-    /// half-written file mid-save never blanks the window.
+    /// When the foreground must poll again even if the watcher stays quiet.
+    pub const fn settle_at(&self) -> Option<Instant> {
+        self.settle_at
+    }
+
+    /// A newer watcher event always supersedes an outstanding second look.
     pub fn poll_reload(&mut self) -> Option<ConfigReloadPlan> {
-        self.take_pending().then(|| self.config.reload_from_disk())
+        self.poll_reload_at(Instant::now(), || {
+            current_config_dir().map(|dir| dir.join("config.toml"))
+        })
+    }
+
+    fn poll_reload_at(
+        &mut self,
+        now: Instant,
+        path: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<ConfigReloadPlan> {
+        let changed = self.take_pending();
+        if !changed && self.settle_at.is_none_or(|due| now < due) {
+            return None;
+        }
+        self.settle_at = None;
+        let path = path()?;
+        let text = match read_config_text(&path) {
+            Ok(text) => text,
+            Err(e) => return Some(self.reload_from(Err(e))),
+        };
+        let blank = text.blank_or_absent();
+        if changed && blank {
+            self.settle_at = Some(now + EMPTY_CONFIG_SETTLE);
+            return Some(ConfigReloadPlan {
+                bits: ConfigReloadPlan::FILE_UNSETTLED | ConfigReloadPlan::FILE_REJECTED,
+            });
+        }
+        let mut plan = self.reload_from(text.parse(&path));
+        if !changed && blank {
+            plan.bits |= ConfigReloadPlan::SERVER_ALREADY_SETTLING;
+        }
+        Some(plan)
+    }
+
+    /// Apply the result of a reload, noting for the user when the file was
+    /// refused and when a good load ends a fail-closed start. The seam behind
+    /// [`Self::poll_reload`].
+    pub fn reload_from(
+        &mut self,
+        loaded: Result<ScribeConfig, scribe_common::error::ScribeError>,
+    ) -> ConfigReloadPlan {
+        let was_fail_closed = self.config.load_failure.is_some();
+        let refused = loaded.as_ref().err().map(failure_summary);
+        let rejected = loaded.is_err();
+        let plan = self.config.reload_from(loaded);
+        if let Some(reason) = refused {
+            // A toast per refused save: the file on disk is not what is
+            // running, and without this an edit with a typo looks like an
+            // edit that did nothing.
+            self.notice = Some(reload_refused_notice(&reason, was_fail_closed));
+        } else if was_fail_closed && !rejected {
+            self.notice = Some(RESTORED_NOTICE.to_owned());
+        }
+        plan
     }
 
     /// Apply an explicit config as if it had just been read from disk.
@@ -402,6 +634,7 @@ impl ConfigRuntime {
     /// The test seam behind [`Self::poll_reload`]: it runs the same
     /// [`ClientConfig::reload`] bookkeeping without any filesystem access.
     pub fn reload(&mut self, new_config: ScribeConfig) -> ConfigReloadPlan {
+        self.settle_at = None;
         self.config.reload(new_config)
     }
 }

@@ -1,5 +1,8 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 240
+# e2e-env: SCRIBE_SHARED_PANE=1
+# e2e-config: tab-geometry-config.toml
 # Visual E2E: configured tab/status geometry is live in one client process,
 # and startup still leaves room for the whole terminal grid and every chrome
 # band.
@@ -15,6 +18,8 @@
 # stats are disabled by the startup config so a zero ImageMagick AE delta really
 # means the running client ignored the edit.
 set -euo pipefail
+
+. /tests/visual/lib.bash
 
 . /tests/visual/tab-geometry-common.bash
 
@@ -55,13 +60,6 @@ fail() {
     echo "--- client log tail ---" >&2
     tail -60 "$CLIENT_LOG" 2>/dev/null >&2 || true
     exit 1
-}
-
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
 }
 
 focus() {
@@ -304,8 +302,9 @@ PROMPT_H=28
 PROMPT_Y="$GRID_Y"
 crop_band /output/chrome-bands-01-filled.png /output/chrome-bands-prompt-before.png \
     "$PROMPT_Y" "$PROMPT_H"
-SCRIBE_HOOK_SOCK="$HOOK_SOCK" SCRIBE_SESSION_ID="$SESSION" scribe-hook-helper \
-    --provider=claude_code --event=prompt_received --text="$PROMPT_TEXT"
+printf '{"text":"%s"}' "$PROMPT_TEXT" \
+    | SCRIBE_HOOK_SOCK="$HOOK_SOCK" SCRIBE_SESSION_ID="$SESSION" scribe-hook-helper \
+        --provider=claude_code --event=prompt_received --payload-stdin
 sleep 1.5
 shot /output/chrome-bands-02-prompt.png
 crop_band /output/chrome-bands-02-prompt.png /output/chrome-bands-prompt-after.png \
@@ -334,7 +333,7 @@ wait_for_log_growth "lower-region tab bars changed" "$BARS_BEFORE" 20 \
 sleep 1.5
 shot /output/chrome-tabs-03-lower-bar.png
 GRID_H=$(( WIN_H - PADDED_BAR_H - STATUS_BAR_H ))
-# `workspace_layout::split_rect` divides the region by `height * ratio` in
+# `Rect::split` (layout.rs) divides the region by `height * ratio` in
 # floats, so an odd grid puts the boundary on a half pixel and the paint lands
 # on the floor of it. Round the same way; rounding up starts the scan one row
 # inside the bar and measures one row short.

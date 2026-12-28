@@ -53,13 +53,25 @@ final _named = <LogicalKeyboardKey, TerminalKey>{
 };
 
 /// The terminal stroke for a key press, or null to leave the key to the
-/// system. [held] is the modifier bits down, latched ones included.
-Stroke? terminalStroke(LogicalKeyboardKey key, String? character, int held) {
+/// system. [held] is the modifier bits down, latched ones included. [altGr]
+/// is the key that picks a layout's extra characters, which [held] leaves out.
+Stroke? terminalStroke(
+  LogicalKeyboardKey key,
+  String? character,
+  int held, {
+  bool altGr = false,
+}) {
   final named = _named[key];
+  if (altGr) {
+    if (named == null && held & modControl == 0 && _printable(character)) {
+      // Shift helped pick the character, so only a latched Alt is left.
+      return (text: character!, key: null, modifiers: held & modAlt);
+    }
+    // The layout has nothing extra on this key, so AltGr is a plain Alt.
+    held |= modAlt;
+  }
   if (named != null) return (text: '', key: named, modifiers: held);
   if (held & (modAlt | modControl) != 0) {
-    // shortcut: AltGr counts as Alt, so AltGr-composed characters are sent as
-    // Alt chords; upgrade when a layout that needs AltGr is supported.
     // Letter labels are upper case; the token is the glyph Shift selects.
     final label = held & modShift != 0
         ? key.keyLabel
@@ -68,13 +80,14 @@ Stroke? terminalStroke(LogicalKeyboardKey key, String? character, int held) {
         ? (text: label, key: null, modifiers: held)
         : null;
   }
-  if (character == null ||
-      character.isEmpty ||
-      character.runes.any(
-        (rune) => rune < 0x20 || (rune >= 0x7f && rune < 0xa0),
-      )) {
-    return null;
-  }
+  if (!_printable(character)) return null;
   // Shift is already part of the character the layout produced.
-  return (text: character, key: null, modifiers: 0);
+  return (text: character!, key: null, modifiers: 0);
 }
+
+bool _printable(String? character) =>
+    character != null &&
+    character.isNotEmpty &&
+    !character.runes.any(
+      (rune) => rune < 0x20 || (rune >= 0x7f && rune < 0xa0),
+    );

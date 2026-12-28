@@ -8,7 +8,6 @@ use scribe_common::ids::{SessionId, WindowId, WorkspaceId};
 use scribe_common::protocol::{
     LayoutDirection, PaneTreeNode, ServerMessage, WorkspaceMoveOperation, WorkspaceMoveRefusal,
     WorkspaceTransferRefusal, WorkspaceTreeEdge, WorkspaceTreeError, WorkspaceTreeNode,
-    active_tab_index_after_departure, workspace_tree_contains,
 };
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +20,9 @@ pub struct HandoffWindowState {
     pub window_id: WindowId,
     pub session_ids: Vec<SessionId>,
     pub workspace_tree: Option<WorkspaceTreeNode>,
+    /// The local client is still recovering tabs, not sharing them with peers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovering_orphans: bool,
 }
 
 const ACCENT_COLORS: &[&str] =
@@ -88,6 +90,8 @@ pub struct WorkspaceManager {
     window_trees: HashMap<WindowId, WorkspaceTreeNode>,
     /// Maps each session to the window that owns it.
     session_to_window: HashMap<SessionId, WindowId>,
+    /// Local listing only: the first adopter can still discover the rest of a windowless restore.
+    orphan_recovery_window: Option<WindowId>,
 }
 
 struct Workspace {
@@ -116,6 +120,7 @@ impl WorkspaceManager {
             workspace_tree: None,
             window_trees: HashMap::new(),
             session_to_window: HashMap::new(),
+            orphan_recovery_window: None,
         }
     }
 
@@ -596,19 +601,8 @@ impl WorkspaceManager {
         node: &WorkspaceTreeNode,
         workspace_id: WorkspaceId,
     ) -> Option<(&[SessionId], usize)> {
-        match node {
-            WorkspaceTreeNode::Leaf {
-                workspace_id: leaf_id,
-                session_ids,
-                active_tab_index,
-                ..
-            } if *leaf_id == workspace_id => Some((session_ids, *active_tab_index)),
-            WorkspaceTreeNode::Leaf { .. } => None,
-            WorkspaceTreeNode::Split { first, second, .. } => {
-                Self::workspace_leaf_tabs(first, workspace_id)
-                    .or_else(|| Self::workspace_leaf_tabs(second, workspace_id))
-            }
-        }
+        let leaf = node.leaf(workspace_id)?;
+        Some((leaf.session_ids(), leaf.reported_active_index()))
     }
 
     // ── Workspace move (existing destination window) ────────────────
@@ -648,6 +642,9 @@ impl WorkspaceManager {
             self.store_move_trees(source_window, source_tree, target_window, target_tree);
             self.rekey_sessions_to_window(&candidates.source_sessions, target_window);
             self.rekey_sessions_to_window(&candidates.target_sessions, source_window);
+            if candidates.source_closed {
+                self.finish_orphan_recovery_if_empty();
+            }
         }
         if tab_move {
             self.move_tab_membership(
@@ -858,115 +855,51 @@ impl WorkspaceManager {
         ))
     }
 
+    /// Take a tab and its pane subtree out of the first leaf naming
+    /// `workspace_id`. The wire tree's own accessor keeps the leaf's lists
+    /// parallel, moves its active index, and names every session that goes
+    /// with the tab.
     fn take_tab_subtree(
         node: &mut WorkspaceTreeNode,
         workspace_id: WorkspaceId,
         tab_session_id: SessionId,
     ) -> Result<MovedTabSubtree, WorkspaceMoveRefusal> {
-        match node {
-            WorkspaceTreeNode::Leaf {
-                workspace_id: leaf_id,
-                session_ids,
-                pane_trees,
-                active_tab_index,
-            } if *leaf_id == workspace_id => {
-                let index = session_ids
-                    .iter()
-                    .position(|session_id| *session_id == tab_session_id)
-                    .ok_or(WorkspaceMoveRefusal::NotWorkspaceOwner)?;
-                pane_trees.resize(session_ids.len(), None);
-                let previously_active_index = *active_tab_index;
-                session_ids.remove(index);
-                let pane_tree = pane_trees.remove(index);
-                *active_tab_index = active_tab_index_after_departure(
-                    session_ids.len(),
-                    index,
-                    previously_active_index,
-                );
-                let mut sessions = Vec::new();
-                if let Some(tree) = pane_tree.as_ref() {
-                    Self::collect_pane_sessions(tree, &mut sessions);
-                }
-                if !sessions.contains(&tab_session_id) {
-                    sessions.insert(0, tab_session_id);
-                }
-                Ok(MovedTabSubtree { tab_session_id, pane_tree, sessions })
-            }
-            WorkspaceTreeNode::Split { first, second, .. } => {
-                if workspace_tree_contains(first, workspace_id) {
-                    Self::take_tab_subtree(first, workspace_id, tab_session_id)
-                } else {
-                    Self::take_tab_subtree(second, workspace_id, tab_session_id)
-                }
-            }
-            WorkspaceTreeNode::Leaf { .. } => Err(WorkspaceMoveRefusal::NotWorkspaceOwner),
-        }
+        let taken = node
+            .leaf_mut(workspace_id)
+            .and_then(|mut leaf| leaf.take_tab(tab_session_id))
+            .ok_or(WorkspaceMoveRefusal::NotWorkspaceOwner)?;
+        Ok(MovedTabSubtree {
+            tab_session_id: taken.session_id,
+            pane_tree: taken.pane_tree,
+            sessions: taken.sessions,
+        })
     }
 
+    /// Insert a moved tab into the first leaf naming `workspace_id`.
+    ///
+    /// The moved tab always becomes the destination's active tab (same-window
+    /// and cross-window alike).
     fn insert_tab_subtree(
         node: &mut WorkspaceTreeNode,
         workspace_id: WorkspaceId,
         target_index: usize,
         moved: MovedTabSubtree,
     ) -> Result<(), WorkspaceMoveRefusal> {
-        match node {
-            WorkspaceTreeNode::Leaf {
-                workspace_id: leaf_id,
-                session_ids,
-                pane_trees,
-                active_tab_index,
-            } if *leaf_id == workspace_id => {
-                if target_index > session_ids.len() {
-                    return Err(WorkspaceMoveRefusal::TargetWorkspaceUnavailable);
-                }
-                pane_trees.resize(session_ids.len(), None);
-                session_ids.insert(target_index, moved.tab_session_id);
-                pane_trees.insert(target_index, moved.pane_tree);
-                // The moved tab always becomes the destination's active tab
-                // (same-window and cross-window alike).
-                *active_tab_index = target_index;
-                Ok(())
-            }
-            WorkspaceTreeNode::Split { first, second, .. } => {
-                if workspace_tree_contains(first, workspace_id) {
-                    Self::insert_tab_subtree(first, workspace_id, target_index, moved)
-                } else {
-                    Self::insert_tab_subtree(second, workspace_id, target_index, moved)
-                }
-            }
-            WorkspaceTreeNode::Leaf { .. } => Err(WorkspaceMoveRefusal::TargetWorkspaceUnavailable),
-        }
+        let inserted = node.leaf_mut(workspace_id).is_some_and(|mut leaf| {
+            leaf.insert_tab(target_index, moved.tab_session_id, moved.pane_tree)
+        });
+        if inserted { Ok(()) } else { Err(WorkspaceMoveRefusal::TargetWorkspaceUnavailable) }
     }
 
     /// Whether any leaf naming this workspace has no sessions left.
     ///
-    /// Any-match like [`workspace_tree_contains`], which existence checks
-    /// delegate to: a duplicate leaf earlier in the walk cannot hide a later
-    /// empty one.
+    /// Any-match like [`scribe_common::protocol::workspace_tree_contains`], which
+    /// existence checks delegate to: a duplicate leaf earlier in the walk
+    /// cannot hide a later empty one.
     fn workspace_leaf_is_empty(node: &WorkspaceTreeNode, workspace_id: WorkspaceId) -> bool {
-        match node {
-            WorkspaceTreeNode::Leaf { workspace_id: leaf_id, session_ids, .. } => {
-                *leaf_id == workspace_id && session_ids.is_empty()
-            }
-            WorkspaceTreeNode::Split { first, second, .. } => {
-                Self::workspace_leaf_is_empty(first, workspace_id)
-                    || Self::workspace_leaf_is_empty(second, workspace_id)
-            }
-        }
-    }
-
-    fn collect_pane_sessions(node: &PaneTreeNode, sessions: &mut Vec<SessionId>) {
-        match node {
-            PaneTreeNode::Leaf { session_id } => {
-                if !sessions.contains(session_id) {
-                    sessions.push(*session_id);
-                }
-            }
-            PaneTreeNode::Split { first, second, .. } => {
-                Self::collect_pane_sessions(first, sessions);
-                Self::collect_pane_sessions(second, sessions);
-            }
-        }
+        node.leaves()
+            .iter()
+            .any(|leaf| leaf.workspace_id() == workspace_id && leaf.session_ids().is_empty())
     }
 
     fn move_tab_membership(
@@ -1101,6 +1034,38 @@ impl WorkspaceManager {
         debug!(%session_id, %window_id, "assigned session to window");
     }
 
+    /// Keep offering unowned siblings to the first adopter, without assigning
+    /// them to its window (which would also make them available to peers).
+    pub(crate) fn note_orphan_adoption(&mut self, window_id: WindowId) {
+        self.orphan_recovery_window.get_or_insert(window_id);
+        self.finish_orphan_recovery_if_empty();
+    }
+
+    /// Whether the sessions no window owns are listed to `window`'s local
+    /// clients: to the first adopter's, and before there is one to those of
+    /// every window without a session of its own.
+    pub(crate) fn recovers_orphans(&self, window: WindowId) -> bool {
+        self.orphan_recovery_window.map_or_else(
+            || !self.session_to_window.values().any(|&owner| owner == window),
+            |adopter| adopter == window,
+        )
+    }
+
+    /// Whether `session_id` is filed here and belongs to no window.
+    pub(crate) fn is_orphan(&self, session_id: SessionId) -> bool {
+        self.session_to_workspace.contains_key(&session_id)
+            && !self.session_to_window.contains_key(&session_id)
+    }
+
+    fn finish_orphan_recovery_if_empty(&mut self) {
+        let Some(window) = self.orphan_recovery_window else { return };
+        if !self.session_to_window.values().any(|&owner| owner == window)
+            || self.session_to_workspace.keys().all(|id| self.session_to_window.contains_key(id))
+        {
+            self.orphan_recovery_window = None;
+        }
+    }
+
     /// Return all session IDs belonging to a window, in the order the window
     /// itself last reported.
     ///
@@ -1128,7 +1093,7 @@ impl WorkspaceManager {
         // follows in workspace-stored order, workspaces in a stable id order.
         let mut candidates: Vec<SessionId> = Vec::with_capacity(window_sids.len());
         if let Some(tree) = self.window_trees.get(&window_id) {
-            collect_tree_sessions(tree, &mut candidates);
+            candidates.extend(tree.tab_sessions());
         }
         let mut workspace_ids: Vec<WorkspaceId> = self.workspaces.keys().copied().collect();
         workspace_ids.sort_by_key(|id| id.to_full_string());
@@ -1193,9 +1158,7 @@ impl WorkspaceManager {
         window_id: WindowId,
         tree: &WorkspaceTreeNode,
     ) -> bool {
-        let mut session_ids = Vec::new();
-        collect_tree_sessions(tree, &mut session_ids);
-        session_ids
+        tree.tab_sessions()
             .into_iter()
             .all(|session_id| self.window_for_session(session_id) == Some(window_id))
     }
@@ -1270,7 +1233,7 @@ impl WorkspaceManager {
     #[must_use]
     pub fn tab_for_session(&self, session_id: SessionId) -> Option<SessionId> {
         let tree = self.window_tree(self.window_for_session(session_id)?)?;
-        tree_tab_for_session(tree, session_id)
+        tree.tab_holding(session_id)
     }
 
     /// Return the window that owns a session, if any.
@@ -1287,6 +1250,7 @@ impl WorkspaceManager {
     pub fn remove_window(&mut self, window_id: WindowId) {
         crate::state_dump::mark_dirty();
         self.session_to_window.retain(|_, wid| *wid != window_id);
+        self.finish_orphan_recovery_if_empty();
         self.window_trees.remove(&window_id);
         info!(%window_id, "removed window from registry");
     }
@@ -1296,6 +1260,7 @@ impl WorkspaceManager {
         if let Some(window_id) = self.session_to_window.remove(&session_id) {
             debug!(%session_id, %window_id, "removed session from window");
         }
+        self.finish_orphan_recovery_if_empty();
     }
 
     /// Serialise all workspaces for a hot-reload handoff.
@@ -1325,7 +1290,12 @@ impl WorkspaceManager {
             .map(|wid| {
                 let session_ids = self.sessions_for_window(wid);
                 let tree = self.window_trees.get(&wid).cloned();
-                HandoffWindowState { window_id: wid, session_ids, workspace_tree: tree }
+                HandoffWindowState {
+                    window_id: wid,
+                    session_ids,
+                    workspace_tree: tree,
+                    recovering_orphans: self.orphan_recovery_window == Some(wid),
+                }
             })
             .collect();
 
@@ -1350,17 +1320,15 @@ impl WorkspaceManager {
     ) -> Self {
         let valid_session_ids: HashSet<SessionId> =
             valid_sessions.iter().map(|(session_id, _)| *session_id).collect();
+        let admitted = |ids: &[SessionId]| {
+            ids.iter().copied().filter(|id| valid_session_ids.contains(id)).collect::<Vec<_>>()
+        };
         let mut ws_map = HashMap::new();
         let mut session_to_workspace = HashMap::new();
         let mut dropped_session_total = 0usize;
 
         for hw in workspaces {
-            let session_ids: Vec<SessionId> = hw
-                .session_ids
-                .iter()
-                .copied()
-                .filter(|session_id| valid_session_ids.contains(session_id))
-                .collect();
+            let session_ids = admitted(&hw.session_ids);
 
             for &session_id in &session_ids {
                 session_to_workspace.insert(session_id, hw.id);
@@ -1405,13 +1373,12 @@ impl WorkspaceManager {
 
         let mut session_to_window = HashMap::new();
         let mut window_trees = HashMap::new();
+        let mut orphan_recovery_window = None;
         for hw in windows {
-            let session_ids: Vec<SessionId> = hw
-                .session_ids
-                .iter()
-                .copied()
-                .filter(|session_id| valid_session_ids.contains(session_id))
-                .collect();
+            let session_ids = admitted(&hw.session_ids);
+            if hw.recovering_orphans {
+                orphan_recovery_window = Some(hw.window_id);
+            }
 
             for &session_id in &session_ids {
                 session_to_window.insert(session_id, hw.window_id);
@@ -1428,16 +1395,17 @@ impl WorkspaceManager {
         }
 
         let mut manager = Self {
-            roots,
             workspaces: ws_map,
             session_to_workspace,
-            session_projects: HashMap::new(),
             color_index: workspaces.len(),
             workspace_tree,
             window_trees,
             session_to_window,
+            orphan_recovery_window,
+            ..Self::new(roots)
         };
         manager.heal_restored_memberships(valid_sessions);
+        manager.finish_orphan_recovery_if_empty();
         manager
     }
 
@@ -1457,7 +1425,10 @@ impl WorkspaceManager {
                 self.add_session(workspace_id, session_id, None);
                 healed_workspaces += 1;
             }
-            if self.session_to_window.contains_key(&session_id) {
+            // Pending local recovery is intentional, not a lost window mapping.
+            if self.orphan_recovery_window.is_some()
+                || self.session_to_window.contains_key(&session_id)
+            {
                 continue;
             }
             match self.adoptive_window_for(session_id) {
@@ -1533,45 +1504,6 @@ impl crate::agent_api::world::WorkspaceView for WorkspaceManager {
     }
 }
 
-/// The root session of the leaf tab that is, or holds as a pane, `session_id`.
-fn tree_tab_for_session(node: &WorkspaceTreeNode, session_id: SessionId) -> Option<SessionId> {
-    match node {
-        // `pane_trees` runs parallel to `session_ids` and may be shorter.
-        WorkspaceTreeNode::Leaf { session_ids, pane_trees, .. } => {
-            session_ids.iter().enumerate().find_map(|(index, &tab)| {
-                let in_panes = pane_trees
-                    .get(index)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|panes| pane_tree_contains(panes, session_id));
-                (tab == session_id || in_panes).then_some(tab)
-            })
-        }
-        WorkspaceTreeNode::Split { first, second, .. } => tree_tab_for_session(first, session_id)
-            .or_else(|| tree_tab_for_session(second, session_id)),
-    }
-}
-
-fn pane_tree_contains(node: &PaneTreeNode, session_id: SessionId) -> bool {
-    match node {
-        PaneTreeNode::Leaf { session_id: leaf } => *leaf == session_id,
-        PaneTreeNode::Split { first, second, .. } => {
-            pane_tree_contains(first, session_id) || pane_tree_contains(second, session_id)
-        }
-    }
-}
-
-/// Every session a reported workspace tree names, in left-to-right region order
-/// and, within a region, in the client's own tab order.
-fn collect_tree_sessions(node: &WorkspaceTreeNode, out: &mut Vec<SessionId>) {
-    match node {
-        WorkspaceTreeNode::Leaf { session_ids, .. } => out.extend(session_ids.iter().copied()),
-        WorkspaceTreeNode::Split { first, second, .. } => {
-            collect_tree_sessions(first, out);
-            collect_tree_sessions(second, out);
-        }
-    }
-}
-
 // Expose the private helper for unit-testing without making it pub on the
 // main type.
 #[cfg(test)]
@@ -1595,6 +1527,8 @@ impl WorkspaceManager {
 
 #[cfg(test)]
 mod tests {
+    use scribe_common::protocol::workspace_tree_contains;
+
     use super::*;
 
     fn manager_with_roots(roots: Vec<&str>) -> WorkspaceManager {
@@ -1858,6 +1792,35 @@ mod tests {
             }
             WorkspaceTreeNode::Leaf { .. } => panic!("expected Split, got Leaf"),
         }
+    }
+
+    // @lat: [[server#Handoff#State Transfer#Membership self-healing]]
+    #[test]
+    fn a_second_handoff_keeps_unadopted_siblings_local_only() {
+        let mut mgr = manager_with_roots(vec![]);
+        let workspace = mgr.create_workspace();
+        let window = WindowId::new();
+        let [first, second] = [SessionId::new(), SessionId::new()];
+        mgr.add_session(workspace, first, None);
+        mgr.add_session(workspace, second, None);
+        mgr.assign_session_to_window(window, first);
+        mgr.note_orphan_adoption(window);
+
+        let (workspaces, tree, windows) = mgr.serialize_for_handoff();
+        let encoded = rmp_serde::to_vec_named(&windows).unwrap();
+        let decoded: Vec<super::HandoffWindowState> = rmp_serde::from_slice(&encoded).unwrap();
+        let mut restored = WorkspaceManager::restore_from_handoff(
+            vec![],
+            &workspaces,
+            tree,
+            &decoded,
+            &[(first, workspace), (second, workspace)],
+        );
+        assert_eq!(restored.window_for_session(second), None);
+        assert_eq!(restored.orphan_recovery_window, Some(window));
+        restored.assign_session_to_window(window, second);
+        restored.note_orphan_adoption(window);
+        assert_eq!(restored.orphan_recovery_window, None);
     }
 
     // @lat: [[server#Handoff#State Transfer#Membership self-healing]]

@@ -21,12 +21,9 @@ tokio.workspace = true
 nix.workspace = true
 tracing.workspace = true
 zstd.workspace = true
-base64.workspace = true
-flate2.workspace = true
-scribe-image-decode.workspace = true
-scribe-png-decoder.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
 block2.workspace = true
 objc2.workspace = true
 objc2-foundation.workspace = true

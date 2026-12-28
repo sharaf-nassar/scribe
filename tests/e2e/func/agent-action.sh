@@ -1,5 +1,6 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-visual-agent-action)." >&2; exit 99; }
+# e2e-config: ../visual/agent-action-config.toml
 # @lat: [[test#Test Harness#E2E Functional Tests]]
 set -euo pipefail
 

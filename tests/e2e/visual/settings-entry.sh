@@ -1,5 +1,7 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 180
+# e2e-env: SCRIBE_FILE_CHOOSER=1
 # Scripted E2E: the in-app entry points open the real settings window.
 #
 # The settings window was complete for the whole rebuild and unreachable from
@@ -39,6 +41,8 @@
 # Requires: visual container (see docker/entrypoint-visual.sh), which exports
 # SESSION, SCRIBE_CLIENT_PID and SCRIBE_CLIENT_LOG.
 set -e
+
+. /tests/visual/lib.bash
 
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 SERVER_LOG="${SCRIBE_SERVER_LOG:-/output/server.log}"
@@ -167,12 +171,6 @@ focus_terminal() {
     TERM_H=$(printf '%s\n' "$info" | awk '/^  Height:/ { print $2 }')
 }
 
-shot() {
-    sleep 0.3
-    scrot -o "$1"
-    echo "captured $1"
-}
-
 # Count lit pixels inside the settings window's on-screen rectangle.
 settings_ink() {
     local wid info x y w h value
@@ -213,11 +211,6 @@ settings_changed_pixels() {
         -crop "${w}x${h}+${x}+${y}" +repage -colorspace Gray -threshold 3% \
         -format "%[fx:mean*w*h]" info:)
     printf '%s' "${value%.*}"
-}
-
-send_keys() {
-    xdotool key --clearmodifiers "$@"
-    sleep 0.5
 }
 
 type_text() {
@@ -349,25 +342,6 @@ elif command == "assert-first":
 else:
     raise SystemExit(f"unknown badge color helper command: {command}")
 PY
-}
-
-count_log() {
-    grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true
-}
-
-wait_for_log_growth() {
-    local pattern="$1" baseline="$2" timeout_secs="${3:-15}" started now
-    started=$(date +%s)
-    while true; do
-        now=$(count_log "$pattern")
-        if [ "$now" -gt "$baseline" ]; then
-            return 0
-        fi
-        if [ $(( "$(date +%s)" - started )) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
 }
 
 count_server_reloads() {
@@ -508,8 +482,9 @@ if [ "$CHANGED" -lt "$SETTINGS_CHANGE_MIN" ]; then
     fail "PHASE 1A FAIL: non-numeric Font size showed no inline error"
 fi
 
+# One past the font-size bound (6-72, `FONT_SIZE_BOUND` in scribe-common).
 send_keys ctrl+a
-type_text "49"
+type_text "73"
 send_keys Return
 if ! assert_font_size 23; then
     fail "PHASE 1A FAIL: out-of-range Font size changed config"

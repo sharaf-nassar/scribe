@@ -1,5 +1,7 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 180
+# e2e-env: SCRIBE_SHARED_PANE=1
 # Scripted E2E: dropping a file on the GPUI client types its shell-quoted path
 # into the focused pane.
 #
@@ -21,6 +23,8 @@
 # the very pane the client types into), python3-xlib, xdotool.
 set -e
 
+. /tests/visual/lib.bash
+
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 DROP_DIR="/tmp/scribe drop dir"
 DROP_FILE="$DROP_DIR/it's a file.txt"
@@ -36,23 +40,12 @@ fail() {
     exit 1
 }
 
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
-
 focus() {
     WID=$(find_window)
     [ -z "$WID" ] && fail "FAIL: no Scribe window found"
     xdotool windowactivate --sync "$WID" 2>/dev/null \
         || xdotool windowfocus --sync "$WID" 2>/dev/null || true
     sleep 0.5
-}
-
-count_log() {
-    grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true
 }
 
 INSERTED="inserting a dropped file path into the focused pane"

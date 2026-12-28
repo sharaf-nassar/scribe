@@ -35,8 +35,6 @@ pub enum MetadataEvent {
     TaskLabelCleared {
         provider: AiProvider,
     },
-    CodexTaskLabelChanged(String),
-    CodexTaskLabelCleared,
     /// A user prompt was submitted in a supported AI coding session.
     PromptReceived {
         provider: AiProvider,
@@ -408,6 +406,52 @@ mod tests {
         assert!(parse_iterm2(&[b"1337", b"CodexPrompt=Add OAuth support"]).is_none());
         assert!(parse_iterm2(&[b"1337", b"ClaudeContext=42"]).is_none());
         assert!(parse_iterm2(&[b"1337", b"AiState=state=processing"]).is_none());
+    }
+
+    fn collect_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read shell-integration dir") {
+            let path = entry.expect("shell-integration dir entry").path();
+            if path.is_dir() {
+                collect_files(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Every `1337;<payload>` literal in the shipped shell integrations must
+    /// be one this parser turns into an event. A shell that writes a payload
+    /// the parser ignores gets no error and no log line: the bytes go out on
+    /// every prompt and nothing reads them.
+    #[test]
+    fn shipped_shell_integrations_emit_only_parsed_osc_1337_payloads() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/shell-integration");
+        let mut files = Vec::new();
+        collect_files(&root, &mut files);
+
+        let mut checked = 0;
+        for path in files {
+            let text =
+                String::from_utf8_lossy(&std::fs::read(&path).expect("read script")).into_owned();
+            for (idx, _) in text.match_indices("1337;") {
+                // The literal part of the sequence, up to where the script
+                // closes the string or splices a value in.
+                let literal: String = text[idx..]
+                    .chars()
+                    .take_while(|c| !matches!(c, '\'' | '"' | '\\' | '%' | '$' | '(' | '\n'))
+                    .collect();
+                let params: Vec<&[u8]> = literal.split(';').map(str::as_bytes).collect();
+                assert!(
+                    MetadataParser::process_osc(&params).is_some(),
+                    "{} writes OSC {literal:?}, which the metadata parser ignores",
+                    path.display()
+                );
+                checked += 1;
+            }
+        }
+        // Five shells, each with a context emit and two launch sentinels.
+        assert!(checked >= 15, "expected the shipped OSC 1337 emits, found {checked}");
     }
 
     #[test]

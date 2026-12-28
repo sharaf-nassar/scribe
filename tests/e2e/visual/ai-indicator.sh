@@ -1,5 +1,6 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-env: SCRIBE_SHARED_PANE=1
 # Visual E2E: a real provider hook paints the GPUI AI chrome.
 #
 # The hook helper writes to the real server socket. The server broadcasts the
@@ -27,12 +28,26 @@ WID=$(find_scribe_window)
 focus_scribe_window "$WID"
 sleep 0.5
 
-shot /output/ai-indicator-00-before.png
-read -r WIN_W WIN_H <<<"$(identify -format '%w %h' /output/ai-indicator-00-before.png)"
-GRID_H=$((WIN_H - 34))
+# Wait for the first painted frame. Against a blank capture every later pixel
+# reads as changed, and the hook would seem to have painted both surfaces.
+INK=0
+for _ in $(seq 1 60); do
+    shot /output/ai-indicator-00-before.png
+    INK=$(convert /output/ai-indicator-00-before.png -crop 400x34+0+0 +repage \
+        -colorspace Gray -threshold 25% -format '%[fx:round(mean*w*h)]' info:)
+    [ "${INK:-0}" -ge 30 ] && break
+    sleep 0.25
+done
+[ "${INK:-0}" -ge 30 ] || fail "the titlebar never painted ($INK lit pixels)"
+WIN_H=$(identify -format '%h' /output/ai-indicator-00-before.png)
+# The pane card sits PANE_CARD_MARGIN (6px) inside the window, and the AI border
+# is a 1px outline just inside the card's own hairline. The band covers the
+# margin and that left edge, and stops short of the first text column (17px) and
+# of the status bar.
+BORDER_BAND="12x$((WIN_H - 34 - 42))+0+34"
 convert /output/ai-indicator-00-before.png -crop 400x34+0+0 +repage \
     /output/ai-indicator-tab-before.png
-convert /output/ai-indicator-00-before.png -crop "2x${GRID_H}+0+34" +repage \
+convert /output/ai-indicator-00-before.png -crop "$BORDER_BAND" +repage \
     /output/ai-indicator-border-before.png
 
 SCRIBE_HOOK_SOCK="$HOOK_SOCK" SCRIBE_SESSION_ID="$SESSION" scribe-hook-helper \
@@ -42,7 +57,7 @@ sleep 1
 shot /output/ai-indicator-01-processing.png
 convert /output/ai-indicator-01-processing.png -crop 400x34+0+0 +repage \
     /output/ai-indicator-tab-processing.png
-convert /output/ai-indicator-01-processing.png -crop "2x${GRID_H}+0+34" +repage \
+convert /output/ai-indicator-01-processing.png -crop "$BORDER_BAND" +repage \
     /output/ai-indicator-border-processing.png
 
 TAB_DELTA=$(delta /output/ai-indicator-tab-before.png /output/ai-indicator-tab-processing.png)
@@ -75,7 +90,7 @@ sleep 0.5
 shot /output/ai-indicator-02-configured-color.png
 convert /output/ai-indicator-02-configured-color.png -crop 400x34+0+0 +repage \
     /output/ai-indicator-tab-configured-color.png
-convert /output/ai-indicator-02-configured-color.png -crop "2x${GRID_H}+0+34" +repage \
+convert /output/ai-indicator-02-configured-color.png -crop "$BORDER_BAND" +repage \
     /output/ai-indicator-border-configured-color.png
 TAB_COLOR_DELTA=$(delta \
     /output/ai-indicator-tab-processing.png \
@@ -105,7 +120,7 @@ capture_chrome() {
     shot "/output/ai-indicator-$name.png"
     convert "/output/ai-indicator-$name.png" -crop 400x34+0+0 +repage \
         "/output/ai-indicator-tab-$name.png"
-    convert "/output/ai-indicator-$name.png" -crop "2x${GRID_H}+0+34" +repage \
+    convert "/output/ai-indicator-$name.png" -crop "$BORDER_BAND" +repage \
         "/output/ai-indicator-border-$name.png"
 }
 

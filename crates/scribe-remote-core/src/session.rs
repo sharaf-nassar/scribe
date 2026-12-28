@@ -207,6 +207,10 @@ pub enum Refusal {
     InputBusy,
     RepeatedInput,
     NotReady,
+    /// A reason newer than this build, so that a phone older than its host
+    /// reads it as a refusal instead of dropping the connection. Never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +243,10 @@ pub enum ControlRole {
     Pending,
     /// This connection holds the lease named by `epoch`.
     Holder,
+    /// A role newer than this build. It reads as neither holding nor
+    /// pending, so the phone observes. Never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,7 +409,7 @@ impl Response {
 
 #[cfg(test)]
 mod tests {
-    use super::AgentState;
+    use super::{AgentState, ControlRole, ControlStatus, Refusal, Response};
 
     /// Phones in use match these names, so they cannot change with the code.
     #[test]
@@ -422,5 +430,143 @@ mod tests {
             assert_eq!(AgentState::named(state.name()), Some(state));
         }
         assert_eq!(AgentState::named("SomethingNewer"), None);
+    }
+
+    const REFUSALS: [(Refusal, &str); 16] = [
+        (Refusal::SessionNotFound, "session_not_found"),
+        (Refusal::StaleAttachment, "stale_attachment"),
+        (Refusal::InvalidRequest, "invalid_request"),
+        (Refusal::ResourceLimit, "resource_limit"),
+        (Refusal::ImagesUnavailable, "images_unavailable"),
+        (Refusal::StaleScene, "stale_scene"),
+        (Refusal::Disabled, "disabled"),
+        (Refusal::AccessRevoked, "access_revoked"),
+        (Refusal::InternalError, "internal_error"),
+        (Refusal::DesktopUpdateRequired, "desktop_update_required"),
+        (Refusal::ApprovalRequired, "approval_required"),
+        (Refusal::ApprovalDenied, "approval_denied"),
+        (Refusal::ControlLost, "control_lost"),
+        (Refusal::InputBusy, "input_busy"),
+        (Refusal::RepeatedInput, "repeated_input"),
+        (Refusal::NotReady, "not_ready"),
+    ];
+
+    const ROLES: [(ControlRole, &str); 3] = [
+        (ControlRole::Observer, "observer"),
+        (ControlRole::Pending, "pending"),
+        (ControlRole::Holder, "holder"),
+    ];
+
+    /// The bytes a plain string of `name` travels as: what every refusal and
+    /// role has always been on the wire.
+    fn text(name: &str) -> Vec<u8> {
+        rmp_serde::to_vec_named(name).unwrap()
+    }
+
+    /// Phones in use match these names, so they cannot change with the code,
+    /// and the catch-all added beside them changes none of their bytes.
+    #[test]
+    fn refusals_and_roles_travel_under_their_fixed_names() {
+        for (reason, name) in REFUSALS {
+            assert_eq!(rmp_serde::to_vec_named(&reason).unwrap(), text(name));
+            assert_eq!(rmp_serde::from_slice::<Refusal>(&text(name)).unwrap(), reason);
+        }
+        for (role, name) in ROLES {
+            assert_eq!(rmp_serde::to_vec_named(&role).unwrap(), text(name));
+            assert_eq!(rmp_serde::from_slice::<ControlRole>(&text(name)).unwrap(), role);
+        }
+    }
+
+    /// One reply as a host writes it, with `reason` and `role` as free text so
+    /// a host newer than this build can be stood in for.
+    #[derive(serde::Serialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Sent<'a> {
+        Refused { request_id: u64, reason: &'a str },
+        Shutdown { reason: &'a str },
+        Control { request_id: u64, control: SentControl<'a> },
+    }
+
+    #[derive(serde::Serialize)]
+    struct SentControl<'a> {
+        holder: Option<&'a str>,
+        epoch: Option<u64>,
+        role: &'a str,
+        can_claim: bool,
+        refusal: Option<&'a str>,
+        shared: bool,
+    }
+
+    fn read(sent: &Sent<'_>) -> Response {
+        rmp_serde::from_slice(&rmp_serde::to_vec_named(sent).unwrap()).unwrap()
+    }
+
+    /// A host newer than the phone may refuse for a reason, or report a role,
+    /// the phone has no word for. The reply must still decode, or the phone
+    /// drops the connection on every frame that carries it.
+    #[test]
+    fn a_refusal_or_role_this_build_predates_reads_as_unknown() {
+        let refused = read(&Sent::Refused { request_id: 7, reason: "some_future_reason" });
+        assert!(matches!(refused, Response::Refused { request_id: 7, reason: Refusal::Unknown }));
+        let shutdown = read(&Sent::Shutdown { reason: "some_future_reason" });
+        assert!(matches!(shutdown, Response::Shutdown { reason: Refusal::Unknown }));
+
+        let control = SentControl {
+            holder: Some("Desk"),
+            epoch: None,
+            role: "some_future_role",
+            can_claim: false,
+            refusal: Some("some_future_reason"),
+            shared: false,
+        };
+        let Response::Control { control, .. } = read(&Sent::Control { request_id: 8, control })
+        else {
+            panic!("a control reply");
+        };
+        assert_eq!(
+            control,
+            ControlStatus {
+                holder: Some("Desk".into()),
+                epoch: None,
+                role: ControlRole::Unknown,
+                can_claim: false,
+                refusal: Some(Refusal::Unknown),
+                shared: false,
+            }
+        );
+        // An unknown role neither holds nor petitions: the phone observes.
+        assert!(!control.yours() && !control.pending() && !control.can_type());
+    }
+
+    /// The same replies with names this build knows read exactly as before,
+    /// so the stand-in above is the shape a real host sends.
+    #[test]
+    fn known_refusals_and_roles_still_read_as_themselves() {
+        let refused = read(&Sent::Refused { request_id: 7, reason: "control_lost" });
+        assert!(matches!(refused, Response::Refused { reason: Refusal::ControlLost, .. }));
+        let control = SentControl {
+            holder: None,
+            epoch: Some(3),
+            role: "holder",
+            can_claim: false,
+            refusal: Some("approval_denied"),
+            shared: false,
+        };
+        let sent = Sent::Control { request_id: 8, control };
+        let real = Response::Control {
+            request_id: 8,
+            control: ControlStatus {
+                holder: None,
+                epoch: Some(3),
+                role: ControlRole::Holder,
+                can_claim: false,
+                refusal: Some(Refusal::ApprovalDenied),
+                shared: false,
+            },
+        };
+        assert_eq!(
+            rmp_serde::to_vec_named(&sent).unwrap(),
+            rmp_serde::to_vec_named(&real).unwrap()
+        );
     }
 }

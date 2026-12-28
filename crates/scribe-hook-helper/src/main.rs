@@ -13,10 +13,11 @@
 //! env baseline/delta — arrives as a JSON document on stdin under
 //! `--payload-stdin`, because `/proc/<pid>/cmdline` is world-readable and a
 //! single argument is capped at `MAX_ARG_STRLEN` (128 KiB), which silently
-//! turned oversized payloads into `E2BIG` exec failures. The pre-transport
-//! argv flags stay accepted for one release: shells started before an
-//! upgrade keep the old integration functions in memory and go on calling
-//! the old contract until they restart.
+//! turned oversized payloads into `E2BIG` exec failures. The argv flags
+//! that used to carry those values (`--text`, `--label`,
+//! `--last-message-file`, `--added-json`, `--removed-json`) are gone; an
+//! invocation that still passes one fails to parse and is dropped silently
+//! like any other malformed call.
 //!
 //! See `specs/003-ai-hook-channel/contracts/helper-cli.md` for the full
 //! invocation contract and exhaustive failure-mode table.
@@ -73,26 +74,11 @@ struct Cli {
     #[arg(long)]
     state: Option<String>,
 
-    #[arg(long = "last-message-file")]
-    last_message_file: Option<String>,
-
     #[arg(long = "conversation-id")]
     conversation_id: Option<String>,
 
-    #[arg(long)]
-    text: Option<String>,
-
-    #[arg(long)]
-    label: Option<String>,
-
     #[arg(long = "fill-percent")]
     fill_percent: Option<u32>,
-
-    #[arg(long = "added-json")]
-    added_json: Option<String>,
-
-    #[arg(long = "removed-json")]
-    removed_json: Option<String>,
 
     #[arg(long = "baseline-ready", default_value_t = false)]
     baseline_ready: bool,
@@ -108,11 +94,11 @@ struct Cli {
 
 /// Value-bearing event fields delivered off argv by `--payload-stdin`.
 ///
-/// Every key is optional and every one that is absent falls back to its
-/// `--flag` counterpart, which is what makes one binary serve both the old
-/// and the new transport during the dual-accept release. Unknown keys are
-/// ignored so a newer script can add a field without a newer helper
-/// rejecting the whole document.
+/// Every key is optional. The fixed selectors (`state`, `conversation_id`,
+/// `fill_percent`, `baseline_ready`) may arrive here or as the `--flag` of
+/// the same name, with the document winning; the value-bearing keys have no
+/// argv form. Unknown keys are ignored so a newer script can add a field
+/// without a newer helper rejecting the whole document.
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(default)]
 struct Payload {
@@ -140,14 +126,14 @@ enum EventKind {
     ContextChanged,
     /// Env-delta variant emitted by shell integration's pre-exec hooks
     /// (feature 006). Canonical invocation uses `--provider=system` —
-    /// see [`AiProvider::System`] for rationale. `--added-json` /
-    /// `--removed-json` carry the delta; `--baseline-ready` flips the
-    /// server into post-rc baseline-capture mode.
+    /// see [`AiProvider::System`] for rationale. The stdin document's
+    /// `added` / `removed` keys carry the delta; `--baseline-ready` flips
+    /// the server into post-rc baseline-capture mode.
     EnvDelta,
     /// Adapter observed this session claim a tracker issue. The id arrives
-    /// only on stdin (`{"issue_id": "…"}`): there is no argv fallback,
-    /// because this selector postdates the argv transport and adding one
-    /// would leak the id into world-readable `/proc/<pid>/cmdline`.
+    /// only on stdin (`{"issue_id": "…"}`), like every other value-bearing
+    /// field: an argv form would leak the id into world-readable
+    /// `/proc/<pid>/cmdline`.
     IssueFocused,
     /// Not an event: run as the long-lived bridge of a tab-mirror stream.
     /// stdin carries rendered frames up to the server as JSON lines, stdout
@@ -307,7 +293,7 @@ async fn try_send(sock_path: &str, msg: &ClientMessage) -> Result<(), ()> {
 }
 
 /// Read and parse the `--payload-stdin` document, or return an empty payload
-/// when the caller used the argv contract.
+/// when the caller passed selectors only.
 ///
 /// The read runs on a detached thread so a wedged writer costs
 /// [`PAYLOAD_BUDGET`] rather than hanging the shell prompt that spawned us
@@ -336,10 +322,9 @@ fn read_payload(cli: &Cli) -> Result<Payload, ()> {
     serde_json::from_str(&text).map_err(|_| ())
 }
 
-/// Build the event, preferring the stdin payload and falling back to the
-/// argv flag of the same name. Every field resolves the same way, so a
-/// pre-upgrade caller that supplies nothing on stdin observes exactly the
-/// behaviour it did before the transport change.
+/// Build the event. The fixed selectors resolve from the stdin payload
+/// first and the argv flag of the same name second; value-bearing fields
+/// come from the payload only.
 fn build_kind(cli: &Cli, payload: &Payload) -> Result<HookEventKind, ()> {
     let conversation_id = payload.conversation_id.clone().or_else(|| cli.conversation_id.clone());
 
@@ -350,31 +335,19 @@ fn build_kind(cli: &Cli, payload: &Payload) -> Result<HookEventKind, ()> {
             Ok(HookEventKind::StateChanged { state, conversation_id })
         }
         EventKind::SessionStopped => {
-            // `--last-message-file` was the pre-transport escape hatch for
-            // multi-KiB assistant messages; it stays accepted, but the
-            // shipped adapters now stream the text so it never lands on
-            // disk at all.
-            let last_message = if let Some(text) = payload.last_message.clone() {
-                text
-            } else {
-                let path = cli.last_message_file.as_deref().ok_or(())?;
-                let text = std::fs::read_to_string(path).map_err(|_| ())?;
-                // Best-effort cleanup; ignore errors.
-                drop(std::fs::remove_file(path));
-                text
-            };
+            let last_message = payload.last_message.clone().ok_or(())?;
             Ok(HookEventKind::SessionStopped { last_message, conversation_id })
         }
         EventKind::StateCleared => Ok(HookEventKind::StateCleared),
         EventKind::PromptReceived => {
-            let text = payload.text.clone().or_else(|| cli.text.clone()).ok_or(())?;
+            let text = payload.text.clone().ok_or(())?;
             if text.is_empty() {
                 return Err(());
             }
             Ok(HookEventKind::PromptReceived { text, conversation_id })
         }
         EventKind::TaskLabelChanged => {
-            let label = payload.label.clone().or_else(|| cli.label.clone()).ok_or(())?;
+            let label = payload.label.clone().ok_or(())?;
             if label.is_empty() {
                 return Err(());
             }
@@ -396,24 +369,9 @@ fn build_kind(cli: &Cli, payload: &Payload) -> Result<HookEventKind, ()> {
         // Handled before this is reached; it carries no event.
         EventKind::MirrorStream => Err(()),
         EventKind::EnvDelta => {
-            let added: Vec<(String, String)> = match payload.added.clone() {
-                Some(map) => map.into_iter().collect(),
-                None => match cli.added_json.as_deref() {
-                    Some(s) if !s.is_empty() => {
-                        let map: BTreeMap<String, String> =
-                            serde_json::from_str(s).map_err(|_| ())?;
-                        map.into_iter().collect()
-                    }
-                    _ => Vec::new(),
-                },
-            };
-            let removed: Vec<String> = match payload.removed.clone() {
-                Some(names) => names,
-                None => match cli.removed_json.as_deref() {
-                    Some(s) if !s.is_empty() => serde_json::from_str(s).map_err(|_| ())?,
-                    _ => Vec::new(),
-                },
-            };
+            let added: Vec<(String, String)> =
+                payload.added.clone().unwrap_or_default().into_iter().collect();
+            let removed = payload.removed.clone().unwrap_or_default();
             let baseline_ready = payload.baseline_ready.unwrap_or(cli.baseline_ready);
             Ok(HookEventKind::EnvChanged { added, removed, baseline_ready })
         }
@@ -520,13 +478,8 @@ mod tests {
             provider: "claude_code".to_owned(),
             event,
             state: None,
-            last_message_file: None,
             conversation_id: None,
-            text: None,
-            label: None,
             fill_percent: None,
-            added_json: None,
-            removed_json: None,
             baseline_ready: false,
             payload_stdin: false,
         }
@@ -540,8 +493,8 @@ mod tests {
     #[test]
     fn build_kind_issue_focused_requires_a_non_empty_stdin_id() {
         let cli = make_cli(EventKind::IssueFocused);
-        // No argv fallback exists for this selector, so an absent or blank
-        // stdin id is the only way it can arrive and must drop silently.
+        // The id has no argv form, so an absent or blank stdin id must
+        // drop silently.
         assert!(build_kind(&cli, &Payload::default()).is_err());
         assert!(build_kind(&cli, &parse_payload(r#"{"issue_id": ""}"#)).is_err());
 
@@ -575,9 +528,9 @@ mod tests {
 
     #[test]
     fn build_kind_prompt_received_rejects_empty_text() {
-        let mut cli = make_cli(EventKind::PromptReceived);
-        cli.text = Some(String::new());
+        let cli = make_cli(EventKind::PromptReceived);
         assert!(build_kind(&cli, &Payload::default()).is_err());
+        assert!(build_kind(&cli, &parse_payload(r#"{"text": ""}"#)).is_err());
     }
 
     #[test]
@@ -636,40 +589,44 @@ mod tests {
         }
     }
 
-    /// Dual-accept: a shell that was already running when the package was
-    /// upgraded still holds the old integration functions in memory and
-    /// keeps calling the argv contract until it restarts.
+    /// A delta that names nothing is still a delta: absent `added` and
+    /// `removed` keys mean "no change", which the baseline-ready call relies
+    /// on.
     #[test]
-    fn build_kind_env_delta_still_accepts_argv_contract() {
+    fn build_kind_env_delta_defaults_absent_keys_to_empty() {
         let mut cli = make_cli(EventKind::EnvDelta);
-        cli.added_json = Some(r#"{"A":"1"}"#.to_owned());
-        cli.removed_json = Some(r#"["B"]"#.to_owned());
         cli.baseline_ready = true;
-        let kind = build_kind(&cli, &Payload::default()).expect("should build");
-        match kind {
+        match build_kind(&cli, &Payload::default()).expect("should build") {
             HookEventKind::EnvChanged { added, removed, baseline_ready } => {
-                assert_eq!(added, vec![("A".to_owned(), "1".to_owned())]);
-                assert_eq!(removed, vec!["B".to_owned()]);
+                assert!(added.is_empty());
+                assert!(removed.is_empty());
                 assert!(baseline_ready);
             }
             _ => panic!("expected EnvChanged"),
         }
     }
 
-    /// An empty `added` object is a real delta (every variable was unset),
-    /// not "fall back to argv" — otherwise a stale argv value would win.
+    /// The value-bearing argv flags were kept for one release after the
+    /// stdin transport landed and are gone. A caller that still passes one
+    /// must fail to parse, which `run` turns into the usual silent exit 0,
+    /// rather than have the value quietly accepted from a world-readable
+    /// command line again.
     #[test]
-    fn build_kind_env_delta_payload_beats_argv() {
-        let mut cli = make_cli(EventKind::EnvDelta);
-        cli.added_json = Some(r#"{"STALE":"1"}"#.to_owned());
-        let payload = parse_payload(r#"{"added":{},"removed":[]}"#);
-        let kind = build_kind(&cli, &payload).expect("should build");
-        match kind {
-            HookEventKind::EnvChanged { added, removed, .. } => {
-                assert!(added.is_empty(), "payload's empty object must win, got {added:?}");
-                assert!(removed.is_empty());
-            }
-            _ => panic!("expected EnvChanged"),
+    fn removed_argv_value_flags_no_longer_parse() {
+        for flag in [
+            "--text=hello",
+            "--label=ship it",
+            "--last-message-file=/tmp/message",
+            "--added-json={}",
+            "--removed-json=[]",
+        ] {
+            let parsed = Cli::try_parse_from([
+                "scribe-hook-helper",
+                "--provider=claude_code",
+                "--event=state_cleared",
+                flag,
+            ]);
+            assert!(parsed.is_err(), "{flag} must be rejected");
         }
     }
 
@@ -694,8 +651,6 @@ mod tests {
             _ => panic!("expected TaskLabelChanged"),
         }
 
-        // No `--last-message-file`, so this only builds if the document is
-        // consulted — and it must not touch the filesystem to do it.
         let stop_cli = make_cli(EventKind::SessionStopped);
         let stop_payload = parse_payload(r#"{"last_message":"done"}"#);
         match build_kind(&stop_cli, &stop_payload).expect("should build") {
@@ -778,6 +733,69 @@ mod tests {
             events.iter().any(|(_, token)| token == "env_delta"),
             "shell integration's env-delta emit is missing from dist/"
         );
+    }
+
+    /// `--state=` is how the Claude adapter spells every state it reports.
+    /// A value `parse_ai_state` rejects drops the transition silently.
+    #[test]
+    fn shipped_scripts_use_known_state_tokens() {
+        let states = shipped_flag_values("state");
+        let mut distinct: Vec<&str> = states.iter().map(|(_, token)| token.as_str()).collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert!(distinct.len() >= 4, "expected the shipped --state literals, got {states:?}");
+        for (file, token) in &states {
+            assert!(
+                parse_ai_state(token).is_ok(),
+                "{file} passes --state={token}, which the helper rejects"
+            );
+        }
+    }
+
+    /// Double-quoted literals in `text` that directly follow `prefix`.
+    fn quoted_after<'a>(text: &'a str, prefix: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        text.match_indices(prefix).filter_map(move |(idx, _)| {
+            let rest = text.get(idx + prefix.len()..)?;
+            rest.split_once('"').map(|(literal, _)| literal)
+        })
+    }
+
+    /// The Pi extension passes `--event=${event}` and carries its state in
+    /// the stdin document, so neither is a `--flag=value` literal the scans
+    /// above can see. Its `EventName` union and its state literals are the
+    /// spellings that reach the helper.
+    #[test]
+    fn pi_extension_uses_parseable_event_and_state_tokens() {
+        use clap::ValueEnum;
+
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/pi-extension.ts");
+        let text = std::fs::read_to_string(&path).expect("read the Pi extension");
+
+        let (_, after_union) = text.split_once("type EventName =").expect("EventName union");
+        let (union, _) = after_union.split_once(';').expect("end of the EventName union");
+        let events: Vec<&str> = quoted_after(union, "| \"").collect();
+        assert!(events.len() >= 8, "expected the EventName members, got {events:?}");
+        for token in &events {
+            assert!(
+                EventKind::from_str(token, false).is_ok(),
+                "pi-extension.ts can pass --event={token}, which the helper rejects"
+            );
+        }
+
+        // `state: "…"` object literals, plus the wait states the extension
+        // returns as bare strings before putting them in a payload.
+        let mut states: Vec<&str> = quoted_after(&text, "state: \"").collect();
+        states.extend(text.match_indices("\"waiting_for_").filter_map(|(idx, _)| {
+            text.get(idx + 1..)?.split_once('"').map(|(literal, _)| literal)
+        }));
+        assert!(states.len() >= 6, "expected the Pi state literals, got {states:?}");
+        for token in &states {
+            assert!(
+                parse_ai_state(token).is_ok(),
+                "pi-extension.ts reports state {token:?}, which the helper rejects"
+            );
+        }
     }
 
     #[test]

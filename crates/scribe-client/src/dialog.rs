@@ -409,13 +409,6 @@ impl PasteConfirmationDialog {
         Self { parked, focused: 0 }
     }
 
-    /// Consume the dialog, returning the parked paste so the caller can resume
-    /// byte-identical delivery on confirm.
-    #[must_use]
-    pub fn into_parked_paste(self) -> ParkedPaste {
-        self.parked
-    }
-
     /// Derive the human-readable reason line from the parked risk,
     /// distinguishing the multiline-only, control-only, and both cases.
     fn reason_line(&self) -> String {
@@ -753,12 +746,6 @@ impl DisallowedSchemeDialog {
     #[must_use]
     pub fn new(uri: String, scheme: String) -> Self {
         Self { pending_uri: uri, scheme, focused: 0 }
-    }
-
-    /// Take the verbatim URI, consuming the dialog state.
-    #[must_use]
-    pub fn into_pending_uri(self) -> String {
-        self.pending_uri
     }
 
     fn spec(&self) -> DialogSpec {

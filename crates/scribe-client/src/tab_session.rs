@@ -6,7 +6,7 @@
 //!
 //! It deliberately holds no window-wide "active tab". Which region owns the
 //! window's focus belongs to the shell (`PaneShell::focused_workspace_id`), and
-//! the session the window is attached to is `Shared::active_session` — keeping a
+//! the session the window is attached to is `Shared::focus` — keeping a
 //! third copy here is what let a selection name a tab in one region and a pane
 //! in another, so every method that needs a region takes it as an argument
 //! instead. The previous shape was one flat `Vec` plus one cursor, written when
@@ -303,13 +303,17 @@ impl TabSessions {
     /// sessions the list no longer names are dropped, genuinely new ones are
     /// appended to their own region in list order, and each region keeps
     /// showing the tab it was showing. Returns the session the window should be
-    /// attached to: `attached` when it survived the list, else the first
-    /// region's shown tab.
+    /// attached to: `attached` when it survived the list, else the tab its own
+    /// region now shows, so the keyboard stays in the region the user was in,
+    /// else the first region's shown tab.
     pub fn reconcile(
         &mut self,
         incoming: Vec<TabEntry>,
         attached: Option<SessionId>,
     ) -> Option<SessionId> {
+        // Read before the list is folded in: afterwards a session the list
+        // dropped is filed nowhere.
+        let attached_region = attached.and_then(|session_id| self.workspace_of(session_id));
         // Regions keep their strip order and lose only the tabs the list
         // dropped; a tab that moved workspace is re-filed by the append pass
         // below, so it is removed here too. A tab the list still names keeps
@@ -362,6 +366,7 @@ impl TabSessions {
                 self.entries().any(|tab| tab.session_id == *id)
                     || self.pane_sessions.contains_key(id)
             })
+            .or_else(|| attached_region.and_then(|region| self.active_session_in(region)))
             .or_else(|| self.regions.first().and_then(WorkspaceTabs::active_session))
     }
 

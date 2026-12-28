@@ -29,3 +29,14 @@ tokio = { version = "1.50", features = [
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
+
+# This crate is its own workspace, so the repository's lint table does not
+# reach it. These are the lints of that table that keep a panic off a phone.
+# The repository's clippy.toml does apply here, tests included.
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"

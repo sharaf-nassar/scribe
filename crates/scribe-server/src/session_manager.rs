@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::WindowSize;
@@ -17,13 +17,11 @@ use tracing::info;
 use vte::Parser as VteParser;
 use vte::ansi::Processor as AnsiProcessor;
 
-use scribe_common::ai_state::{AiProcessState, AiProvider};
+use scribe_common::ai_state::AiProvider;
 use scribe_common::config::ProgramResumeConfig;
 use scribe_common::error::ScribeError;
 use scribe_common::ids::{SessionId, WindowId, WorkspaceId};
-use scribe_common::protocol::{
-    AiLaunchSpec, AiResumeMode, ResumeProgram, SessionContext, ShellTool, TerminalSize,
-};
+use scribe_common::protocol::{AiLaunchSpec, AiResumeMode, ResumeProgram, ShellTool, TerminalSize};
 use scribe_common::screen::{
     CellFlags as ScreenCellFlags, CursorStyle as ScreenCursorStyle, DecPrivateMode, ScreenCell,
     ScreenColor, ScreenSnapshot,
@@ -35,9 +33,15 @@ use scribe_pty::event_listener::{ScribeEventListener, SessionEvent};
 use crate::handoff::{HandoffSession, HandoffState};
 use crate::program_resume::{ProgramResumeState, new_token};
 use crate::pty_guard::PtyGuard;
+use crate::session_meta::{CwdSource, SessionMeta};
 use crate::shell_integration::{self, ShellKind};
 
 /// Maximum number of live PTY sessions across all clients.
+///
+/// The ceiling, not always the effective cap: the server sizes the cap for
+/// fresh creates to what its open-file limit and one handoff can carry (see
+/// [`crate::fd_budget`]) and installs it with
+/// [`SessionManager::with_session_cap`].
 pub const MAX_SESSIONS: usize = 256;
 
 /// Default terminal columns.
@@ -172,7 +176,6 @@ pub struct ManagedSession {
     pub osc_parser: VteParser,
     pub event_rx: mpsc::UnboundedReceiver<SessionEvent>,
     pub workspace_id: WorkspaceId,
-    pub shell_name: String,
     /// Keep the Pty object alive so the child process is not killed by SIGHUP
     /// when Pty's Drop impl runs. The Pty owns the child process handle.
     /// Owns the child process. Moved into `SessionHandle` by the IPC server.
@@ -182,35 +185,10 @@ pub struct ManagedSession {
     /// `None` for sessions restored from a hot-reload handoff — the child stays
     /// alive because it holds the slave fd; we only need the master fd.
     pub pty: Option<PtyGuard>,
-    /// Screen snapshot from a hot-reload handoff. Sent to the first client
-    /// that attaches (then cleared) so the pre-handoff screen content is
-    /// restored instead of a blank terminal.
-    pub handoff_snapshot: Option<ScreenSnapshot>,
-    /// Title from handoff, used to restore tab name. `None` for fresh sessions.
-    pub title: Option<String>,
-    /// Icon/tab title from handoff. `None` for fresh sessions.
-    pub icon_title: Option<String>,
-    /// Provider task label from handoff. `None` when unset for the session.
-    pub task_label: Option<String>,
-    /// Effective PTY launch directory or the CWD restored from handoff.
-    pub cwd: Option<std::path::PathBuf>,
-    pub cwd_reported: bool,
-    /// Remote/tmux context from handoff. `None` for fresh sessions.
-    pub context: Option<SessionContext>,
-    /// AI state from handoff. `None` for fresh sessions.
-    pub ai_state: Option<AiProcessState>,
-    /// Launch-time AI provider hint derived from the session command.
-    pub ai_provider_hint: Option<AiProvider>,
-    pub ai_launch_origin: Option<bool>,
-    /// Launch-only tool identity retained across warm and handoff restore.
-    pub shell_tool: Option<ShellTool>,
-    /// Prompt history from handoff, kept next to `ai_state` so a restored
-    /// session still answers `SessionList` with the bar the client had.
-    /// `None` for fresh sessions.
-    pub prompt_state: Option<scribe_common::protocol::SessionPromptState>,
-    /// Latest known terminal cell size in pixels for PTY winsize replies.
-    pub cell_width: u16,
-    pub cell_height: u16,
+    /// The session's retained metadata, moved whole into the live registry
+    /// entry. A fresh session starts with its launch identity and directory
+    /// only; a handoff-restored one starts with what its predecessor carried.
+    pub meta: SessionMeta,
     /// Stable env-envelope owner carried by handoff. `None` for fresh sessions
     /// and older handoffs; `start_session` then uses its existing window id.
     pub env_window_id: Option<WindowId>,
@@ -230,21 +208,71 @@ pub struct ManagedSession {
     /// image state.
     // @lat: [[terminal-images#Terminal Images#Image State Across Handoff]]
     pub image_state: Option<Box<crate::terminal_image_handoff::SessionImageHandoff>>,
+    /// What the server config gave this session when the manager built it.
+    /// `start_session` seeds the session's shared flags and its reader's OSC 52
+    /// policy from here, so starting a session never opens the config file.
+    pub defaults: SessionDefaults,
+    /// The manager's defaults epoch `defaults` was stamped under. A reload
+    /// advances the manager's; `start_session` compares the two once the
+    /// session is registered, so a reload that landed in between is not lost.
+    pub defaults_epoch: u64,
     /// The pane's Program Resume token and the commands reported with it.
     pub program_resume: ProgramResumeState,
+}
+
+/// The manager's current [`SessionDefaults`] and how many reloads wrote them.
+struct CurrentDefaults {
+    /// Advanced by every [`SessionManager::set_session_defaults`].
+    epoch: u64,
+    defaults: SessionDefaults,
+}
+
+/// What the server config contributes to one session at the moment it is built.
+///
+/// The manager holds the current set, written at startup and by every applied
+/// config reload, and stamps a copy onto each session it creates or restores.
+/// `scrollback_lines` is the depth the session's `Term` was built with, already
+/// clamped, so the cap the reader trims to can never exceed the grid's own.
+// @lat: [[server#Configuration#Session defaults]]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionDefaults {
+    /// History depth of the session's grid, and the limit AI redraw trims to.
+    pub scrollback_lines: usize,
+    /// Whether an AI session's `CSI 3 J` is held back to keep its history.
+    pub preserve_ai_scrollback: bool,
+    /// The OSC 52 policy the session's PTY reader starts on.
+    pub clipboard_policy: scribe_common::config::ClipboardPolicyConfig,
+}
+
+impl SessionDefaults {
+    /// The server config's own defaults at an explicit history depth.
+    #[must_use]
+    pub fn with_scrollback(scrollback_lines: usize) -> Self {
+        Self { scrollback_lines, ..Self::from(&crate::config::ScribeConfig::default()) }
+    }
+}
+
+impl From<&crate::config::ScribeConfig> for SessionDefaults {
+    fn from(cfg: &crate::config::ScribeConfig) -> Self {
+        Self {
+            scrollback_lines: usize::try_from(cfg.scrollback_lines).unwrap_or(usize::MAX),
+            preserve_ai_scrollback: cfg.ai_terminal.preserve_ai_scrollback,
+            clipboard_policy: cfg.clipboard_policy.clone(),
+        }
+    }
 }
 
 /// The per-session values [`SessionManager::restore_from_handoff`] builds
 /// before it can assemble a [`ManagedSession`].
 struct RestoredSessionParts {
     slot: SessionSlot,
+    defaults: SessionDefaults,
     pty_fd: AsyncPtyFd,
     resize_fd: OwnedFd,
     term: Term<ScribeEventListener>,
     ansi_processor: AnsiProcessor,
     osc_parser: VteParser,
     event_rx: mpsc::UnboundedReceiver<SessionEvent>,
-    handoff_snapshot: Option<ScreenSnapshot>,
 }
 
 /// Assemble one handoff-restored session.
@@ -275,30 +303,29 @@ fn restored_managed_session(
         osc_parser: parts.osc_parser,
         event_rx: parts.event_rx,
         workspace_id: handoff_session.workspace_id,
-        shell_name: handoff_session.shell_name.clone(),
         pty: None,
-        handoff_snapshot: parts.handoff_snapshot,
-        title: handoff_session.title.clone(),
-        icon_title: handoff_session.icon_title.clone(),
-        task_label: handoff_session
-            .task_label
-            .clone()
-            .or_else(|| handoff_session.codex_task_label.clone()),
-        cwd: handoff_session.cwd.clone(),
-        cwd_reported: handoff_session.cwd.is_some() && handoff_session.cwd_reported.unwrap_or(true),
-        context: handoff_session.context.clone(),
-        ai_state: handoff_session.ai_state.clone(),
-        ai_provider_hint: handoff_session.ai_provider_hint,
-        ai_launch_origin: handoff_session.ai_launch_origin,
-        shell_tool: handoff_session.shell_tool,
-        prompt_state: handoff_session.prompt_state.clone(),
-        cell_width: handoff_session.cell_width.max(1),
-        cell_height: handoff_session.cell_height.max(1),
+        meta: SessionMeta::from_handoff(handoff_session),
         env_window_id: handoff_session.env_window_id,
         env_envelope_id: handoff_session.env_envelope_id.clone(),
         image_state: handoff_session.image_state.clone().map(Box::new),
+        defaults: parts.defaults,
+        // A fresh manager's epoch: nothing has reloaded since this restore.
+        defaults_epoch: 0,
         program_resume: handoff_session.program_resume.clone(),
     }
+}
+
+/// Duplicate a PTY master for the session's long-lived resize fd.
+///
+/// The copy is close-on-exec, which plain `dup(2)` is not: the server forks a
+/// shell per session plus git/updater helpers, and nothing in those children
+/// closes unrelated descriptors. An inheritable master would hand every later
+/// child a read/write handle on this terminal and keep the PTY open after the
+/// server's own copies close, so the kernel hangup a crashed or detached
+/// session relies on would never arrive. Handoff is unaffected: it passes the
+/// fd over `SCM_RIGHTS`, which does not depend on inheritance.
+fn dup_master_cloexec(master: &OwnedFd) -> rustix::io::Result<OwnedFd> {
+    rustix::io::fcntl_dupfd_cloexec(master, 0)
 }
 
 /// Terminal dimensions implementing the `Dimensions` trait from `alacritty_terminal`.
@@ -389,6 +416,9 @@ struct PreparedSessionLaunch {
     /// onto `ManagedSession` so the clean-close path can locate and delete the
     /// envelope without re-deriving the id.
     env_envelope_id: Option<String>,
+    /// The defaults the launch's `Term` was sized from, and their epoch.
+    defaults: SessionDefaults,
+    defaults_epoch: u64,
     program_resume: ProgramResumeState,
 }
 
@@ -409,13 +439,20 @@ impl PreparedSessionLaunch {
         // it has just been forked and nothing has reaped it, so the PID cannot
         // yet name anything else (spec 017 US7-2).
         let child_identity = crate::child_identity::read_child_identity(child_pid);
-        let master_file = pty.file().try_clone().map_err(|e| ScribeError::PtySpawnFailed {
+        let cloned_master = pty.file().try_clone();
+        // Guard the `Pty` before the first step that can fail. Every `?` below
+        // is a descriptor allocation, which is exactly what fails when the
+        // process is out of fds, and a bare `Pty` dropped on that path would
+        // SIGHUP and then block in `waitpid` on this runtime worker.
+        let pty = PtyGuard::new(pty);
+        let master_file = cloned_master.map_err(|e| ScribeError::PtySpawnFailed {
             reason: format!("failed to clone PTY master fd: {e}"),
         })?;
         let master_fd: OwnedFd = master_file.into();
-        let resize_fd = rustix::io::dup(&master_fd).map_err(|e| ScribeError::PtySpawnFailed {
-            reason: format!("failed to duplicate PTY master fd: {e}"),
-        })?;
+        let resize_fd =
+            dup_master_cloexec(&master_fd).map_err(|e| ScribeError::PtySpawnFailed {
+                reason: format!("failed to duplicate PTY master fd: {e}"),
+            })?;
         let pty_fd = AsyncPtyFd::new(master_fd).map_err(|e| ScribeError::PtySpawnFailed {
             reason: format!("AsyncPtyFd::new failed: {e}"),
         })?;
@@ -436,25 +473,28 @@ impl PreparedSessionLaunch {
             osc_parser,
             event_rx: self.event_rx,
             workspace_id: self.workspace_id,
-            shell_name: self.shell_name,
-            pty: Some(PtyGuard::new(pty)),
-            handoff_snapshot: None,
-            title: None,
-            icon_title: None,
-            task_label: None,
-            cwd: self.pty_options.working_directory.filter(|path| path.is_absolute()),
-            cwd_reported: false,
-            context: None,
-            ai_state: None,
-            ai_provider_hint: self.ai_provider_hint,
-            ai_launch_origin: self.ai_launch_origin,
-            shell_tool: self.shell_tool,
-            prompt_state: None,
-            cell_width: self.geometry.cell_width,
-            cell_height: self.geometry.cell_height,
+            pty: Some(pty),
+            meta: SessionMeta {
+                shell_name: self.shell_name,
+                title: None,
+                icon_title: None,
+                task_label: None,
+                cwd: self.pty_options.working_directory.filter(|path| path.is_absolute()),
+                cwd_source: CwdSource::Unconfirmed,
+                context: None,
+                ai_state: None,
+                ai_provider_hint: self.ai_provider_hint,
+                ai_launch_origin: self.ai_launch_origin,
+                shell_tool: self.shell_tool,
+                prompt_state: None,
+                cell_width: self.geometry.cell_width,
+                cell_height: self.geometry.cell_height,
+            },
             env_window_id: None,
             env_envelope_id: self.env_envelope_id,
             image_state: None,
+            defaults: self.defaults,
+            defaults_epoch: self.defaults_epoch,
             program_resume: self.program_resume,
         })
     }
@@ -472,10 +512,25 @@ pub struct SessionManager {
     /// because a permit is taken with a single non-blocking `try_acquire`, a
     /// burst of concurrent creates admits exactly the number of free slots.
     slots: Arc<tokio::sync::Semaphore>,
-    /// Scrollback lines used when creating new sessions.
-    scrollback_lines: AtomicUsize,
+    /// How many permits `slots` was created with.
+    slot_total: usize,
+    /// The most live sessions a fresh create may bring the server to; at most
+    /// `slot_total`. Lower when the process's open-file limit cannot back the
+    /// full budget (see [`crate::fd_budget`]). Restored sessions are admitted
+    /// against `slot_total` alone, since they already exist.
+    create_cap: usize,
+    /// Serialises the `create_cap` check with the permit take, so a burst of
+    /// creates under a lowered cap still admits exactly the free slots.
+    admission: std::sync::Mutex<()>,
+    /// What the server config currently gives a new session.
+    session_defaults: std::sync::RwLock<CurrentDefaults>,
     /// Whether shell integration env injection is enabled.
     shell_integration_enabled: std::sync::atomic::AtomicBool,
+    /// `terminal.program_resume` as the applied config has it.
+    program_resume: std::sync::RwLock<ProgramResumeConfig>,
+    /// Where [`stage_resume_args`] puts its one-use files. Beside the server's
+    /// socket, which macOS has too, where `XDG_RUNTIME_DIR` is not set.
+    resume_args_dir: std::path::PathBuf,
 }
 
 impl Default for SessionManager {
@@ -485,15 +540,46 @@ impl Default for SessionManager {
 }
 
 impl SessionManager {
-    /// Create a new `SessionManager` with a specific scrollback line count.
+    /// Create a new `SessionManager` with a specific scrollback line count and
+    /// the server config's defaults for everything else a session starts from.
     #[must_use]
     pub fn with_scrollback(scrollback_lines: usize) -> Self {
+        Self::with_session_defaults(SessionDefaults::with_scrollback(scrollback_lines))
+    }
+
+    /// Create a new `SessionManager` whose sessions start from `defaults`.
+    #[must_use]
+    pub fn with_session_defaults(defaults: SessionDefaults) -> Self {
         Self {
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_SESSIONS)),
-            scrollback_lines: AtomicUsize::new(scrollback_lines),
+            slot_total: MAX_SESSIONS,
+            create_cap: MAX_SESSIONS,
+            admission: std::sync::Mutex::new(()),
+            session_defaults: std::sync::RwLock::new(CurrentDefaults { epoch: 0, defaults }),
             shell_integration_enabled: std::sync::atomic::AtomicBool::new(true),
+            program_resume: std::sync::RwLock::new(ProgramResumeConfig::default()),
+            resume_args_dir: server_socket_path().with_file_name("resume-args"),
         }
+    }
+
+    /// Limit fresh creates to `cap` live sessions, clamped to between one and
+    /// the manager's slot budget.
+    ///
+    /// Only creates are held to it. Sessions restored from a handoff stay
+    /// whatever the cap, because refusing a session that is already running
+    /// would end it; they still count as live, so no create is admitted until
+    /// the total is back under the cap.
+    #[must_use]
+    pub fn with_session_cap(mut self, cap: usize) -> Self {
+        self.create_cap = cap.clamp(1, self.slot_total.max(1));
+        self
+    }
+
+    /// The most live sessions a fresh create may bring the server to.
+    #[must_use]
+    pub fn session_cap(&self) -> usize {
+        self.create_cap
     }
 
     /// Enable or disable shell integration env injection for new sessions.
@@ -501,9 +587,67 @@ impl SessionManager {
         self.shell_integration_enabled.store(enabled, Ordering::Relaxed);
     }
 
-    /// Update the scrollback line count used for new sessions and live sessions.
-    pub fn set_scrollback_lines(&self, lines: usize) {
-        self.scrollback_lines.store(lines, Ordering::Relaxed);
+    /// Whether the next created session gets shell integration injected.
+    #[must_use]
+    pub fn shell_integration_enabled(&self) -> bool {
+        self.shell_integration_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Replace the Program Resume policy new sessions are spawned under.
+    /// Written at startup and by every applied config reload, like the
+    /// shell-integration switch, so a spawn never reads the file for it.
+    pub fn set_program_resume_policy(&self, policy: ProgramResumeConfig) {
+        *self.program_resume.write().unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// Give the resume commands an earlier server left unread the rest of their
+    /// grace: the timers that would have removed them ended with it.
+    pub fn expire_leftover_resume_args(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.resume_args_dir) else { return };
+        for entry in entries.flatten() {
+            let written = entry.metadata().and_then(|meta| meta.modified());
+            let age = written.ok().and_then(|written| written.elapsed().ok()).unwrap_or_default();
+            remove_file_after(entry.path(), RESUME_ARGS_GRACE.saturating_sub(age));
+        }
+    }
+
+    /// The Program Resume policy for one spawn: the applied config's, and off
+    /// for a server running as root unless the user opted in, because its
+    /// resumed commands would run with root's rights. A config that could not
+    /// be applied at startup has it off already
+    /// ([`crate::config::ScribeConfig::fail_closed`]).
+    #[must_use]
+    pub fn program_resume_policy(&self) -> ProgramResumeConfig {
+        let policy =
+            self.program_resume.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        ProgramResumeConfig {
+            enabled: policy.enabled_for_user(rustix::process::geteuid().is_root()),
+            ..policy
+        }
+    }
+
+    /// Replace what the next created session starts from. Sessions that
+    /// already exist are updated by the reload fan-out, not from here.
+    pub fn set_session_defaults(&self, defaults: SessionDefaults) {
+        let mut current =
+            self.session_defaults.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        current.epoch = current.epoch.wrapping_add(1);
+        current.defaults = defaults;
+    }
+
+    /// [`Self::session_defaults`] with the epoch they were written under, read
+    /// together so the pair names one reload.
+    #[must_use]
+    pub fn session_defaults_at_epoch(&self) -> (u64, SessionDefaults) {
+        let current =
+            self.session_defaults.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (current.epoch, current.defaults.clone())
+    }
+
+    /// What the next created session starts from.
+    #[must_use]
+    pub fn session_defaults(&self) -> SessionDefaults {
+        self.session_defaults_at_epoch().1
     }
 
     /// Create a new PTY session in the given workspace.
@@ -515,6 +659,7 @@ impl SessionManager {
     pub async fn create_session(
         &self,
         request: SessionLaunchRequest,
+        config: &crate::config::CurrentConfig,
     ) -> Result<SessionId, ScribeError> {
         let request = request.normalize();
         // Reserved first and held across every fallible step below: an error
@@ -535,7 +680,7 @@ impl SessionManager {
         // for the shell integration script to source. Fail-safe per FR-016:
         // any error here returns `None` so the session still spawns with rc
         // defaults instead of being blocked by the keystore.
-        let integration_enabled = self.shell_integration_enabled.load(Ordering::Relaxed);
+        let integration_enabled = self.shell_integration_enabled();
         let restore_env_file = match request.env_envelope_id.as_deref() {
             Some(envelope_id) if env_persistence => {
                 prepare_restore_env_file(request.window_id, session_id, envelope_id, shell.kind)
@@ -549,10 +694,11 @@ impl SessionManager {
             request,
             &shell,
             EnvLaunchContext {
+                config,
                 restore_file: restore_env_file.as_deref(),
                 persistence_enabled: env_persistence,
                 integration_enabled,
-                resume_policy: &program_resume_policy(),
+                resume_policy: &self.program_resume_policy(),
             },
         );
         let pty = launch.spawn_pty()?;
@@ -561,20 +707,30 @@ impl SessionManager {
         Ok(session_id)
     }
 
-    /// Claim one of the [`MAX_SESSIONS`] slots, or refuse immediately.
+    /// Claim one of the session slots, or refuse immediately.
     ///
     /// `try_acquire_owned` makes the test and the take a single atomic step,
     /// which is the whole point: N concurrent creates admit exactly the number
     /// of free slots and every loser gets [`ScribeError::SessionLimitReached`]
     /// straight away instead of parking until some unrelated session closes.
+    ///
+    /// The cap for creates can sit below the slot budget, so the live count is
+    /// checked first, under `admission`: creates are serialised against each
+    /// other for that one comparison, and a close racing it only frees a slot.
     fn reserve_session_slot(&self) -> Result<SessionSlot, ScribeError> {
+        let refuse = || {
+            tracing::warn!(max = self.create_cap, "session limit reached, refusing create");
+            ScribeError::SessionLimitReached { limit: self.create_cap }
+        };
+        let _admission = self.admission.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let live = self.slot_total.saturating_sub(self.slots.available_permits());
+        if live >= self.create_cap {
+            return Err(refuse());
+        }
         Arc::clone(&self.slots)
             .try_acquire_owned()
             .map(|permit| SessionSlot { _permit: permit })
-            .map_err(|_| {
-                tracing::warn!(max = MAX_SESSIONS, "session limit reached, refusing create");
-                ScribeError::SessionLimitReached { limit: MAX_SESSIONS }
-            })
+            .map_err(|_| refuse())
     }
 
     fn prepare_session_launch(
@@ -584,14 +740,15 @@ impl SessionManager {
         shell: &ResolvedShell,
         env: EnvLaunchContext<'_>,
     ) -> PreparedSessionLaunch {
-        let program_resume = new_program_resume(session_id, &request, shell, env.resume_policy);
+        let (program_resume, resume_args_file) =
+            new_program_resume(session_id, &request, shell, env, &self.resume_args_dir);
         let resume = program_resume.current();
         let resume_args = resume.and_then(|launched| resume_exec_args(shell.kind, launched));
         let resume_cwd = resume.and_then(|launched| launched.cwd.clone());
         let ai_launch_origin =
             Some(request.ai_launch.is_some() || request.shell_tool == Some(ShellTool::Pi));
         let shell_binary = shell.binary.as_str();
-        let scrollback_lines = self.scrollback_lines.load(Ordering::Relaxed);
+        let (defaults_epoch, defaults) = self.session_defaults_at_epoch();
         let ai_provider_hint = request
             .ai_launch
             .as_ref()
@@ -602,7 +759,7 @@ impl SessionManager {
             });
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let event_listener = ScribeEventListener::new(session_id, event_tx);
-        let term_config = build_term_config(scrollback_lines);
+        let term_config = build_term_config(defaults.scrollback_lines);
         let geometry = session_geometry(request.size);
         let term = Term::new(term_config, &geometry.dimensions, event_listener);
         let shell_name = Path::new(shell_binary)
@@ -611,7 +768,10 @@ impl SessionManager {
             .unwrap_or("shell")
             .to_owned();
         let integration_enabled = env.integration_enabled;
-        let integration_script = session_integration_script(shell.kind, integration_enabled);
+        // As in `build_launch_shell`: PowerShell's `-File` attachment would
+        // swallow the `-Command` a resume adds.
+        let integration_script = session_integration_script(shell.kind, integration_enabled)
+            .filter(|_| resume_args.is_none() || shell.kind != ShellKind::PowerShell);
         let exec_command =
             launch_exec_command(shell.kind, request.ai_launch.as_ref(), request.shell_tool);
         let pty_shell = build_launch_shell(
@@ -637,6 +797,7 @@ impl SessionManager {
             env,
             kitty_window_id,
             resume_token: program_resume.token(),
+            resume_args_file: resume_args_file.as_deref(),
         });
 
         PreparedSessionLaunch {
@@ -651,6 +812,8 @@ impl SessionManager {
             pty_options,
             geometry,
             env_envelope_id: request.env_envelope_id,
+            defaults,
+            defaults_epoch,
             program_resume,
         }
     }
@@ -685,12 +848,62 @@ impl SessionManager {
     /// corrupt or hostile sender: the excess is refused rather than admitted,
     /// which also keeps a handoff peer from allocating up to `MAX_FDS`
     /// terminals' worth of state in this process.
+    ///
+    /// Restore is best-effort per session. It runs after the ACK that tells
+    /// the predecessor to exit, so failing as a whole would lose every
+    /// session; a session whose fd cannot be duplicated or registered is
+    /// logged, its child hung up, and skipped, and the rest are kept. Callers
+    /// read the surviving set back through [`Self::pending_session_ids`].
     pub fn restore_from_handoff(
         state: &HandoffState,
         fds: Vec<OwnedFd>,
         scrollback: usize,
-    ) -> Result<Self, ScribeError> {
-        Self::restore_within_cap(state, fds, scrollback, MAX_SESSIONS)
+    ) -> Self {
+        Self::restore_with_defaults(state, fds, SessionDefaults::with_scrollback(scrollback))
+    }
+
+    /// [`Self::restore_from_handoff`] with everything a restored session
+    /// starts from, not only its history depth. Every restored session is
+    /// stamped with `defaults`, and the manager keeps them for later creates.
+    pub fn restore_with_defaults(
+        state: &HandoffState,
+        fds: Vec<OwnedFd>,
+        defaults: SessionDefaults,
+    ) -> Self {
+        Self::restore_within_cap(state, fds, defaults, MAX_SESSIONS)
+    }
+
+    /// [`Self::restore_from_handoff`] for a starting server.
+    ///
+    /// Every restored session starts from the config this process loaded, at
+    /// the history depth [`crate::config::CurrentConfig::restore_scrollback_lines`]
+    /// names, which is deeper than the applied one only on the startup
+    /// fallback. Later creates start from the applied config itself, shell
+    /// integration included.
+    pub fn restore_at_startup(
+        state: &HandoffState,
+        fds: Vec<OwnedFd>,
+        config: &crate::config::CurrentConfig,
+    ) -> Self {
+        let cfg = config.get();
+        let defaults = SessionDefaults::from(&*cfg);
+        let restored = SessionDefaults {
+            scrollback_lines: usize::try_from(config.restore_scrollback_lines())
+                .unwrap_or(usize::MAX),
+            ..defaults.clone()
+        };
+        let mut manager = Self::restore_with_defaults(state, fds, restored);
+        // Written in place rather than through `set_session_defaults`: this is
+        // not a reload. The restored sessions keep the depth they were stamped
+        // with, so the epoch they were stamped under has to stand.
+        manager
+            .session_defaults
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .defaults = defaults;
+        manager.set_shell_integration_enabled(cfg.shell_integration_enabled);
+        manager.set_program_resume_policy(cfg.program_resume.clone());
+        manager
     }
 
     /// [`Self::restore_from_handoff`] against an explicit slot budget. Split
@@ -699,9 +912,10 @@ impl SessionManager {
     fn restore_within_cap(
         state: &HandoffState,
         fds: Vec<OwnedFd>,
-        scrollback: usize,
+        defaults: SessionDefaults,
         cap: usize,
-    ) -> Result<Self, ScribeError> {
+    ) -> Self {
+        let scrollback = defaults.scrollback_lines;
         // shell_integration_enabled defaults to true; callers may override via
         // set_shell_integration_enabled after construction.
         let mut sessions_map = HashMap::new();
@@ -734,22 +948,27 @@ impl SessionManager {
             let dimensions = TermDimensions { cols: usize::from(cols), lines: usize::from(rows) };
             let mut term = Term::new(term_config, &dimensions, event_listener);
 
-            let handoff_snapshot = apply_handoff_content(handoff_session, &mut term, scrollback);
+            apply_handoff_content(handoff_session, &mut term, scrollback);
 
-            // Wrap the received fd for async I/O.
-            let resize_fd =
-                rustix::io::dup(&owned_fd).map_err(|e| ScribeError::PtySpawnFailed {
-                    reason: format!(
-                        "failed to duplicate restored PTY master fd for {}: {e}",
-                        handoff_session.session_id
-                    ),
-                })?;
-            let pty_fd = AsyncPtyFd::new(owned_fd).map_err(|e| ScribeError::PtySpawnFailed {
-                reason: format!(
-                    "AsyncPtyFd::new failed during restore for {}: {e}",
-                    handoff_session.session_id
-                ),
-            })?;
+            // Wrap the received fd for async I/O. The predecessor has already
+            // exited on our ACK, so a descriptor that cannot be wrapped costs
+            // this one session, never the whole restore.
+            let session_id = handoff_session.session_id;
+            let (pty_fd, resize_fd) = match wrap_restored_master(session_id, owned_fd) {
+                Ok(wrapped) => wrapped,
+                Err(error) => {
+                    tracing::error!(%session_id, %error, "dropping unrestorable handoff session");
+                    // Its master is closed now, but copies inherited by other
+                    // processes can keep the PTY open, so the hangup is
+                    // explicit instead of left to the kernel.
+                    crate::child_identity::hang_up_inherited_child(
+                        session_id,
+                        handoff_session.child_pid,
+                        handoff_session.child_identity,
+                    );
+                    continue;
+                }
+            };
 
             // Create parsers.
             let ansi_processor = AnsiProcessor::new();
@@ -769,42 +988,79 @@ impl SessionManager {
                 handoff_session,
                 RestoredSessionParts {
                     slot,
+                    defaults: defaults.clone(),
                     pty_fd,
                     resize_fd,
                     term,
                     ansi_processor,
                     osc_parser,
                     event_rx,
-                    handoff_snapshot,
                 },
             );
 
             sessions_map.insert(handoff_session.session_id, managed);
         }
 
-        Ok(Self {
+        let restored = sessions_map.len();
+        if restored < state.sessions.len() {
+            tracing::error!(
+                restored,
+                offered = state.sessions.len(),
+                "handoff restore was partial; the missing sessions were not carried over"
+            );
+        }
+
+        Self {
             sessions: Arc::new(tokio::sync::RwLock::new(sessions_map)),
             slots,
-            scrollback_lines: AtomicUsize::new(scrollback),
+            slot_total: cap,
+            create_cap: cap,
+            admission: std::sync::Mutex::new(()),
+            session_defaults: std::sync::RwLock::new(CurrentDefaults { epoch: 0, defaults }),
             shell_integration_enabled: std::sync::atomic::AtomicBool::new(true),
-        })
+            program_resume: std::sync::RwLock::new(ProgramResumeConfig::default()),
+            resume_args_dir: server_socket_path().with_file_name("resume-args"),
+        }
     }
+}
+
+/// Wrap one received PTY master for a restored session: the reader's async fd
+/// plus the close-on-exec duplicate kept for resizes.
+fn wrap_restored_master(
+    session_id: SessionId,
+    owned_fd: OwnedFd,
+) -> Result<(AsyncPtyFd, OwnedFd), ScribeError> {
+    let resize_fd = dup_master_cloexec(&owned_fd).map_err(|e| ScribeError::PtySpawnFailed {
+        reason: format!("failed to duplicate restored PTY master fd for {session_id}: {e}"),
+    })?;
+    let pty_fd = AsyncPtyFd::new(owned_fd).map_err(|e| ScribeError::PtySpawnFailed {
+        reason: format!("AsyncPtyFd::new failed during restore for {session_id}: {e}"),
+    })?;
+    Ok((pty_fd, resize_fd))
 }
 
 /// Populate a freshly-restored `Term` with the pre-handoff content.
 ///
-/// - v5 path: decompress the `SessionReplay` and feed it through
-///   `AnsiProcessor` into `term`, then normalize history for a replay produced
-///   by a pre-RIS server. Returns `None` because the Term now owns the content.
-/// - v4 fallback (or if v5 decompression fails): return the legacy
-///   `ScreenSnapshot` so the first attach can deliver it.
+/// Decompress the `SessionReplay` and feed it through `AnsiProcessor` into
+/// `term`, then normalize history for a replay produced by a pre-RIS server.
+/// The Term owns the content from then on, so every later attach replays it.
+///
+/// A payload with no replay, or one that fails to decompress, leaves the Term
+/// blank: the session and its shell survive, only the pre-handoff screen is
+/// lost. There is no other source to fall back to. The legacy
+/// [`crate::handoff::HandoffSession::snapshot`] field is never read, because
+/// no sender of an accepted handoff version populates it.
 fn apply_handoff_content(
     handoff_session: &crate::handoff::HandoffSession,
     term: &mut Term<ScribeEventListener>,
     scrollback: usize,
-) -> Option<ScreenSnapshot> {
+) {
     let Some(replay) = handoff_session.session_replay.as_ref() else {
-        return handoff_session.snapshot.clone();
+        tracing::warn!(
+            session_id = %handoff_session.session_id,
+            "handoff carried no replay for this session; restoring it blank"
+        );
+        return;
     };
 
     let bytes = match scribe_common::screen_replay::decompress_session_replay(replay) {
@@ -812,9 +1068,9 @@ fn apply_handoff_content(
         Err(e) => {
             tracing::warn!(
                 session_id = %handoff_session.session_id,
-                "v5 replay decompress failed, falling back to legacy snapshot: {e}"
+                "handoff replay decompress failed; restoring the session blank: {e}"
             );
-            return handoff_session.snapshot.clone();
+            return;
         }
     };
 
@@ -827,8 +1083,6 @@ fn apply_handoff_content(
     let grid = term.grid_mut();
     grid.update_history(kept);
     grid.update_history(scrollback);
-
-    None
 }
 
 fn session_geometry(size: Option<TerminalSize>) -> SessionGeometry {
@@ -853,8 +1107,9 @@ struct EnvLaunchContext<'a> {
     restore_file: Option<&'a std::path::Path>,
     persistence_enabled: bool,
     integration_enabled: bool,
-    /// `terminal.program_resume`, read once for the spawn.
+    /// Both the applied policy and the file must still allow this command.
     resume_policy: &'a ProgramResumeConfig,
+    config: &'a crate::config::CurrentConfig,
 }
 
 /// Inputs to [`build_pty_options`]. Grouped into a struct so the call site
@@ -868,6 +1123,7 @@ struct PtyOptionsBuild<'a> {
     env: EnvLaunchContext<'a>,
     kitty_window_id: bool,
     resume_token: Option<&'a str>,
+    resume_args_file: Option<&'a Path>,
 }
 
 fn build_pty_options(opts: PtyOptionsBuild<'_>) -> PtyOptions {
@@ -879,6 +1135,7 @@ fn build_pty_options(opts: PtyOptionsBuild<'_>) -> PtyOptions {
         env: EnvLaunchContext { restore_file, persistence_enabled, integration_enabled, .. },
         kitty_window_id,
         resume_token,
+        resume_args_file,
     } = opts;
     let mut env = HashMap::from([
         ("TERM".to_owned(), "xterm-256color".to_owned()),
@@ -952,6 +1209,9 @@ fn build_pty_options(opts: PtyOptionsBuild<'_>) -> PtyOptions {
     // preamble. Shell kinds with no consumer are filtered before staging.
     if let Some(path) = restore_file {
         env.insert("SCRIBE_RESTORE_ENV_DELTA_FILE".to_owned(), path.to_string_lossy().into_owned());
+    }
+    if let Some(path) = resume_args_file {
+        env.insert("SCRIBE_RESUME_ARGS_FILE".to_owned(), path.to_string_lossy().into_owned());
     }
 
     PtyOptions {
@@ -1198,9 +1458,10 @@ fn launch_exec_command(
 /// shell exits with the provider status instead of leaving a stray prompt.
 fn tool_exec_args(kind: ShellKind, exec: &str) -> Vec<String> {
     match kind {
-        // Nushell rejects the grouped short form and takes no integration
-        // under any `-c` variant (its vendor autoload is REPL-only).
-        ShellKind::Nushell => vec![String::from("-i"), String::from("-c"), exec.to_owned()],
+        // `nu -c` reads no startup file and no integration, whatever it is
+        // combined with; `-e` runs its text after the same ones a plain tab
+        // reads, the restored environment included.
+        ShellKind::Nushell => vec![String::from("-e"), exec.to_owned()],
         // Zsh and fish schedule their restore-delta apply for the first
         // `precmd` so it lands after the user's rc; such a tab runs its
         // provider before any prompt, so that consumer never runs and both the
@@ -1211,7 +1472,7 @@ fn tool_exec_args(kind: ShellKind, exec: &str) -> Vec<String> {
         ShellKind::Zsh => vec![
             String::from("-ic"),
             format!(
-                "[ -n \"${{SCRIBE_RESTORE_ENV_DELTA_FILE:-}}\" ] && [ -f \"$SCRIBE_RESTORE_ENV_DELTA_FILE\" ] && . \"$SCRIBE_RESTORE_ENV_DELTA_FILE\" && command rm -f \"$SCRIBE_RESTORE_ENV_DELTA_FILE\"; unset SCRIBE_RESTORE_ENV_DELTA_FILE; {exec}"
+                "[ -n \"${{SCRIBE_RESTORE_ENV_DELTA_FILE:-}}\" ] && [ -f \"$SCRIBE_RESTORE_ENV_DELTA_FILE\" ] && . \"$SCRIBE_RESTORE_ENV_DELTA_FILE\" && \\command rm -f \"$SCRIBE_RESTORE_ENV_DELTA_FILE\"; unset SCRIBE_RESTORE_ENV_DELTA_FILE; {exec}"
             ),
         ],
         ShellKind::Fish => vec![
@@ -1222,10 +1483,15 @@ fn tool_exec_args(kind: ShellKind, exec: &str) -> Vec<String> {
         ],
         // PowerShell has neither `-i` nor `exec`. `-Command` is the tool's
         // only job and pwsh exits when it returns, so the tab still ends with
-        // the CLI without an exec to replace the process.
-        ShellKind::PowerShell => {
-            vec![String::from("-NoLogo"), String::from("-Command"), exec.to_owned()]
-        }
+        // the CLI without an exec to replace the process. The integration
+        // script cannot ride beside it, so this applies the delta in its place.
+        ShellKind::PowerShell => vec![
+            String::from("-NoLogo"),
+            String::from("-Command"),
+            format!(
+                "if ($env:SCRIBE_RESTORE_ENV_DELTA_FILE) {{ try {{ . $env:SCRIBE_RESTORE_ENV_DELTA_FILE }} catch {{ }}; try {{ [IO.File]::Delete($env:SCRIBE_RESTORE_ENV_DELTA_FILE) }} catch {{ }}; $env:SCRIBE_RESTORE_ENV_DELTA_FILE = $null }}; {exec}"
+            ),
+        ],
         // An unknown shell is most likely POSIX-family; `-ic` is the portable
         // guess and is what `sh` itself accepts.
         ShellKind::Bash | ShellKind::Unknown => vec![String::from("-ic"), exec.to_owned()],
@@ -1233,13 +1499,16 @@ fn tool_exec_args(kind: ShellKind, exec: &str) -> Vec<String> {
 }
 
 /// What a spawn does about Program Resume: whether the pane gets a token, and
-/// whether the command a cold-restart replay asked for is run.
+/// whether the command a cold-restart replay asked for is run. The path is the
+/// staged argv of that command, for a shell that reads it from a file.
 fn new_program_resume(
     session_id: SessionId,
     request: &SessionLaunchRequest,
     shell: &ResolvedShell,
-    policy: &ProgramResumeConfig,
-) -> ProgramResumeState {
+    env: EnvLaunchContext<'_>,
+    args_dir: &Path,
+) -> (ProgramResumeState, Option<std::path::PathBuf>) {
+    let policy = env.resume_policy;
     // Whether the user's own shell can be handed a command as data. A pane
     // running a custom command is still resumed through that shell.
     let resume_shell = match request.command {
@@ -1247,21 +1516,52 @@ fn new_program_resume(
         None => shell.kind,
     };
     let supported = policy.enabled && resume_exec(resume_shell).is_some();
+    let mut args_file = None;
     let launched = request.resume_program.as_deref().cloned().filter(|program| {
-        let runnable = supported
+        let mut runnable = supported
             && policy.trusts(&program.argv)
-            && program.cwd.as_deref().is_none_or(Path::is_dir);
+            && program.cwd.as_deref().is_none_or(Path::is_dir)
+            && env.config.file_allows_resume(&program.argv);
+        if runnable && reads_resume_args_file(resume_shell) {
+            args_file = stage_resume_args(args_dir, session_id, &program.argv);
+            runnable = args_file.is_some();
+        }
         if !runnable {
             info!(%session_id, "resume command not run; starting a plain shell");
         }
         runnable
     });
-    ProgramResumeState::new(supported.then(new_token), launched)
+    (ProgramResumeState::new(supported.then(new_token), launched), args_file)
+}
+
+/// Whether a shell takes no arguments behind its command text, and so reads
+/// the resume command from the file `SCRIBE_RESUME_ARGS_FILE` names.
+fn reads_resume_args_file(kind: ShellKind) -> bool {
+    matches!(kind, ShellKind::Nushell | ShellKind::PowerShell)
+}
+
+/// How long an unread resume command is kept. A startup file may wait for an
+/// answer before the shell gets to it, and one that is gone ends the tab.
+const RESUME_ARGS_GRACE: std::time::Duration = std::time::Duration::from_hours(24);
+
+/// Write a resume command as JSON to a private file its shell reads once and
+/// removes. `None` when that fails, and the command is then not run.
+fn stage_resume_args(
+    dir: &Path,
+    session_id: SessionId,
+    argv: &[String],
+) -> Option<std::path::PathBuf> {
+    let file_name = format!("{}.json", session_id.to_full_string());
+    serde_json::to_string(argv)
+        .map_err(std::io::Error::from)
+        .and_then(|body| stage_private_file(dir, &file_name, &body, RESUME_ARGS_GRACE))
+        .inspect_err(|error| tracing::warn!(%session_id, %error, "write resume args file failed"))
+        .ok()
 }
 
 /// The fixed command text that runs a resume command handed to the shell as
-/// positional data, and the `$0` that has to precede that data, or `None` for
-/// a shell that cannot take a command as data.
+/// data, and the `$0` that has to precede that data where it is positional, or
+/// `None` for a shell that cannot take a command as data.
 ///
 /// The text never contains any part of the command: an argument such as
 /// `$(reboot)` stays text. Each form runs the program found on `PATH`, not a
@@ -1272,20 +1572,48 @@ fn resume_exec(kind: ShellKind) -> Option<(&'static str, Option<&'static str>)> 
         // zsh's `exec` would run a function or builtin; `command` does not.
         ShellKind::Zsh => Some(("\\command \"$@\"; \\exit $?", Some("scribe-resume"))),
         ShellKind::Fish => Some(("command $argv; exit $status", None)),
-        // shortcut: Nushell and PowerShell take no arguments behind `-c`, and
-        // an unrecognised shell's syntax is a guess that would close the tab
-        // if wrong; resume through a first-prompt hook in the integration
-        // scripts if these are wanted.
-        ShellKind::Nushell | ShellKind::PowerShell | ShellKind::Unknown => None,
+        // `^cat` and `^rm` because users alias `open` and `rm`.
+        ShellKind::Nushell => Some((
+            "let argv = (^cat $env.SCRIBE_RESUME_ARGS_FILE | from json); \
+             ^rm -f $env.SCRIBE_RESUME_ARGS_FILE; hide-env SCRIBE_RESUME_ARGS_FILE; \
+             run-external ...$argv",
+            None,
+        )),
+        // `&` would expand `*` and `~` in an argument, so the process is
+        // started directly. .NET would search the current directory for a bare
+        // name, so PowerShell resolves it; unlike `Get-Command` this lookup
+        // takes no wildcards. `ConvertFrom-Json` would turn dates into objects.
+        ShellKind::PowerShell => Some((
+            "$ErrorActionPreference = 'Stop'; \
+             $argv = [Text.Json.JsonSerializer]::Deserialize(\
+             [IO.File]::ReadAllText($env:SCRIBE_RESUME_ARGS_FILE), [string[]]); \
+             [IO.File]::Delete($env:SCRIBE_RESUME_ARGS_FILE); \
+             $env:SCRIBE_RESUME_ARGS_FILE = $null; \
+             $program = $ExecutionContext.InvokeCommand.GetCommand($argv[0], 'Application'); \
+             if (!$program) { throw \"$($argv[0]): command not found\" }; \
+             $start = [Diagnostics.ProcessStartInfo]::new($program.Path); \
+             $start.UseShellExecute = $false; \
+             for ($i = 1; $i -lt $argv.Count; $i++) { $start.ArgumentList.Add($argv[$i]) }; \
+             $process = [Diagnostics.Process]::Start($start); \
+             $process.WaitForExit(); exit $process.ExitCode",
+            None,
+        )),
+        // Its syntax would be a guess, and a wrong one would close the tab.
+        ShellKind::Unknown => None,
     }
 }
 
 /// Trailing argv that runs `program` after shell startup.
 fn resume_exec_args(kind: ShellKind, program: &ResumeProgram) -> Option<Vec<String>> {
     let (exec, name) = resume_exec(kind)?;
-    let mut args = tool_exec_args(kind, exec);
-    args.extend(name.map(str::to_owned));
-    args.extend(program.argv.iter().cloned());
+    let mut args = match kind {
+        ShellKind::Nushell => tool_exec_args(kind, &shell_command_with_exit(kind, exec)),
+        _ => tool_exec_args(kind, exec),
+    };
+    if !reads_resume_args_file(kind) {
+        args.extend(name.map(str::to_owned));
+        args.extend(program.argv.iter().cloned());
+    }
     Some(args)
 }
 
@@ -1293,11 +1621,17 @@ fn resume_exec_args(kind: ShellKind, program: &ResumeProgram) -> Option<Vec<Stri
 ///
 /// Pi must occupy command position so shell functions and aliases loaded by
 /// startup files resolve before the external binary. PowerShell exits when its
-/// `-Command` returns, so it needs no explicit exit form.
+/// `-Command` returns, so it needs no explicit exit form. Nushell raises a
+/// failing status as an error, and any error behind `-e` would leave a prompt,
+/// so `catch` ends the tab with that status.
 fn shell_command_with_exit(kind: ShellKind, command: &str) -> String {
     match kind {
         ShellKind::Fish => format!("{command}; exit $status"),
-        ShellKind::Nushell => format!("{command}; exit $env.LAST_EXIT_CODE"),
+        ShellKind::Nushell => format!(
+            "try {{ {command} }} catch {{|error| \
+             if $error.exit_code? == null {{ print --stderr $error.rendered }}; \
+             exit ($error.exit_code? | default 1) }}; exit 0"
+        ),
         ShellKind::PowerShell => command.to_owned(),
         ShellKind::Bash | ShellKind::Zsh | ShellKind::Unknown => format!("{command}; exit $?"),
     }
@@ -1552,7 +1886,7 @@ mod tests_session_cap {
     use scribe_common::error::ScribeError;
     use scribe_common::ids::{SessionId, WorkspaceId};
 
-    use super::{MAX_SESSIONS, SessionManager, SessionSlot};
+    use super::{MAX_SESSIONS, SessionDefaults, SessionManager, SessionSlot};
 
     /// Build a handoff payload of `count` sessions, each backed by a real PTY
     /// pair. The slave fds are returned so the caller keeps them open for the
@@ -1565,33 +1899,8 @@ mod tests_session_cap {
         for _ in 0..count {
             let pty = nix::pty::openpty(None, None).expect("openpty");
             sessions.push(HandoffSession {
-                session_id: SessionId::new(),
-                workspace_id: WorkspaceId::new(),
-                child_pid: std::process::id(),
-                child_identity: None,
-                cols: 80,
-                rows: 24,
-                cell_width: 1,
-                cell_height: 1,
-                snapshot: None,
-                session_replay: None,
-                title: None,
-                icon_title: None,
                 shell_name: String::from("zsh"),
-                task_label: None,
-                codex_task_label: None,
-                cwd: None,
-                cwd_reported: None,
-                context: None,
-                ai_state: None,
-                ai_provider_hint: None,
-                ai_launch_origin: None,
-                shell_tool: None,
-                prompt_state: None,
-                env_window_id: None,
-                env_envelope_id: None,
-                image_state: None,
-                program_resume: crate::program_resume::ProgramResumeState::default(),
+                ..HandoffSession::minimal(SessionId::new(), WorkspaceId::new())
             });
             masters.push(pty.master);
             slaves.push(pty.slave);
@@ -1664,7 +1973,7 @@ mod tests_session_cap {
     async fn handoff_restored_sessions_occupy_cap_slots() {
         const RESTORED: usize = 3;
         let (state, masters, _slaves) = handoff_state(RESTORED);
-        let manager = SessionManager::restore_from_handoff(&state, masters, 100).unwrap();
+        let manager = SessionManager::restore_from_handoff(&state, masters, 100);
         assert_eq!(manager.pending_session_ids().await.len(), RESTORED);
 
         // Bound, not discarded: a dropped `SessionSlot` returns its permit, so
@@ -1678,6 +1987,187 @@ mod tests_session_cap {
         );
     }
 
+    /// A cap below the slot budget, as installed when the open-file limit
+    /// cannot back every slot: creates stop at it with the typed error naming
+    /// it, and a closed session hands its place straight back.
+    #[tokio::test]
+    async fn a_lowered_session_cap_refuses_creates_with_the_typed_limit() {
+        let manager = SessionManager::with_scrollback(100).with_session_cap(3);
+        assert_eq!(manager.session_cap(), 3);
+
+        let mut held: Vec<_> =
+            (0..3).map(|_| manager.reserve_session_slot().expect("slot below the cap")).collect();
+        assert!(matches!(
+            manager.reserve_session_slot(),
+            Err(ScribeError::SessionLimitReached { limit: 3 })
+        ));
+
+        held.pop();
+        manager.reserve_session_slot().expect("slot freed by the ended session");
+    }
+
+    /// The lowered cap keeps the exactness the full budget has: a storm of
+    /// simultaneous creates admits exactly the cap, never one more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_creates_stop_exactly_at_a_lowered_session_cap() {
+        const CAP: usize = 7;
+        let manager = Arc::new(SessionManager::with_scrollback(100).with_session_cap(CAP));
+        let storm = 64;
+        let barrier = Arc::new(tokio::sync::Barrier::new(storm));
+
+        let tasks: Vec<_> = (0..storm)
+            .map(|_| spawn_reservation(Arc::clone(&manager), Arc::clone(&barrier)))
+            .collect();
+        let mut outcomes = Vec::with_capacity(storm);
+        for task in tasks {
+            outcomes.push(task.await.expect("reservation task"));
+        }
+
+        let admitted = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+        assert_eq!(admitted, CAP);
+    }
+
+    /// A handoff that carries more sessions than the successor's create cap
+    /// keeps every one of them — they are already running — and only fresh
+    /// creates wait until the live count is back under the cap.
+    #[tokio::test]
+    async fn restored_sessions_survive_a_lower_create_cap_and_still_count_against_it() {
+        let (state, masters, _slaves) = handoff_state(3);
+        let manager =
+            SessionManager::restore_from_handoff(&state, masters, 100).with_session_cap(2);
+        let restored = manager.pending_session_ids().await;
+        assert_eq!(restored.len(), 3, "a lower create cap must not drop a live session");
+        assert!(manager.reserve_session_slot().is_err(), "no create while over the cap");
+
+        // Two of the three end: one live session, one place under the cap.
+        for (session_id, _) in restored.into_iter().take(2) {
+            drop(manager.take_session(session_id).await);
+        }
+        let _slot = manager.reserve_session_slot().expect("slot under the cap");
+        assert!(manager.reserve_session_slot().is_err());
+    }
+
+    /// Every session is stamped with the manager's defaults as it is built:
+    /// a restored one at restore, a created one with whatever the last applied
+    /// config left. Session start reads that stamp and nothing else, which is
+    /// what keeps it off the config file.
+    #[tokio::test]
+    async fn sessions_are_stamped_with_the_managers_current_defaults() {
+        use scribe_common::config::{ClipboardMode, ClipboardPolicyConfig};
+
+        let restored = SessionDefaults {
+            scrollback_lines: 7,
+            preserve_ai_scrollback: false,
+            clipboard_policy: ClipboardPolicyConfig {
+                write_mode: ClipboardMode::Deny,
+                ..ClipboardPolicyConfig::default()
+            },
+        };
+        let (state, masters, _slaves) = handoff_state(2);
+        let manager = SessionManager::restore_with_defaults(&state, masters, restored.clone());
+        for (session_id, _) in manager.pending_session_ids().await {
+            let session = manager.take_session(session_id).await.expect("restored session");
+            assert_eq!(session.defaults, restored);
+        }
+        assert_eq!(manager.session_defaults(), restored);
+
+        // What a reload stores is what the next launch is sized and stamped from.
+        let reloaded = SessionDefaults::with_scrollback(321);
+        manager.set_session_defaults(reloaded.clone());
+        let prepared = manager.prepare_session_launch(
+            SessionId::new(),
+            super::SessionLaunchRequest {
+                workspace_id: WorkspaceId::new(),
+                window_id: scribe_common::ids::WindowId::new(),
+                cwd: None,
+                size: None,
+                command: None,
+                ai_launch: None,
+                shell_tool: None,
+                env_envelope_id: None,
+                resume_program: None,
+            },
+            &super::ResolvedShell {
+                binary: "/bin/bash".into(),
+                kind: crate::shell_integration::ShellKind::Bash,
+            },
+            super::EnvLaunchContext {
+                config: &crate::config::CurrentConfig::new(crate::config::ScribeConfig::default()),
+                restore_file: None,
+                persistence_enabled: false,
+                integration_enabled: false,
+                resume_policy: &manager.program_resume_policy(),
+            },
+        );
+        assert_eq!(prepared.defaults, reloaded);
+    }
+
+    /// An upgrade receiver that could not apply `config.toml` still takes the
+    /// handoff. Its restored sessions keep the deepest history any file could
+    /// have configured, since a restore truncates for good, and start on the
+    /// fail-closed clipboard policy; sessions created afterwards use the
+    /// fallback's ordinary depth.
+    #[tokio::test]
+    async fn a_fallback_restore_keeps_history_and_starts_sessions_fail_closed() {
+        use scribe_common::config::{ClipboardMode, MAX_SCROLLBACK_LINES};
+
+        let fallback = crate::config::ScribeConfig::fail_closed();
+        let fallback_depth = usize::try_from(fallback.scrollback_lines).expect("fits usize");
+        let max_depth = usize::try_from(MAX_SCROLLBACK_LINES).expect("fits usize");
+        let config = crate::config::CurrentConfig::at_startup(Err(ScribeError::ConfigError {
+            reason: String::from("config parse error"),
+        }));
+
+        let (state, masters, _slaves) = handoff_state(2);
+        let manager = SessionManager::restore_at_startup(&state, masters, &config);
+
+        let restored = manager.pending_session_ids().await;
+        assert_eq!(restored.len(), 2, "the handoff is taken despite the unusable file");
+        for (session_id, _) in restored {
+            let session = manager.take_session(session_id).await.expect("restored session");
+            assert_eq!(session.defaults.scrollback_lines, max_depth);
+            assert_eq!(session.defaults.clipboard_policy.write_mode, ClipboardMode::Deny);
+            assert_eq!(session.defaults.clipboard_policy.read_mode, ClipboardMode::Deny);
+        }
+        let next = manager.session_defaults();
+        assert_eq!(next.scrollback_lines, fallback_depth);
+        assert_eq!(next.clipboard_policy.write_mode, ClipboardMode::Deny);
+    }
+
+    /// With a config that loaded, a restore uses exactly what it says, shell
+    /// integration included: the upgrade path used to leave that switch on,
+    /// whatever the file said.
+    #[tokio::test]
+    async fn a_restore_applies_the_loaded_config_to_restored_and_new_sessions() {
+        let config = crate::config::CurrentConfig::new(crate::config::ScribeConfig {
+            scrollback_lines: 321,
+            shell_integration_enabled: false,
+            ..Default::default()
+        });
+
+        let (state, masters, _slaves) = handoff_state(1);
+        let manager = SessionManager::restore_at_startup(&state, masters, &config);
+
+        let expected = SessionDefaults::with_scrollback(321);
+        for (session_id, _) in manager.pending_session_ids().await {
+            let session = manager.take_session(session_id).await.expect("restored session");
+            assert_eq!(session.defaults, expected);
+        }
+        assert_eq!(manager.session_defaults(), expected);
+        assert!(!manager.shell_integration_enabled());
+    }
+
+    /// The cap is clamped to the slot budget and never reaches zero.
+    #[test]
+    fn the_session_cap_is_clamped_to_the_slot_budget() {
+        assert_eq!(SessionManager::with_scrollback(100).session_cap(), MAX_SESSIONS);
+        assert_eq!(
+            SessionManager::with_scrollback(100).with_session_cap(usize::MAX).session_cap(),
+            MAX_SESSIONS
+        );
+        assert_eq!(SessionManager::with_scrollback(100).with_session_cap(0).session_cap(), 1);
+    }
+
     /// A handoff payload claiming more sessions than the budget is truncated
     /// rather than admitted: the predecessor enforced the same limit, so an
     /// over-budget payload is corrupt or hostile and must not be allowed to
@@ -1685,10 +2175,78 @@ mod tests_session_cap {
     #[tokio::test]
     async fn over_cap_handoff_payload_is_truncated_at_the_cap() {
         let (state, masters, _slaves) = handoff_state(4);
-        let manager = SessionManager::restore_within_cap(&state, masters, 100, 2).unwrap();
+        let manager = SessionManager::restore_within_cap(
+            &state,
+            masters,
+            SessionDefaults::with_scrollback(100),
+            2,
+        );
 
         assert_eq!(manager.pending_session_ids().await.len(), 2);
         assert!(manager.reserve_session_slot().is_err(), "truncated restore must fill the cap");
+    }
+
+    /// One unusable descriptor must cost one session, not all of them: restore
+    /// runs after the predecessor has exited, so an error here used to discard
+    /// every handed-off session. A regular file stands in for the bad
+    /// descriptor because epoll refuses to register one (`EPERM`); kqueue
+    /// accepts it, hence the Linux gate.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn restore_skips_a_session_whose_fd_cannot_be_registered() {
+        let (state, mut masters, _slaves) = handoff_state(3);
+        let exe = std::env::current_exe().expect("current exe");
+        masters[1] = std::fs::File::open(exe).expect("open a regular file").into();
+
+        let manager = SessionManager::restore_within_cap(
+            &state,
+            masters,
+            SessionDefaults::with_scrollback(100),
+            3,
+        );
+
+        let restored: std::collections::HashSet<SessionId> =
+            manager.pending_session_ids().await.into_iter().map(|(id, _)| id).collect();
+        let expected = [state.sessions[0].session_id, state.sessions[2].session_id];
+        assert_eq!(restored, expected.into(), "the sessions around the bad fd must survive");
+
+        // The skipped session's slot went back to the budget.
+        let _held = manager.reserve_session_slot().expect("the skipped session frees its slot");
+        assert!(manager.reserve_session_slot().is_err(), "restored sessions still hold theirs");
+    }
+
+    fn is_cloexec(fd: &OwnedFd) -> bool {
+        rustix::io::fcntl_getfd(fd).expect("fcntl_getfd").contains(rustix::io::FdFlags::CLOEXEC)
+    }
+
+    /// The resize fd is a second handle on the PTY master that lives as long
+    /// as the session. It must be close-on-exec: every shell and helper the
+    /// server forks afterwards would otherwise inherit a read/write handle on
+    /// this terminal and keep its PTY open past the session's own teardown.
+    #[test]
+    fn duplicated_master_is_close_on_exec() {
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        // `openpty` leaves the master inheritable, so the flag asserted below
+        // can only come from the duplication itself.
+        assert!(!is_cloexec(&pty.master));
+
+        let resize_fd = super::dup_master_cloexec(&pty.master).expect("dup master");
+
+        assert!(is_cloexec(&resize_fd));
+    }
+
+    /// Same guarantee on the handoff-restore path, which duplicates each
+    /// received master for the restored session's resize fd.
+    #[tokio::test]
+    async fn handoff_restored_resize_fd_is_close_on_exec() {
+        let (state, masters, _slaves) = handoff_state(2);
+        let manager = SessionManager::restore_from_handoff(&state, masters, 100);
+
+        for handoff_session in &state.sessions {
+            let session =
+                manager.take_session(handoff_session.session_id).await.expect("restored session");
+            assert!(is_cloexec(&session.resize_fd));
+        }
     }
 }
 
@@ -1819,6 +2377,9 @@ mod tests {
                 request,
                 &shell,
                 EnvLaunchContext {
+                    config: &crate::config::CurrentConfig::new(
+                        crate::config::ScribeConfig::default(),
+                    ),
                     restore_file: None,
                     persistence_enabled: false,
                     integration_enabled: false,
@@ -1902,9 +2463,11 @@ mod tests {
                 persistence_enabled: false,
                 integration_enabled: false,
                 resume_policy: &ProgramResumeConfig::default(),
+                config: &crate::config::CurrentConfig::new(crate::config::ScribeConfig::default()),
             },
             kitty_window_id,
             resume_token: None,
+            resume_args_file: None,
         })
         .env
     }
@@ -1997,16 +2560,19 @@ mod tests {
         // A conversation id is quoted in the language the shell speaks.
         let fish = ai_argv(ShellKind::Fish, None, &claude_targeted);
         assert!(fish[1].ends_with("claude --resume 'it\\'s mine'; exit $status"), "{}", fish[1]);
-        // Nushell rejects the grouped short form.
-        assert_eq!(
-            ai_argv(ShellKind::Nushell, None, &codex_new),
-            ["-i", "-c", "codex; exit $env.LAST_EXIT_CODE"]
-        );
+        // `nu -c` would skip the user's config.
+        let nushell = ai_argv(ShellKind::Nushell, None, &codex_new);
+        assert_eq!(nushell[0], "-e");
+        assert!(nushell[1].starts_with("try { codex } catch "), "{}", nushell[1]);
         // PowerShell speaks neither `-i` nor `exec`, and its `-File` attachment
         // has to be last, so an AI launch drops the script for `-Command`.
         assert_eq!(
-            ai_argv(ShellKind::PowerShell, Some("/s/scribe.ps1"), &codex_resume),
-            ["-NoLogo", "-Command", "codex resume 'it''s mine'"]
+            powershell_command(&ai_argv(
+                ShellKind::PowerShell,
+                Some("/s/scribe.ps1"),
+                &codex_resume
+            )),
+            "codex resume 'it''s mine'"
         );
         // Without AI intent the very same call is the untouched plain-tab argv.
         assert_eq!(
@@ -2072,14 +2638,12 @@ mod tests {
         let fish = ai_argv(ShellKind::Fish, None, &launch);
         assert!(fish[1].contains("SCRIBE_RESTORE_ENV_DELTA_FILE"), "{}", fish[1]);
         assert!(fish[1].ends_with("pi; exit $status"), "{}", fish[1]);
-        assert_eq!(
-            ai_argv(ShellKind::Nushell, None, &launch),
-            ["-i", "-c", "pi; exit $env.LAST_EXIT_CODE"]
-        );
+        let nushell = ai_argv(ShellKind::Nushell, None, &launch);
+        assert!(nushell[1].starts_with("try { pi } catch "), "{}", nushell[1]);
         assert_eq!(ai_argv(ShellKind::Unknown, None, &launch), ["-ic", "pi; exit $?"]);
         assert_eq!(
-            ai_argv(ShellKind::PowerShell, Some("/s/scribe.ps1"), &launch),
-            ["-NoLogo", "-Command", "pi"]
+            powershell_command(&ai_argv(ShellKind::PowerShell, Some("/s/scribe.ps1"), &launch)),
+            "pi"
         );
     }
 
@@ -2100,14 +2664,12 @@ mod tests {
         let fish = tool_argv(ShellKind::Fish, None);
         assert!(fish[1].contains("SCRIBE_RESTORE_ENV_DELTA_FILE"), "{}", fish[1]);
         assert!(fish[1].ends_with("pi; exit $status"), "{}", fish[1]);
-        assert_eq!(
-            tool_argv(ShellKind::Nushell, None),
-            ["-i", "-c", "pi; exit $env.LAST_EXIT_CODE"]
-        );
+        let nushell = tool_argv(ShellKind::Nushell, None);
+        assert!(nushell[1].starts_with("try { pi } catch "), "{}", nushell[1]);
         assert_eq!(tool_argv(ShellKind::Unknown, None), ["-ic", "pi; exit $?"]);
         assert_eq!(
-            tool_argv(ShellKind::PowerShell, Some("/s/scribe.ps1")),
-            ["-NoLogo", "-Command", "pi"]
+            powershell_command(&tool_argv(ShellKind::PowerShell, Some("/s/scribe.ps1"))),
+            "pi"
         );
         // Pi is now a first-class provider, so ambient binary detection names
         // it even while this legacy shell-tool launch shape remains supported.
@@ -2154,6 +2716,15 @@ mod tests {
         assert!(ai.ai_launch.is_some());
     }
 
+    /// What a PowerShell launch runs once it has applied the restored
+    /// environment.
+    fn powershell_command(args: &[String]) -> &str {
+        let [logo, flag, text] = args else { panic!("{args:?}") };
+        assert_eq!([logo, flag], ["-NoLogo", "-Command"]);
+        assert!(text.starts_with("if ($env:SCRIBE_RESTORE_ENV_DELTA_FILE) {"), "{text}");
+        text.rsplit_once(" }; ").unwrap().1
+    }
+
     fn resume(argv: &[&str], cwd: Option<&str>) -> ResumeProgram {
         ResumeProgram {
             argv: argv.iter().map(|&arg| arg.to_owned()).collect(),
@@ -2178,10 +2749,75 @@ mod tests {
         let fish = resume_exec_args(ShellKind::Fish, &hostile).expect("fish");
         assert!(fish[1].ends_with("command $argv; exit $status"), "{}", fish[1]);
         assert_eq!(fish[2..], ["pi", "$(reboot)", "a; b", ""]);
-        // No proven way to pass data behind `-c`, so these are never asked to.
-        assert_eq!(resume_exec_args(ShellKind::Nushell, &hostile), None);
-        assert_eq!(resume_exec_args(ShellKind::PowerShell, &hostile), None);
+        // Nushell and PowerShell read it from a file, so nothing follows the
+        // text and no argument is in it.
+        for (kind, flags) in [
+            (ShellKind::Nushell, &["-e"][..]),
+            (ShellKind::PowerShell, &["-NoLogo", "-Command"][..]),
+        ] {
+            let args = resume_exec_args(kind, &hostile).expect("file-reading shell");
+            let (text, leading) = args.split_last().expect("command text");
+            assert_eq!(leading, flags);
+            assert!(text.contains("SCRIBE_RESUME_ARGS_FILE"), "{text}");
+            assert!(!text.contains("reboot"), "{text}");
+        }
+        // An unrecognised shell's syntax would be a guess.
         assert_eq!(resume_exec_args(ShellKind::Unknown, &hostile), None);
+    }
+
+    // @lat: [[test#Test Harness#Program Resume#Only a trusted command is resumed]]
+    #[test]
+    fn launch_preparation_rechecks_trust_after_environment_restoration() {
+        let home = make_temp_home("resume-spawn");
+        let path = home.join("config.toml");
+        fs::write(&path, "[terminal.program_resume]\nallow_root=true\n").unwrap();
+        let config = crate::config::CurrentConfig::load_from(Some(path.clone()));
+        let manager = super::SessionManager::default();
+        manager.set_program_resume_policy(config.get().program_resume.clone());
+        let request = || {
+            SessionLaunchRequest {
+                workspace_id: WorkspaceId::new(),
+                window_id: WindowId::new(),
+                cwd: None,
+                size: None,
+                command: Some(vec!["/bin/cat".into()]),
+                ai_launch: None,
+                shell_tool: None,
+                env_envelope_id: Some("saved".into()),
+                resume_program: Some(Box::new(resume(&["pi", "--session", "saved"], None))),
+            }
+            .normalize()
+        };
+        let prepare = |admitted| {
+            manager.prepare_session_launch(
+                SessionId::new(),
+                admitted,
+                &super::ResolvedShell { binary: "/bin/bash".into(), kind: ShellKind::Bash },
+                EnvLaunchContext {
+                    config: &config,
+                    restore_file: None,
+                    persistence_enabled: true,
+                    integration_enabled: true,
+                    resume_policy: &manager.program_resume_policy(),
+                },
+            )
+        };
+        assert!(prepare(request()).program_resume.current().is_some());
+        for edited in
+            [Some("[terminal.program_resume]\ntrust=[]\n"), Some("[broken"), Some(" \n"), None]
+        {
+            let admitted = request();
+            // The edit lands after admission, before the restored environment is ready.
+            if let Some(text) = edited {
+                fs::write(&path, text).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            let plain = prepare(admitted);
+            assert!(plain.program_resume.current().is_none(), "{edited:?}");
+            assert_eq!(plain.ai_provider_hint, None);
+        }
+        cleanup_temp_home(&home);
     }
 
     // @lat: [[test#Test Harness#Program Resume#Only a trusted command is resumed]]
@@ -2189,7 +2825,7 @@ mod tests {
     fn a_resume_command_runs_only_when_policy_trusts_it() {
         let manager = super::SessionManager::default();
         let bash = super::ResolvedShell { binary: "/bin/bash".into(), kind: ShellKind::Bash };
-        let nushell = super::ResolvedShell { binary: "/bin/nu".into(), kind: ShellKind::Nushell };
+        let unknown = super::ResolvedShell { binary: "/bin/ksh".into(), kind: ShellKind::Unknown };
         let policy = ProgramResumeConfig::default();
         let off = ProgramResumeConfig { enabled: false, ..policy.clone() };
         let prepare = |shell: &super::ResolvedShell,
@@ -2217,6 +2853,7 @@ mod tests {
                 persistence_enabled: false,
                 integration_enabled: false,
                 resume_policy: rules,
+                config: &crate::config::CurrentConfig::new(crate::config::ScribeConfig::default()),
             };
             manager.prepare_session_launch(SessionId::new(), request, shell, env)
         };
@@ -2241,7 +2878,7 @@ mod tests {
             (&bash, &policy, resume(&["sh", "-c", "id"], None)),
             (&bash, &policy, resume(&["pi", "--session", "0199-abc"], Some("/no/such/dir"))),
             (&bash, &off, pi.clone()),
-            (&nushell, &policy, pi),
+            (&unknown, &policy, pi),
         ];
         for (shell, rules, program) in refused {
             let plain = prepare(shell, rules, Some(program.clone()));
@@ -2254,7 +2891,7 @@ mod tests {
         // an empty one otherwise so it cannot inherit this server's own.
         assert_eq!(token(&prepare(&bash, &policy, None)).map(|token| token.len()), Some(64));
         assert_eq!(token(&prepare(&bash, &off, None)).as_deref(), Some(""));
-        assert_eq!(token(&prepare(&nushell, &policy, None)).as_deref(), Some(""));
+        assert_eq!(token(&prepare(&unknown, &policy, None)).as_deref(), Some(""));
         assert_ne!(token(&prepare(&bash, &policy, None)), token(&prepare(&bash, &policy, None)));
 
         // A user rule extends the trust, one `*` per argument.
@@ -2269,6 +2906,87 @@ mod tests {
         );
         let longer = resume(&["nvim", "-S", "/s/session.vim", "+q"], None);
         assert_eq!(prepare(&bash, &ruled, Some(longer)).program_resume.current(), None);
+    }
+
+    // @lat: [[test#Test Harness#Program Resume#A resume command reaches the shell as data]]
+    #[tokio::test]
+    async fn a_shell_without_positional_arguments_gets_them_in_a_private_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = make_temp_home("resume-args");
+        let mut server = super::SessionManager::default();
+        let pi = resume(&["pi", "--session", "it's $(reboot)"], None);
+        let prepare = |manager: &super::SessionManager, kind| {
+            let request = SessionLaunchRequest {
+                workspace_id: WorkspaceId::new(),
+                window_id: WindowId::new(),
+                cwd: None,
+                size: None,
+                command: None,
+                ai_launch: None,
+                shell_tool: None,
+                env_envelope_id: None,
+                resume_program: Some(Box::new(pi.clone())),
+            };
+            let env = EnvLaunchContext {
+                restore_file: None,
+                persistence_enabled: false,
+                integration_enabled: true,
+                resume_policy: &ProgramResumeConfig::default(),
+                config: &crate::config::CurrentConfig::new(crate::config::ScribeConfig::default()),
+            };
+            let shell = super::ResolvedShell { binary: "/bin/shell".into(), kind };
+            manager.prepare_session_launch(SessionId::new(), request, &shell, env)
+        };
+        for kind in [ShellKind::Nushell, ShellKind::PowerShell] {
+            server.resume_args_dir = home.join("staged");
+            let launch = prepare(&server, kind);
+            assert_eq!(launch.program_resume.current(), Some(&pi));
+            assert_eq!(launch.program_resume.token().map(str::len), Some(64));
+            // The integration script's `-File` would swallow the command.
+            assert_eq!(
+                launch.pty_options.shell,
+                Some(alacritty_terminal::tty::Shell::new(
+                    "/bin/shell".into(),
+                    resume_exec_args(kind, &pi).unwrap()
+                ))
+            );
+            let file = Path::new(&launch.pty_options.env["SCRIBE_RESUME_ARGS_FILE"]);
+            let staged: Vec<String> = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+            assert_eq!(staged, pi.argv);
+            assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
+
+            // Without the file there is nothing to run, so a plain shell starts.
+            server.resume_args_dir = file.join("not-a-directory");
+            let plain = prepare(&server, kind);
+            assert_eq!(plain.program_resume.current(), None);
+            assert!(!plain.pty_options.env.contains_key("SCRIBE_RESUME_ARGS_FILE"));
+        }
+
+        // A server that starts removes what an earlier one left past its
+        // grace, and only that.
+        server.resume_args_dir = home.join("staged");
+        let leftover = |name: &str, hours| {
+            let path = home.join("staged").join(name);
+            let written = std::time::SystemTime::now() - std::time::Duration::from_hours(hours);
+            fs::File::create(&path).unwrap().set_modified(written).unwrap();
+            path
+        };
+        let (expired, unread) = (leftover("expired.json", 25), leftover("unread.json", 1));
+        server.expire_leftover_resume_args();
+        let mut waits = 0;
+        while expired.exists() && waits < 200 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waits += 1;
+        }
+        assert!(!expired.exists());
+        assert!(unread.exists(), "its shell may still be starting");
+
+        server.resume_args_dir = home.join("unused");
+        let bash = prepare(&server, ShellKind::Bash);
+        assert!(!bash.pty_options.env.contains_key("SCRIBE_RESUME_ARGS_FILE"));
+        assert!(!home.join("unused").exists());
+        cleanup_temp_home(&home);
     }
 
     #[test]
@@ -2463,24 +3181,18 @@ mod tests {
 // R3.5, handoff preserves the PTY's process so env stays intact.
 // ---------------------------------------------------------------------------
 
-/// The Program Resume policy for one spawn: off when the config cannot be
-/// read, and off for a server running as root unless the user opted in,
-/// because its resumed commands would run with root's rights.
-fn program_resume_policy() -> ProgramResumeConfig {
-    let policy = scribe_common::config::load_config().map_or_else(
-        |_| ProgramResumeConfig { enabled: false, ..ProgramResumeConfig::default() },
-        |config| config.terminal.program_resume,
-    );
-    let refused_as_root = rustix::process::geteuid().is_root() && !policy.allow_root;
-    ProgramResumeConfig { enabled: policy.enabled && !refused_as_root, ..policy }
-}
-
 /// Read `terminal.env_persistence.enabled` once for a spawn.
 ///
 /// Fails safe to `false`, matching the `EnvChanged` ingress gate: a config
 /// we cannot read means every env event is dropped server-side, so neither
 /// the restore-apply nor the shells' snapshot machinery should run. Reading
 /// from disk here is fine — this is session creation, not a hot path.
+///
+/// Deliberately not served from [`crate::config::CurrentConfig`]: that gate
+/// re-reads the file on every event, and a spawn that trusted the last
+/// applied config while the gate read a changed or broken file would start a
+/// shell's snapshot machinery for events the server then drops. The two
+/// reads move together or not at all.
 fn env_persistence_enabled() -> bool {
     match scribe_common::config::load_config() {
         Ok(cfg) => cfg.terminal.env_persistence.enabled,
@@ -2538,42 +3250,52 @@ async fn prepare_restore_env_file(
         );
         return None;
     };
-    if let Err(e) = ensure_runtime_subdir(&runtime_dir).await {
-        tracing::warn!(
-            target: "scribe_server::session_manager",
-            error = ?e,
-            "create env-apply dir failed"
-        );
-        return None;
-    }
 
     let pid = std::process::id();
     let extension = restore_env_file_extension(kind);
     let file_name = format!("{session_id}-{pid}.{extension}");
-    let path = runtime_dir.join(file_name);
     let body = render_restore_env_source(kind, &delta);
 
-    if let Err(e) = write_private_owner_only(&path, &body).await {
-        tracing::warn!(
-            target: "scribe_server::session_manager",
-            error = ?e,
-            "write env-apply file failed"
-        );
-        return None;
-    }
+    // The shell integration unlinks the file on the consume path; a minute is
+    // a generous grace for a shell that never gets that far.
+    let grace = std::time::Duration::from_mins(1);
+    tokio::task::spawn_blocking(move || stage_private_file(&runtime_dir, &file_name, &body, grace))
+        .await
+        .map_err(|e| std::io::Error::other(format!("blocking panic: {e}")))
+        .flatten()
+        .inspect_err(|e| {
+            tracing::warn!(
+                target: "scribe_server::session_manager",
+                error = ?e,
+                "write env-apply file failed"
+            );
+        })
+        .ok()
+}
 
-    // Defensive cleanup: if the shell never sources/unlinks the file
-    // (e.g., user pkill'd the shell before integration loaded), remove it
-    // after a generous grace period so the runtime dir doesn't accumulate
-    // cruft. The shell integration itself unlinks on the consume path —
-    // this is only a safety net.
-    let path_for_cleanup = path.clone();
+/// Write `body` to a one-use file only this user can read, and return its path.
+///
+/// Whoever consumes the file removes it. Defensive cleanup: if that never
+/// happens (e.g. the shell was killed while starting), it is removed after
+/// `grace` so the directory does not accumulate cruft.
+fn stage_private_file(
+    dir: &Path,
+    file_name: &str,
+    body: &str,
+    grace: std::time::Duration,
+) -> std::io::Result<std::path::PathBuf> {
+    ensure_runtime_subdir(dir)?;
+    let path = dir.join(file_name);
+    write_private_owner_only(&path, body).inspect_err(|_| _ = std::fs::remove_file(&path))?;
+    remove_file_after(path.clone(), grace);
+    Ok(path)
+}
+
+fn remove_file_after(path: std::path::PathBuf, grace: std::time::Duration) {
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_mins(1)).await;
-        _ = tokio::fs::remove_file(&path_for_cleanup).await;
+        tokio::time::sleep(grace).await;
+        _ = tokio::fs::remove_file(&path).await;
     });
-
-    Some(path)
 }
 
 /// Per-user, per-flavor env-apply staging directory under
@@ -2586,47 +3308,36 @@ fn runtime_dir_for_env_apply() -> Option<std::path::PathBuf> {
     Some(base.join(flavor).join("env-apply"))
 }
 
-/// Create the env-apply directory (and any missing parents) with 0o700
-/// perms. Idempotent — re-applies the mode if the dir already existed
-/// with a wider mask.
-async fn ensure_runtime_subdir(p: &std::path::Path) -> std::io::Result<()> {
-    let p = p.to_owned();
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        std::fs::create_dir_all(&p)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mut perms = std::fs::metadata(&p)?.permissions();
-            perms.set_mode(0o700);
-            std::fs::set_permissions(&p, perms)?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| std::io::Error::other(format!("blocking panic: {e}")))?
+/// Create a staging directory (and any missing parents) with 0o700 perms.
+/// Idempotent: re-applies the mode if the dir already existed with a wider
+/// mask.
+fn ensure_runtime_subdir(p: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(p)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(p)?.permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(p, perms)?;
+    }
+    Ok(())
 }
 
 /// Write `content` to `path` with create-or-truncate semantics and 0o600
 /// perms (owner-only) on Unix. fsynced before returning so the temp file is
 /// durable before the shell tries to source it.
-async fn write_private_owner_only(path: &std::path::Path, content: &str) -> std::io::Result<()> {
-    let path_owned = path.to_owned();
-    let body = content.to_owned();
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&path_owned)?;
-        f.write_all(body.as_bytes())?;
-        f.sync_all()
-    })
-    .await
-    .map_err(|e| std::io::Error::other(format!("blocking panic: {e}")))?
+fn write_private_owner_only(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(content.as_bytes())?;
+    f.sync_all()
 }
 
 const RESTORE_HEADER: &str = "# Scribe env restore — applied after shell startup, then unlinked.\n";
@@ -2976,10 +3687,46 @@ mod tests_apply_shells {
         assert_probes_restored(shell, &probes);
     }
 
+    /// Arguments a shell would change if it ever parsed or expanded them.
+    const HOSTILE_ARGS: [&str; 14] = [
+        "$(touch pwned)",
+        "a; b",
+        "",
+        "it's",
+        "\"q\"",
+        "-x",
+        "*",
+        "~",
+        "~/x",
+        "[ab]*",
+        "`",
+        "\\n",
+        "é",
+        // PowerShell's own JSON reader would make this a date.
+        "2026-01-02T03:04:05Z",
+    ];
+
+    /// A startup file that exports `RC_RAN` and shadows the resumed program
+    /// and the words the fixed command text could be broken with.
+    fn shadowing_startup_file(kind: ShellKind) -> &'static str {
+        match kind {
+            ShellKind::Fish => "set -gx RC_RAN yes\nfunction resumed; echo shadowed; end\n",
+            ShellKind::Nushell => {
+                "$env.RC_RAN = 'yes'\ndef resumed [...rest] { print shadowed }\nalias open = echo aliased\nalias rm = echo aliased\n"
+            }
+            ShellKind::PowerShell => {
+                "$env:RC_RAN = 'yes'\nfunction resumed { 'shadowed' }\nfunction Get-Command { 'shadowed' }\n"
+            }
+            _ => {
+                "export RC_RAN=yes\nresumed() { echo shadowed; }\nalias exec='echo aliased'\nalias command='echo aliased'\nalias exit='echo aliased'\n"
+            }
+        }
+    }
+
     /// Runs the resume argv under the real shell with a startup file that
-    /// shadows the program with a function and aliases the words the fixed
-    /// command text is built from. String assertions cannot show that the
-    /// program on `PATH` still runs and receives every argument untouched.
+    /// shadows the program with a function and the words the fixed command
+    /// text is built from. String assertions cannot show that the program on
+    /// `PATH` still runs and receives every argument untouched.
     fn run_resume_case(shell: &str, kind: ShellKind, rc_file: &str, rc_env: &str) {
         if !interpreter_available(shell) {
             return;
@@ -2990,22 +3737,18 @@ mod tests_apply_shells {
         std::fs::create_dir_all(dir.join("bin")).expect("bin dir");
         std::fs::write(
             &program,
-            "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done > \"$OUT\"\n",
+            "#!/bin/sh\n{ printf '%s%s' \"$RC_RAN\" \"$SCRIBE_RESUME_ARGS_FILE\"; \
+             for a in \"$@\"; do printf '[%s]' \"$a\"; done; } > \"$OUT\"\nexit 7\n",
         )
         .expect("write program");
         std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .expect("chmod program");
         let rc = dir.join(rc_file);
         std::fs::create_dir_all(rc.parent().expect("rc dir")).expect("rc dir");
-        let shadow = if kind == ShellKind::Fish {
-            "function resumed; echo shadowed; end\n"
-        } else {
-            "resumed() { echo shadowed; }\nalias exec='echo aliased'\nalias command='echo aliased'\nalias exit='echo aliased'\n"
-        };
-        std::fs::write(&rc, shadow).expect("write rc");
+        std::fs::write(&rc, shadowing_startup_file(kind)).expect("write rc");
 
         let resume = super::ResumeProgram {
-            argv: ["resumed", "$(touch pwned)", "a; b", "", "it's"].map(String::from).to_vec(),
+            argv: std::iter::once("resumed").chain(HOSTILE_ARGS).map(String::from).collect(),
             cwd: None,
         };
         let mut command = Command::new(shell);
@@ -3015,7 +3758,10 @@ mod tests_apply_shells {
         command
             .args(super::resume_exec_args(kind, &resume).expect("resume argv"))
             .current_dir(&dir)
-            .env("PATH", format!("{}:/usr/bin:/bin", dir.join("bin").display()))
+            .env(
+                "PATH",
+                format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").expect("PATH")),
+            )
             .env("HOME", &dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env(rc_env, rc.parent().expect("rc dir"))
@@ -3024,26 +3770,94 @@ mod tests_apply_shells {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         scrub_desktop_env(&mut command);
+        let stage = |argv: &[String]| {
+            super::stage_resume_args(&dir.join("staged"), super::SessionId::new(), argv)
+                .expect("stage resume args")
+        };
+        let reads_file = super::reads_resume_args_file(kind);
+        if reads_file {
+            command.env("SCRIBE_RESUME_ARGS_FILE", stage(&resume.argv));
+        }
+        // These apply the restored environment in the command text itself,
+        // where it has to win over the startup file.
+        let restores = matches!(kind, ShellKind::Zsh | ShellKind::Fish | ShellKind::PowerShell);
+        let restore_file = restores.then(|| {
+            let added = [("RC_RAN".to_owned(), "restored".to_owned())].into();
+            let delta = TerminalEnvDelta { added, removed: BTreeSet::new() };
+            let path = dir.join(format!("restore.{}", restore_env_file_extension(kind)));
+            std::fs::write(&path, render_restore_env_source(kind, &delta)).expect("write restore");
+            command.env("SCRIBE_RESTORE_ENV_DELTA_FILE", &path);
+            path
+        });
         let result = command.output().expect("run shell");
         let recorded = std::fs::read_to_string(&out).unwrap_or_default();
-        let injected = dir.join("pwned").exists();
+        let origin = if restores { "restored" } else { "yes" };
+        let expected = format!("{origin}[{}]", HOSTILE_ARGS.join("]["));
+        assert_eq!(recorded, expected, "{shell}: {}", String::from_utf8_lossy(&result.stderr));
+        assert!(!dir.join("pwned").exists(), "{shell} evaluated an argument as shell source");
+        assert_eq!(result.status.code(), Some(7), "{shell} lost the program's status");
+        assert!(restore_file.is_none_or(|path| !path.exists()), "{shell} kept the restore file");
+
+        if reads_file {
+            // The first run consumed the file, so a second has nothing to run.
+            std::fs::remove_file(&out).expect("clear record");
+            let reused = command.output().expect("run shell again");
+            assert!(!reused.status.success(), "{shell} ran on without its file");
+            assert!(!out.exists(), "{shell} ran the command twice");
+            command.env("SCRIBE_RESUME_ARGS_FILE", stage(&["no-such-program".to_owned()]));
+            let missing = command.output().expect("run shell without program");
+            assert!(!missing.status.success(), "{shell} hid a missing program");
+        }
         std::fs::remove_dir_all(&dir).expect("clean scratch dir");
-        assert_eq!(
-            recorded,
-            "[$(touch pwned)][a; b][][it's]",
-            "{shell}: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(!injected, "{shell} evaluated an argument as shell source");
-        assert!(result.status.success(), "{shell} did not exit with the program's status");
+    }
+
+    /// An AI tab has to resolve its provider the way the tab beside it would,
+    /// through the user's config, and still end with the provider's status.
+    // @lat: [[server#Server#Sessions#Session Creation#Tool tabs are plain tabs that run through their shell]]
+    #[test]
+    fn a_nushell_tool_tab_reads_the_user_s_config() {
+        if !interpreter_available("nu") {
+            return;
+        }
+        let dir = scratch_dir("nu-tool");
+        let config = dir.join("nushell");
+        std::fs::create_dir_all(&config).expect("config dir");
+        std::fs::write(
+            config.join("config.nu"),
+            "$env.RC_RAN = 'yes'\ndef provider [] { ^sh -c 'printf %s \"$RC_RAN\" > \"$OUT\"; exit 7' }\n",
+        )
+        .expect("write config");
+        let exec = super::shell_command_with_exit(ShellKind::Nushell, "provider");
+        let mut command = Command::new("nu");
+        command
+            .args(super::tool_exec_args(ShellKind::Nushell, &exec))
+            .env("HOME", &dir)
+            .env("XDG_CONFIG_HOME", &dir)
+            .env("OUT", dir.join("out"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        scrub_desktop_env(&mut command);
+        let result = command.output().expect("run nu");
+        let recorded = std::fs::read_to_string(dir.join("out")).unwrap_or_default();
+        assert_eq!(recorded, "yes", "{}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(result.status.code(), Some(7));
+        std::fs::remove_dir_all(&dir).expect("clean scratch dir");
     }
 
     // @lat: [[test#Test Harness#Program Resume#A resume command reaches the shell as data]]
-    #[test]
-    fn real_shells_run_the_resumed_program_with_its_arguments_untouched() {
+    #[tokio::test]
+    async fn real_shells_run_the_resumed_program_with_its_arguments_untouched() {
         run_resume_case("bash", ShellKind::Bash, "bashrc", "SCRIBE_UNUSED");
         run_resume_case("zsh", ShellKind::Zsh, ".zshrc", "ZDOTDIR");
         run_resume_case("fish", ShellKind::Fish, ".config/fish/config.fish", "SCRIBE_UNUSED");
+        run_resume_case("nu", ShellKind::Nushell, ".config/nushell/config.nu", "SCRIBE_UNUSED");
+        run_resume_case(
+            "pwsh",
+            ShellKind::PowerShell,
+            ".config/powershell/profile.ps1",
+            "SCRIBE_UNUSED",
+        );
     }
 
     #[test]

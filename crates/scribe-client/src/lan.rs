@@ -135,6 +135,12 @@ impl LanChrome {
         self.withdrawn_approval.take()
     }
 
+    /// The connection that asked is gone, and every approval with it.
+    pub fn drop_approvals(&mut self) {
+        self.pending_approval = None;
+        self.withdrawn_approval = None;
+    }
+
     /// Whether a prompt is parked and not yet raised.
     #[must_use]
     pub fn approval_pending(&self) -> bool {
@@ -164,15 +170,14 @@ impl LanChrome {
         self.env = Some(env);
     }
 
-    /// This machine's own LAN environment, once probed.
-    #[must_use]
-    pub fn env(&self) -> Option<&LanEnvSummary> {
-        self.env.as_ref()
-    }
-
     /// Record the route this client's own dial is taking, before it starts.
+    ///
+    /// The previous dial's outcome goes with it. A redial that fails before
+    /// its handshake settles nothing, and must not leave the window saying it
+    /// is still connected over the route the last dial reached.
     pub fn begin_dial(&mut self, route: PeerTransport) {
         self.route = Some(route);
+        self.dial = LanDialStatus::Idle;
     }
 
     /// Only an accepted dial identifies a transport for this window.

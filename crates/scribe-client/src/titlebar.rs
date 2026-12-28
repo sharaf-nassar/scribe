@@ -22,6 +22,7 @@ use gpui::{
 };
 use scribe_common::ids::{SessionId, WorkspaceId};
 
+use crate::button::stop_activation_key;
 use crate::painted_tabs::PaintedTabs;
 use crate::tab_bar::{
     GroupBadge, TabBarColors, TabData, TabDevice, TabShown, flash_blend, lifted_tone, pill_fill,
@@ -459,29 +460,250 @@ struct IconButton {
     focused: bool,
 }
 
-struct TabClose<'a> {
+/// One of a tab's trailing controls, its magnifier or its close button.
+pub struct TabControl {
+    pub id: ElementId,
+    /// Accessible name.
+    pub label: String,
+    pub focus: FocusHandle,
+    pub foreground: Rgba,
+    pub visible: bool,
+    pub focused: bool,
+}
+
+/// The element of a [`TabControl`], for every strip. The host adds the glyph,
+/// then its click and key wiring.
+///
+/// A hidden control collapses to zero width so a resting tab spends the room
+/// on its title; the node stays mounted so its tab stop is stable.
+#[must_use]
+pub fn tab_control(control: TabControl, colors: &TabBarColors) -> gpui::Stateful<gpui::Div> {
+    let TabControl { id, label, focus, foreground, visible, focused } = control;
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .track_focus(&focus)
+        // The glyph never shrinks: a narrowing tab compresses its title.
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .w(if visible { px(TAB_CONTROL_WIDTH) } else { px(0.0) })
+        .when(visible, gpui::Styled::ml_1)
+        .opacity(if visible { 1.0 } else { 0.0 })
+        .text_color(if focused { colors.active_text } else { foreground })
+        .when(focused, |this| this.bg(colors.accent))
+        .on_mouse_down(MouseButton::Left, |_, _win, ctx| ctx.stop_propagation())
+}
+
+/// Width of a shown [`tab_control`].
+pub const TAB_CONTROL_WIDTH: f32 = 14.0;
+
+/// The Tab-key focus ring: an absolute child, not a border, because a border
+/// is a box inset that would shift the card and its outline 2px inside the
+/// slot the bridge below is painted for.
+#[must_use]
+pub fn keyboard_focus_ring(colors: &TabBarColors) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded_t(px(6.0))
+        .border_2()
+        .border_color(colors.accent)
+        .into_any_element()
+}
+
+/// What a key press on a focused tab asks of its strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabKey {
+    /// Move the tab to this index, inside its own group.
+    Reorder(usize),
+    /// Move keyboard focus to the tab at this index.
+    Focus(usize),
+    Select,
+}
+
+/// Resolve a key on the tab at `index` of a strip of `count` tabs whose
+/// reorderable run is the half-open `group`. An arrow against an end names the
+/// tab's own index, so the host still claims it.
+#[must_use]
+pub fn tab_key(
+    event: &KeyDownEvent,
     index: usize,
+    group: (usize, usize),
+    count: usize,
+) -> Option<TabKey> {
+    let key = event.keystroke.key.as_str();
+    let modifiers = event.keystroke.modifiers;
+    let left = matches!(key, "left" | "arrowleft");
+    let arrow = left || matches!(key, "right" | "arrowright");
+    let step = |(start, end): (usize, usize)| {
+        if left {
+            index.saturating_sub(1).max(start)
+        } else {
+            (index + 1).min(end.saturating_sub(1))
+        }
+    };
+    if modifiers.control && modifiers.shift && arrow {
+        return Some(TabKey::Reorder(step(group)));
+    }
+    if arrow && !modifiers.control && !modifiers.alt && !modifiers.platform {
+        return Some(TabKey::Focus(step((0, count))));
+    }
+    matches!(key, "enter" | "space").then_some(TabKey::Select)
+}
+
+/// What a strip's host knows about one tab's cell beyond its [`TabData`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TabCellState {
+    /// The tab is the one being dragged. Its ghost is the tab, so the cell is
+    /// an empty recess: no card, and the host attaches no content.
+    pub in_hand: bool,
+    /// The pointer is over the cell, for a host that tracks hover as view
+    /// state and therefore paints the hover card as an element. A host that
+    /// hovers through a style group leaves this `false` and sets
+    /// [`tab_hover_tone`] as the cell's hover background instead.
+    pub hovered: bool,
+}
+
+/// The strip tone a resting tab lifts to under the pointer.
+#[must_use]
+pub fn tab_hover_tone(colors: &TabBarColors) -> Rgba {
+    let bg = colors.bg;
+    Rgba {
+        r: (bg.r + 0.04).min(1.0),
+        g: (bg.g + 0.04).min(1.0),
+        b: (bg.b + 0.04).min(1.0),
+        a: bg.a,
+    }
+}
+
+/// The fill of the raised card behind a tab, or `None` for a resting tab,
+/// which paints no card. The attention flash is blended into whichever tone
+/// the card would otherwise wear.
+#[must_use]
+pub fn tab_card_fill(tab: &TabData, colors: &TabBarColors, hovered: bool) -> Option<Rgba> {
+    let base = if tab.is_active() {
+        colors.active_bg
+    } else if hovered {
+        tab_hover_tone(colors)
+    } else {
+        // A resting tab's card exists only while it flashes, and the flash
+        // blends from the strip's own background.
+        colors.bg
+    };
+    (tab.is_active() || hovered || tab.tab_flash.is_some())
+        .then(|| flash_blend(base, colors.accent, tab.tab_flash))
+}
+
+/// One tab's cell, as every strip paints it: the tab role and its accessible
+/// name, an equal flexing share of the run between [`tab_min_width`] and
+/// [`TAB_MAX_WIDTH`], the compact label style, then the cell's surface and,
+/// for the tab in hand, the recess it left.
+///
+/// A tab takes an equal share of the strip: with room to spare the tabs grow
+/// into it rather than leaving the band empty, and in a narrow group bar they
+/// shrink, truncating the flexed title while the close button stays whole,
+/// instead of the bar's clip slicing glyphs in half.
+///
+/// The host adds what only it has, in this order: any further layers (the
+/// titlebar's boundary mark, then the keyboard ring), the painted-tab probe, its
+/// listeners, and the content through [`TabContent::attach`]. Child order is
+/// paint and hit-test order, so both hosts must keep it.
+#[must_use]
+pub fn tab_cell(
     id: ElementId,
-    title: &'a str,
-    foreground: Rgba,
-    visible: bool,
-    focused: bool,
+    tab: &TabData,
+    colors: &TabBarColors,
+    state: TabCellState,
+) -> gpui::Stateful<gpui::Div> {
+    let card = if state.in_hand { None } else { tab_card_fill(tab, colors, state.hovered) };
+    div()
+        .id(id)
+        .role(Role::Tab)
+        .aria_label(tab_accessible_label(tab))
+        .aria_selected(tab.is_active())
+        .relative()
+        .flex()
+        .items_center()
+        .flex_grow(1.0)
+        .flex_shrink_1()
+        .flex_basis(px(TAB_WIDTH))
+        .min_w(px(tab_min_width(tab)))
+        .max_w(px(TAB_MAX_WIDTH))
+        .overflow_hidden()
+        .h_full()
+        .px_2()
+        .text_color(tab_foreground(tab, colors))
+        .text_xs()
+        .children(tab_surface(tab, colors, card))
+        .children(state.in_hand.then(|| drag_placeholder(colors)))
 }
 
-struct TabChildren {
-    display: String,
-    device: Option<AnyElement>,
-    agent_indicator: Option<AnyElement>,
-    ai_indicator: Option<AnyElement>,
-    suffix: Option<AnyElement>,
-    mirror: Option<AnyElement>,
-    close: Option<AnyElement>,
-    mark: Option<AnyElement>,
+/// A tab's content, left to right, built once for every strip.
+///
+/// [`Self::for_tab`] lowers everything [`TabData`] decides. The two controls
+/// are the host's, because their wiring and focus handling differ per strip.
+pub struct TabContent {
+    pub display: String,
+    pub device: Option<AnyElement>,
+    pub agent_indicator: Option<AnyElement>,
+    pub ai_indicator: Option<AnyElement>,
+    pub suffix: Option<AnyElement>,
+    pub mirror: Option<AnyElement>,
+    pub close: Option<AnyElement>,
+    pub mark: Option<AnyElement>,
 }
 
-impl TabChildren {
+impl TabContent {
+    /// The marks, title and suffix `tab` shows, with no controls yet.
+    #[must_use]
+    pub fn for_tab(tab: &TabData, colors: &TabBarColors) -> Self {
+        // No column budget here. The label is a flex child with `truncate`, so
+        // it already ends in an ellipsis exactly where the tab runs out of
+        // room; pre-cutting it to a fixed 22-column slot only made every title
+        // shorter than the space it had, which is what it looked like.
+        let display = tab.title.clone();
+        let agent_indicator = tab.agent_active.then(|| agent_active_glyph(colors.accent));
+        let device =
+            tab.device.as_ref().map(|device| tab_device_glyph(device, colors.accent, colors.text));
+        let ai_indicator = tab
+            .ai_indicator
+            .map(|color| div().size(px(6.0)).rounded_full().bg(color).mr_2().into_any_element());
+        let suffix = tab.context_suffix.as_ref().map(|suffix| {
+            div().text_color(suffix.color).child(suffix.text.clone()).into_any_element()
+        });
+        // The active mark, in the workspace's effective accent — the same
+        // color the pill dot wears, so it stays a muted gray until a project
+        // names the workspace and takes its palette color. Only the
+        // window-focused region's shown tab wears it: other regions' shown
+        // tabs keep the raised card (their open-tab marker) but go quiet, so
+        // the mark answers "where is my keyboard" while the card answers
+        // "which tab is open here".
+        let mark = tab.is_focused().then(|| focus_mark(tab.group_accent.unwrap_or(colors.accent)));
+        Self {
+            display,
+            device,
+            agent_indicator,
+            ai_indicator,
+            suffix,
+            mirror: None,
+            close: None,
+            mark,
+        }
+    }
+
+    /// This content with the host's mirror and close controls, which trail it.
+    #[must_use]
+    pub fn with_controls(self, mirror: Option<AnyElement>, close: Option<AnyElement>) -> Self {
+        Self { mirror, close, ..self }
+    }
+
     /// The tab's content, left to right.
-    fn attach(self, tab: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    #[must_use]
+    pub fn attach(self, tab: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
         tab.children(self.mark)
             .children(self.device)
             .children(self.agent_indicator)
@@ -494,6 +716,131 @@ impl TabChildren {
             .children(self.suffix)
             .children(self.mirror)
             .children(self.close)
+    }
+}
+
+/// The label of a project pill: the grab surface that names the workspace.
+///
+/// The host adds its press, drag and click wiring; the Beads button is a
+/// sibling ([`project_pill_beads`]) so it stays outside this grab surface.
+#[must_use]
+pub fn project_pill_label(
+    id: ElementId,
+    badge: &GroupBadge,
+    colors: &TabBarColors,
+) -> gpui::Stateful<gpui::Div> {
+    let hover_bg = colors.gradient_top;
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(badge.accessible_label())
+        .min_w(px(0.0))
+        .truncate()
+        .flex()
+        .items_center()
+        .px_2()
+        .h_full()
+        .text_color(colors.active_text)
+        .text_xs()
+        .cursor_grab()
+        .hover(move |style| style.rounded(px(4.0)).bg(hover_bg))
+        .child(div().truncate().child(badge.label.clone()))
+}
+
+/// The Beads button that replaces a pill's identity dot once its workspace
+/// has a detected board. The host adds its hover, press and click wiring.
+#[must_use]
+pub fn project_pill_beads(
+    id: ElementId,
+    badge: &GroupBadge,
+    colors: &TabBarColors,
+) -> gpui::Stateful<gpui::Div> {
+    let hover_bg = colors.gradient_top;
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(format!("Open {} Beads board", badge.label))
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(26.0))
+        .h_full()
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover_bg))
+        // The workspace's own accent, so a Beads pill still carries its
+        // identity color where the dot would sit.
+        .child(beads_graph_icon(badge.accent))
+}
+
+/// A project pill: the framed header, its Beads button or else the identity
+/// dot, then the label. `separated` insets a pill that follows another group.
+#[must_use]
+pub fn project_pill(
+    badge: &GroupBadge,
+    separated: bool,
+    beads: Option<gpui::Stateful<gpui::Div>>,
+    label: gpui::Stateful<gpui::Div>,
+) -> AnyElement {
+    let lead =
+        beads.map_or_else(|| workspace_pill_dot(badge.accent), IntoElement::into_any_element);
+    project_header(badge.accent, separated).child(lead).child(label).into_any_element()
+}
+
+/// One position in a strip's run of cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StripSlot {
+    /// A landing gap, painted only while the drop motion has it open.
+    Gap(GapSlot),
+    /// The project pill heading the tab at this host index.
+    Badge(usize),
+    /// The tab at this host index.
+    Tab(usize),
+}
+
+/// The order one run of tabs is lowered in, for every strip.
+///
+/// Each tab is `(host index, session, whether it heads a project group)`. A
+/// tab is preceded by the gap that opens before its whole group, its pill if
+/// it heads one, and the gap that opens before the tab itself; a tab without a
+/// session has no gaps. The run ends with the gap after its last tab, or with
+/// `empty` when it has no tabs at all.
+#[must_use]
+pub fn strip_slots(
+    tabs: impl IntoIterator<Item = (usize, Option<SessionId>, bool)>,
+    empty: Option<GapSlot>,
+) -> Vec<StripSlot> {
+    let mut slots = Vec::new();
+    let mut trailing = empty;
+    for (index, session, heads_group) in tabs {
+        slots.extend(session.map(|id| StripSlot::Gap(GapSlot::BeforeGroup(id))));
+        if heads_group {
+            slots.push(StripSlot::Badge(index));
+        }
+        slots.extend(session.map(|id| StripSlot::Gap(GapSlot::Before(id))));
+        slots.push(StripSlot::Tab(index));
+        trailing = session.map(GapSlot::After);
+    }
+    slots.extend(trailing.map(StripSlot::Gap));
+    slots
+}
+
+/// The landing gaps of one strip for one frame: what [`StripSlot::Gap`]
+/// lowers to. `full` is one tab's width there, so an open gap is the slot a
+/// dropped tab fills.
+pub struct DropGaps<'a> {
+    pub motion: &'a TabDropMotion,
+    pub painted: &'a PaintedTabs,
+    pub colors: &'a TabBarColors,
+    pub full: f32,
+    pub now: std::time::Instant,
+}
+
+impl DropGaps<'_> {
+    /// The gap at `slot` at its current width, or nothing while it is shut.
+    #[must_use]
+    pub fn at(&self, slot: GapSlot) -> Option<AnyElement> {
+        let open = self.motion.gap(slot, self.now);
+        (open > 0.0).then(|| drop_gap(self.full * open, self.colors, self.painted, slot))
     }
 }
 
@@ -1016,34 +1363,16 @@ impl TitlebarView {
         if Self::focus_next_or_previous(event, window, cx) {
             return;
         }
-        let key = event.keystroke.key.as_str();
-        let modifiers = event.keystroke.modifiers;
-        let left = matches!(key, "left" | "arrowleft");
-        let arrow = left || matches!(key, "right" | "arrowright");
-        if modifiers.control && modifiers.shift && arrow {
-            let (start, end) = self.group_of(index);
-            let to = if left { index.saturating_sub(1) } else { index + 1 };
-            if to != index && (start..end).contains(&to) {
+        match tab_key(event, index, self.group_of(index), self.tabs.len()) {
+            Some(TabKey::Reorder(to)) if to != index => {
                 self.move_tab(index, to);
                 cx.emit(TitlebarEvent::ReorderTab { from: index, to });
                 self.focus_tab(to, window, cx);
                 cx.notify();
             }
-            return;
-        }
-        if arrow && !modifiers.control && !modifiers.alt && !modifiers.platform {
-            let to = if left {
-                index.saturating_sub(1)
-            } else {
-                (index + 1).min(self.tabs.len().saturating_sub(1))
-            };
-            if to != index {
-                self.focus_tab(to, window, cx);
-            }
-            return;
-        }
-        if matches!(key, "enter" | "space") {
-            self.select(index, TabActivationSource::Keyboard, cx);
+            Some(TabKey::Focus(to)) if to != index => self.focus_tab(to, window, cx),
+            Some(TabKey::Select) => self.select(index, TabActivationSource::Keyboard, cx),
+            _ => {}
         }
     }
 
@@ -1243,51 +1572,15 @@ impl TitlebarView {
         })
     }
 
-    /// Base tab background before the attention flash is blended in.
-    fn tab_base_bg(&self, tab: &TabData, is_hovered: bool) -> Rgba {
-        if tab.is_active() {
-            self.colors.active_bg
-        } else if is_hovered {
-            let bg = self.colors.bg;
-            Rgba {
-                r: (bg.r + 0.04).min(1.0),
-                g: (bg.g + 0.04).min(1.0),
-                b: (bg.b + 0.04).min(1.0),
-                a: bg.a,
-            }
-        } else {
-            // Resting tabs paint no card, so this only serves as the flash
-            // blend's base — the strip's own background.
-            self.colors.bg
-        }
-    }
-
-    fn render_tab_close(&self, close: TabClose<'_>, cx: &mut Context<Self>) -> AnyElement {
-        let TabClose { index, id: tab_id, title, foreground: fg, visible, focused } = close;
-        let Some(focus) = self.tab_close_focus_handles.get(index).cloned() else {
-            return div().into_any_element();
-        };
-        div()
-            .id((tab_id, "close"))
-            .role(Role::Button)
-            .aria_label(format!("Close {title}"))
-            .track_focus(&focus)
-            // The close glyph never shrinks: a narrowing tab compresses its
-            // title instead, so the × stays whole.
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .overflow_hidden()
-            // Collapse to zero width while hidden so a resting tab spends the
-            // room on its title; the node stays mounted for focus stability.
-            .w(if visible { px(14.0) } else { px(0.0) })
-            .when(visible, gpui::Styled::ml_1)
-            .opacity(if visible { 1.0 } else { 0.0 })
-            .text_color(fg)
-            .when(focused, |this| this.bg(self.colors.accent).text_color(self.colors.active_text))
+    fn render_tab_close(
+        &self,
+        index: usize,
+        control: TabControl,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focus = control.focus.clone();
+        tab_control(control, &self.colors)
             .child("\u{00D7}")
-            .on_mouse_down(MouseButton::Left, |_, _win, ctx| ctx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, ctx| {
                 window.focus(&focus, ctx);
                 this.close(index, ctx);
@@ -1322,109 +1615,59 @@ impl TitlebarView {
     /// The hover-only magnifier beside a tab's close button, which opens the
     /// tab in a mirror window. Mounted like the close node, collapsed while
     /// hidden, so Tab traversal stays stable and focus can still reveal it.
-    fn render_tab_mirror(&self, close: TabClose<'_>, cx: &mut Context<Self>) -> AnyElement {
-        let TabClose { index, id: tab_id, title, foreground: fg, visible, focused } = close;
-        let Some(focus) = self.tab_mirror_focus_handles.get(index).cloned() else {
-            return div().into_any_element();
-        };
-        div()
-            .id((tab_id, "mirror"))
-            .role(Role::Button)
-            .aria_label(format!("Open {title} in a mirror window"))
-            .track_focus(&focus)
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .overflow_hidden()
-            .w(if visible { px(14.0) } else { px(0.0) })
-            .when(visible, gpui::Styled::ml_1)
-            .opacity(if visible { 1.0 } else { 0.0 })
-            .when(focused, |this| this.bg(self.colors.accent))
-            .child(magnifier_icon(if focused { self.colors.active_text } else { fg }))
-            .on_mouse_down(MouseButton::Left, |_, _win, ctx| ctx.stop_propagation())
+    fn render_tab_mirror(
+        &self,
+        index: usize,
+        control: TabControl,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let color = if control.focused { self.colors.active_text } else { control.foreground };
+        tab_control(control, &self.colors)
+            .child(magnifier_icon(color))
             .on_click(
                 cx.listener(move |_, _, _window, ctx| ctx.emit(TitlebarEvent::MirrorTab(index))),
             )
-            .on_key_down(cx.listener(move |_, event: &KeyDownEvent, window, ctx| {
+            // GPUI turns the release of Enter or Space into `on_click`.
+            .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, ctx| {
                 ctx.stop_propagation();
-                if Self::focus_next_or_previous(event, window, ctx) {
-                    return;
-                }
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    ctx.emit(TitlebarEvent::MirrorTab(index));
-                }
+                Self::focus_next_or_previous(event, window, ctx);
             }))
             .into_any_element()
     }
 
-    fn render_tab_children(&self, render: TabRender<'_>, cx: &mut Context<Self>) -> TabChildren {
+    fn render_tab_children(&self, render: TabRender<'_>, cx: &mut Context<Self>) -> TabContent {
         let TabRender { index, tab, foreground, id, focused, control_focus } = render;
         let close_focused = control_focus == TabControlFocus::Close;
         let mirror_focused = control_focus == TabControlFocus::Mirror;
-        // No column budget here. The label is a flex child with `truncate`, so
-        // it already ends in an ellipsis exactly where the tab runs out of
-        // room; pre-cutting it to a fixed 22-column slot only made every title
-        // shorter than the space it had, which is what it looked like.
-        let display = tab.title.clone();
-        let agent_indicator = tab.agent_active.then(|| agent_active_glyph(self.colors.accent));
-        let device = tab
-            .device
-            .as_ref()
-            .map(|device| tab_device_glyph(device, self.colors.accent, self.colors.text));
-        let ai_indicator = tab
-            .ai_indicator
-            .map(|color| div().size(px(6.0)).rounded_full().bg(color).mr_2().into_any_element());
-        let suffix = tab.context_suffix.as_ref().map(|suffix| {
-            div().text_color(suffix.color).child(suffix.text.clone()).into_any_element()
-        });
         let visible =
             tab.is_focused() || self.hovered_tab == Some(index) || focused || close_focused;
-        let mirror = Some(self.render_tab_mirror(
-            TabClose {
-                index,
-                id: id.clone(),
-                title: &tab.title,
+        let control = |handles: &[FocusHandle], name: &'static str, label, shown, has_focus| {
+            Some(TabControl {
+                id: ElementId::from((id.clone(), name)),
+                label,
+                focus: handles.get(index)?.clone(),
                 foreground,
-                visible: self.hovered_tab == Some(index) || mirror_focused,
-                focused: mirror_focused,
-            },
-            cx,
-        ));
-        let close = Some(self.render_tab_close(
-            TabClose {
-                index,
-                id: id.clone(),
-                title: &tab.title,
-                foreground,
-                visible,
-                focused: close_focused,
-            },
-            cx,
-        ));
-        // The active mark, in the workspace's effective accent — the same
-        // color the pill dot wears, so it stays a muted gray until a project
-        // names the workspace and takes its palette color. Only the
-        // window-focused region's shown tab wears it: other regions' shown
-        // tabs keep the raised card (their open-tab marker) but go quiet, so
-        // the mark answers "where is my keyboard" while the card answers
-        // "which tab is open here".
-        let mark =
-            tab.is_focused().then(|| focus_mark(tab.group_accent.unwrap_or(self.colors.accent)));
-        TabChildren { display, device, agent_indicator, ai_indicator, suffix, mirror, close, mark }
-    }
-
-    /// The Tab-key focus ring: an absolute child, not a border, because a
-    /// border is a box inset that would shift the card and its outline 2px
-    /// inside the slot the bridge below is painted for.
-    fn keyboard_focus_ring(&self) -> AnyElement {
-        div()
-            .absolute()
-            .inset_0()
-            .rounded_t(px(6.0))
-            .border_2()
-            .border_color(self.colors.accent)
-            .into_any_element()
+                visible: shown,
+                focused: has_focus,
+            })
+        };
+        let mirror = control(
+            &self.tab_mirror_focus_handles,
+            "mirror",
+            format!("Open {} in a mirror window", tab.title),
+            self.hovered_tab == Some(index) || mirror_focused,
+            mirror_focused,
+        )
+        .map(|control| self.render_tab_mirror(index, control, cx));
+        let close = control(
+            &self.tab_close_focus_handles,
+            "close",
+            format!("Close {}", tab.title),
+            visible,
+            close_focused,
+        )
+        .map(|control| self.render_tab_close(index, control, cx));
+        TabContent::for_tab(tab, &self.colors).with_controls(mirror, close)
     }
 
     fn render_tab(
@@ -1435,8 +1678,6 @@ impl TitlebarView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_hovered = self.hovered_tab == Some(index);
-        let base_bg = self.tab_base_bg(tab, is_hovered);
-        let bg = flash_blend(base_bg, self.colors.accent, tab.tab_flash);
         let fg = tab_foreground(tab, &self.colors);
         let tab_id = ElementId::from(tab.accessibility_id.clone());
         let Some(tab_focus) = self.tab_focus_handles.get(index).cloned() else {
@@ -1457,38 +1698,13 @@ impl TitlebarView {
             cx,
         );
 
-        let mut tab_el = div()
-            .id(tab_id)
-            .role(Role::Tab)
-            .aria_label(tab_accessible_label(tab))
-            .aria_selected(tab.is_active())
+        let state = TabCellState { in_hand: dragging, hovered: is_hovered };
+        let mut tab_el = tab_cell(tab_id, tab, &self.colors, state)
             .aria_position_in_set(index + 1)
             .aria_size_of_set(self.tabs.len())
             .track_focus(&tab_focus)
-            .relative()
-            .flex()
-            .items_center()
-            // A tab takes an equal share of the strip: with room to spare the
-            // tabs grow into it rather than leaving the band empty, and in a
-            // narrow group bar they shrink, truncating the flexed title while
-            // the close button stays whole — instead of the bar's clip slicing
-            // glyphs in half.
-            .flex_grow(1.0)
-            .flex_shrink_1()
-            .flex_basis(px(TAB_WIDTH))
-            .min_w(px(tab_min_width(tab)))
-            .max_w(px(TAB_MAX_WIDTH))
-            .overflow_hidden()
-            .h_full()
-            .px_2()
-            .text_color(fg)
-            .text_xs();
-        let show_card = !dragging && (tab.is_active() || is_hovered || tab.tab_flash.is_some());
-        tab_el = tab_el
-            .children(tab_surface(tab, &self.colors, show_card.then_some(bg)))
-            .children(dragging.then(|| drag_placeholder(&self.colors)))
             .children(self.tab_boundary_mark(index, tab));
-        tab_el = tab_el.children(focused.then(|| self.keyboard_focus_ring()));
+        tab_el = tab_el.children(focused.then(|| keyboard_focus_ring(&self.colors)));
         tab_el =
             tab_el.children(tab.session_id.map(|session_id| self.painted.tab_probe(session_id)));
         let ghost = TabDragGhost {
@@ -1545,10 +1761,9 @@ impl TitlebarView {
         &self,
         button: IconButton,
         cx: &mut Context<Self>,
-        on_click: impl Fn(&mut Context<Self>) + Clone + 'static,
+        on_click: impl Fn(&mut Context<Self>) + 'static,
     ) -> AnyElement {
         let hover_bg = self.colors.gradient_top;
-        let key_activate = on_click.clone();
         let IconButton { id, glyph, label, focus, focused } = button;
         div()
             .id(id)
@@ -1570,14 +1785,10 @@ impl TitlebarView {
                 win.focus(&focus, ctx);
                 on_click(ctx);
             }))
-            .on_key_down(cx.listener(move |_, event: &KeyDownEvent, win, ctx| {
+            // GPUI turns the release of Enter or Space into `on_click`.
+            .on_key_down(cx.listener(|_, event: &KeyDownEvent, win, ctx| {
                 ctx.stop_propagation();
-                if Self::focus_next_or_previous(event, win, ctx) {
-                    return;
-                }
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    key_activate(ctx);
-                }
+                Self::focus_next_or_previous(event, win, ctx);
             }))
             .into_any_element()
     }
@@ -1674,24 +1885,35 @@ impl TitlebarView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> (Vec<AnyElement>, Option<(SessionId, usize)>) {
-        let now = std::time::Instant::now();
-        // One tab's width of this group, so a gap is the slot a tab fills.
-        let full =
-            self.tab_geometry(start, self.tabs_origin_x()).1.clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH);
-        let gap = |slot: Option<GapSlot>| {
-            let open = slot.map_or(0.0, |slot| self.drop_motion.gap(slot, now));
-            let slot = slot?;
-            (open > 0.0).then(|| drop_gap(full * open, &self.colors, &self.painted, slot))
+        let gaps = DropGaps {
+            motion: &self.drop_motion,
+            painted: &self.painted,
+            colors: &self.colors,
+            // One tab's width of this group, so a gap is the slot a tab fills.
+            full: self
+                .tab_geometry(start, self.tabs_origin_x())
+                .1
+                .clamp(TAB_MIN_WIDTH, TAB_MAX_WIDTH),
+            now: std::time::Instant::now(),
         };
+        let run = (start..end).filter_map(|index| {
+            tabs.get(index).map(|tab| (index, tab.session_id, tab.badge.is_some()))
+        });
         let mut cells = Vec::new();
         let mut active = None;
-        for index in start..end {
+        for slot in strip_slots(run, None) {
+            let index = match slot {
+                StripSlot::Gap(gap) => {
+                    cells.extend(gaps.at(gap));
+                    continue;
+                }
+                StripSlot::Badge(index) => {
+                    cells.extend(self.group_badge_cell(index, index != start, tabs, cx));
+                    continue;
+                }
+                StripSlot::Tab(index) => index,
+            };
             let Some(tab) = tabs.get(index) else { continue };
-            cells.extend(gap(tab.session_id.map(GapSlot::BeforeGroup)));
-            if let Some(badge) = &tab.badge {
-                cells.push(self.render_group_badge(index, badge, index != start, cx));
-            }
-            cells.extend(gap(tab.session_id.map(GapSlot::Before)));
             if (tab.is_active() && active.is_none())
                 || self.tab_focus_handles.get(index).is_some_and(|focus| focus.is_focused(window))
                 || !matches!(self.tab_control_focus(index, window), TabControlFocus::None)
@@ -1700,10 +1922,19 @@ impl TitlebarView {
             }
             cells.push(self.render_tab(index, tab, window, cx));
         }
-        let last =
-            end.checked_sub(1).and_then(|last| tabs.get(last)).and_then(|tab| tab.session_id);
-        cells.extend(gap(last.map(GapSlot::After)));
         (cells, active)
+    }
+
+    /// The pill heading the tab at `index`, when that tab heads a group.
+    fn group_badge_cell(
+        &self,
+        index: usize,
+        separated: bool,
+        tabs: &[TabData],
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let badge = tabs.get(index)?.badge.as_ref()?;
+        Some(self.render_group_badge(index, badge, separated, cx))
     }
 
     /// Return to the last tab shown in this project.
@@ -1720,74 +1951,52 @@ impl TitlebarView {
                 .and_then(|id| bar.tabs.iter().position(|tab| tab.session_id == Some(id)))
                 .unwrap_or(index)
         };
-        let label = div()
-            .id(ElementId::from(format!("workspace-badge-{index}")))
-            .role(Role::Button)
-            .aria_label(badge.accessible_label())
-            .min_w(px(0.0))
-            .truncate()
-            .flex()
-            .items_center()
-            .px_2()
-            .h_full()
-            .text_color(self.colors.active_text)
-            .text_xs()
-            .cursor_grab()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _win, ctx| {
-                    // GPUI must also receive the press to arm `on_drag`.
-                    this.workspace_drag_armed = true;
-                    let pressed = target_index(this);
-                    ctx.emit(TitlebarEvent::ArmWorkspaceDrag(
-                        TitlebarWorkspaceDragSource::TabIndex(pressed, event.position),
-                    ));
-                }),
-            )
-            .on_drag(WorkspaceDragMarker, |_, _, _, cx| cx.new(|_| EmptyWorkspaceDragGhost))
-            .on_click(cx.listener(move |this, _, _window, ctx| {
-                this.select(target_index(this), TabActivationSource::Pointer, ctx);
-            }))
-            .hover(|style| style.rounded(px(4.0)).bg(self.colors.gradient_top))
-            .child(div().truncate().child(badge.label.clone()));
-        let mut row = project_header(badge.accent, separated);
-        if badge.beads {
+        let label = project_pill_label(
+            ElementId::from(format!("workspace-badge-{index}")),
+            badge,
+            &self.colors,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _win, ctx| {
+                // GPUI must also receive the press to arm `on_drag`.
+                this.workspace_drag_armed = true;
+                let pressed = target_index(this);
+                ctx.emit(TitlebarEvent::ArmWorkspaceDrag(TitlebarWorkspaceDragSource::TabIndex(
+                    pressed,
+                    event.position,
+                )));
+            }),
+        )
+        .on_drag(WorkspaceDragMarker, |_, _, _, cx| cx.new(|_| EmptyWorkspaceDragGhost))
+        .on_click(cx.listener(move |this, _, _window, ctx| {
+            this.select(target_index(this), TabActivationSource::Pointer, ctx);
+        }));
+        let beads = badge.beads.then(|| {
             let focus = self
                 .beads_focus_handles
                 .get(index)
                 .cloned()
                 .unwrap_or_else(|| self.focus_handle.clone());
-            row = row.child(
-                div()
-                    .id(ElementId::from(format!("workspace-beads-{index}")))
-                    .role(Role::Button)
-                    .aria_label(format!("Open {} Beads board", badge.label))
-                    .track_focus(&focus)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(26.0))
-                    .h_full()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(self.colors.gradient_top))
-                    .on_hover(cx.listener(move |_this, hovered: &bool, _window, ctx| {
-                        ctx.emit(TitlebarEvent::BeadsHover { index, hovered: *hovered });
-                    }))
-                    .on_mouse_down(MouseButton::Left, |_, _window, ctx| {
-                        ctx.stop_propagation();
-                    })
-                    .on_click(cx.listener(move |_this, _, window, ctx| {
-                        window.focus(&focus, ctx);
-                        ctx.emit(TitlebarEvent::ToggleBeadsBoard { index });
-                    }))
-                    // The workspace's own accent, so a Beads pill still
-                    // carries its identity color where the dot would sit.
-                    .child(beads_graph_icon(badge.accent)),
-            );
-        } else {
-            row = row.child(workspace_pill_dot(badge.accent));
-        }
-        row.child(label).into_any_element()
+            project_pill_beads(
+                ElementId::from(format!("workspace-beads-{index}")),
+                badge,
+                &self.colors,
+            )
+            .track_focus(&focus)
+            .on_hover(cx.listener(move |_this, hovered: &bool, _window, ctx| {
+                ctx.emit(TitlebarEvent::BeadsHover { index, hovered: *hovered });
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _window, ctx| {
+                ctx.stop_propagation();
+            })
+            .on_key_down(stop_activation_key)
+            .on_click(cx.listener(move |_this, _, window, ctx| {
+                window.focus(&focus, ctx);
+                ctx.emit(TitlebarEvent::ToggleBeadsBoard { index });
+            }))
+        });
+        project_pill(badge, separated, beads, label)
     }
 
     /// Render pills for top-row workspace regions that have no tabs yet.
@@ -1890,6 +2099,7 @@ impl TitlebarView {
                     .on_mouse_down(MouseButton::Left, |_, _window, ctx| {
                         ctx.stop_propagation();
                     })
+                    .on_key_down(stop_activation_key)
                     .on_click(cx.listener(move |_this, _, window, ctx| {
                         window.focus(&focus, ctx);
                         ctx.emit(TitlebarEvent::ToggleStandaloneBeadsBoard(workspace_id));
@@ -2104,6 +2314,78 @@ mod tests {
         });
         cx.update(|_| {});
         (bar, log)
+    }
+
+    /// Both strips lower a run through this one order: a tab's group gap, its
+    /// pill, its own gap, the tab, and one gap after the run's last tab.
+    #[test]
+    fn a_run_is_lowered_in_one_order_for_every_strip() {
+        use super::{StripSlot, strip_slots};
+        use crate::tab_drop_motion::GapSlot;
+
+        let (first, second) = (SessionId::new(), SessionId::new());
+        let gap = StripSlot::Gap;
+        let run = [(4, Some(first), true), (5, Some(second), false)];
+        assert_eq!(
+            strip_slots(run, None),
+            vec![
+                gap(GapSlot::BeforeGroup(first)),
+                StripSlot::Badge(4),
+                gap(GapSlot::Before(first)),
+                StripSlot::Tab(4),
+                gap(GapSlot::BeforeGroup(second)),
+                gap(GapSlot::Before(second)),
+                StripSlot::Tab(5),
+                gap(GapSlot::After(second)),
+            ]
+        );
+
+        // A bar with no tabs can still be dropped on: its one gap is its own.
+        let workspace = WorkspaceId::new();
+        let empty = Some(GapSlot::Empty(workspace));
+        assert_eq!(strip_slots([], empty), vec![gap(GapSlot::Empty(workspace))]);
+        assert_eq!(strip_slots([], None), vec![]);
+        // With tabs, the trailing gap follows the last tab, never the bar's.
+        assert_eq!(
+            strip_slots([(0, Some(first), false)], empty).last(),
+            Some(&gap(GapSlot::After(first)))
+        );
+        // A tab no session backs has nowhere to land a drop.
+        assert_eq!(
+            strip_slots([(0, None, true)], empty),
+            vec![StripSlot::Badge(0), StripSlot::Tab(0)]
+        );
+    }
+
+    /// One rule decides the raised card for both strips: the shown tab and a
+    /// flashing tab always have one, a resting tab only under a hover its host
+    /// tracks, and the flash blends from whichever tone the card would wear.
+    #[test]
+    fn the_card_under_a_tab_follows_one_rule_in_both_strips() {
+        use super::{tab_card_fill, tab_hover_tone};
+        use crate::tab_bar::flash_blend;
+
+        let colors = TabBarColors::from(&minimal_dark().chrome);
+        let resting = TabData::new("rest");
+        assert_eq!(tab_card_fill(&resting, &colors, false), None);
+        assert_eq!(tab_card_fill(&resting, &colors, true), Some(tab_hover_tone(&colors)));
+
+        let mut shown = TabData::new("shown");
+        shown.shown = TabShown::Shown;
+        assert_eq!(tab_card_fill(&shown, &colors, false), Some(colors.active_bg));
+        assert_eq!(tab_card_fill(&shown, &colors, true), Some(colors.active_bg));
+
+        let mut flashing = TabData::new("bell");
+        flashing.tab_flash = Some(1.0);
+        assert_eq!(
+            tab_card_fill(&flashing, &colors, false),
+            Some(flash_blend(colors.bg, colors.accent, Some(1.0)))
+        );
+        shown.tab_flash = Some(0.5);
+        assert_eq!(
+            tab_card_fill(&shown, &colors, false),
+            Some(flash_blend(colors.active_bg, colors.accent, Some(0.5)))
+        );
     }
 
     #[test]
@@ -2379,6 +2661,71 @@ mod tests {
             assert_eq!(bar.tabs()[2].title, "tab-2");
         });
         assert_eq!(log.lock().unwrap().as_slice(), &[TitlebarEvent::ReorderTab { from: 0, to: 1 }]);
+    }
+
+    /// The titlebar under a root that counts the presses reaching it, which is
+    /// where the window sends a key on to the terminal.
+    struct KeyHost {
+        bar: Entity<TitlebarView>,
+        leaked: usize,
+    }
+
+    impl gpui::Render for KeyHost {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::prelude::*;
+
+            gpui::div()
+                .size_full()
+                .on_key_down(cx.listener(|host, _: &gpui::KeyDownEvent, _, _| host.leaked += 1))
+                .child(self.bar.clone())
+        }
+    }
+
+    // @lat: [[test#GPUI Client Headless Suites#Titlebar controls answer Enter once]]
+    #[gpui::test]
+    fn enter_activates_a_control_once_and_is_never_typed(cx: &mut TestAppContext) {
+        let (bar, log) = titlebar_with_tabs(1, cx);
+        let workspace_id = WorkspaceId::new();
+        let stops = bar.update(cx, |bar, cx| {
+            let badge =
+                GroupBadge { label: "scribe".to_owned(), accent: bar.colors.accent, beads: true };
+            let mut tabs = bar.tabs.clone();
+            tabs[0].badge = Some(badge.clone());
+            bar.set_tabs(tabs, cx);
+            bar.set_standalone_badges(
+                vec![StandaloneBadge { workspace_id, region_x: 600.0, badge }],
+                cx,
+            );
+            bar.set_show_equalize(true, cx);
+            [
+                (bar.tab_mirror_focus_handles[0].clone(), TitlebarEvent::MirrorTab(0)),
+                (bar.equalize_focus_handle.clone(), TitlebarEvent::Equalize),
+                (bar.beads_focus_handles[0].clone(), TitlebarEvent::ToggleBeadsBoard { index: 0 }),
+                (
+                    bar.standalone_beads_focus_handles[0].clone(),
+                    TitlebarEvent::ToggleStandaloneBeadsBoard(workspace_id),
+                ),
+            ]
+        });
+        let (host, visual) = cx.add_window_view(|_, _| KeyHost { bar, leaked: 0 });
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        for (focus, event) in stops {
+            log.lock().unwrap().clear();
+            visual.update(|window, app| window.focus(&focus, app));
+            visual.run_until_parked();
+            visual.simulate_event(gpui::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            visual.simulate_event(gpui::KeyUpEvent { keystroke: keystroke.clone() });
+            assert_eq!(*log.lock().unwrap(), [event]);
+            assert_eq!(host.read_with(visual, |host, _| host.leaked), 0, "{event:?} was typed");
+        }
     }
 
     #[gpui::test]

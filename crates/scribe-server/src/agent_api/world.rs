@@ -88,6 +88,10 @@ pub struct CapturedSession {
     pub title: Option<String>,
     pub cwd: Option<PathBuf>,
     pub ai_state: Option<AiProcessState>,
+    /// The session's launch-time hint, copied as it stands. `agent_session`
+    /// reports the live state's provider when there is one and this
+    /// otherwise, which is the rule `SessionList` and handoff apply before
+    /// they send, so an agent is told the same provider a window is.
     pub ai_provider_hint: Option<AiProvider>,
     pub task_label: Option<String>,
     /// Filled by [`capture`] from the workspace tree; copy callbacks leave it

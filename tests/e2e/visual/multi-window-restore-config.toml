@@ -1,0 +1,8 @@
+# Server config seeded through SCRIBE_EXTRA_CONFIG for
+# tests/e2e/visual/multi-window-restore.sh.
+#
+# The container runs the server as root, where the Program Resume Protocol is
+# off unless the user opts in. It is seeded before the server starts because a
+# spawn is held to the config the server has applied, not to the file.
+[terminal.program_resume]
+allow_root = true

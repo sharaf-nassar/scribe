@@ -26,7 +26,7 @@ use scribe_pty::graphics_framing::{
 use scribe_server::session_manager::build_term_config;
 use scribe_server::terminal_image_state::{
     ImageStorageClassCounters, ImageStorageCounters, ImageStorageDigests, ImageStorageOwnership,
-    ProductionTerminalFeed, PtyReaderIngressRejection, PtyTerminalImageState,
+    ProductionTerminalFeed, PtyReaderIngress, PtyReaderIngressRejection, PtyTerminalImageState,
     SessionTerminalCommit, SessionTerminalError, SessionTerminalOutput, SessionTerminalState,
     StorageAllocationClass, StorageLedgerOperation, StorageLedgerScope,
     StorageLedgerValidationFault, StorageSnapshotValidationFault, TerminalImageBoundary,
@@ -1100,8 +1100,6 @@ async fn verify_completed_kitty() -> Result<(usize, usize), String> {
     let expected_rgba = [255, 0, 0, 255, 0, 255, 0, 255];
     if measured.requested_peak != 1_043
         || owner.pending_kitty_requested != 0
-        || owner.completed_kitty_requested != 0
-        || owner.completed_kitty_observed != 0
         || owner.kitty_decoded_requested != 8
         || owner.kitty_decoded_observed < owner.kitty_decoded_requested
         || digests.kitty_decoded != digest(&expected_rgba)
@@ -2323,9 +2321,7 @@ fn verify_cross_session_exact(
         || replacement_process.reserve_before_allocation_calls != 37
         || replacement_process.observed_reconciliations != 28
         || !replacement_classes_exact
-        || first_owner.completed_kitty_requested != 0
         || first_owner.kitty_decoded_requested != 4
-        || first_digests.completed_kitty != 0
         || first_digests.kitty_decoded != 626_081_712_147_647_002
         || setup_second_owner.sixel_body_requested != 1
         || setup_second_owner.sixel_decoded_requested != 24
@@ -3006,7 +3002,7 @@ fn verify_work_admission() -> Result<WorkAdmissionEvidence, String> {
         matches!(
             output,
             SessionTerminalOutput::Image {
-                boundary: TerminalImageBoundary::Failure(failure),
+                boundary: TerminalImageBoundary::Failure { framing: failure, .. },
                 ..
             } if failure.category == GraphicsFailureCategory::QuotaExceeded
         )
@@ -3236,7 +3232,7 @@ fn verify_oversized_kitty_chunk() -> Result<(), String> {
     let individual_chunk_rejected = matches!(
         oversized_commit.outputs.as_slice(),
         [SessionTerminalOutput::Image {
-            boundary: TerminalImageBoundary::Failure(failure),
+            boundary: TerminalImageBoundary::Failure { framing: failure, .. },
             ..
         }] if failure.category == scribe_pty::graphics_framing::GraphicsFailureCategory::QuotaExceeded
     );
@@ -3262,7 +3258,7 @@ fn verify_kitty_chunk_count() -> Result<u64, String> {
         count_rejection.outputs.as_slice(),
         [SessionTerminalOutput::Image {
             sequence,
-            boundary: TerminalImageBoundary::Failure(failure),
+            boundary: TerminalImageBoundary::Failure { framing: failure, .. },
             ..
         }] if sequence.0 == 32_769
             && failure.category
@@ -3435,7 +3431,7 @@ fn verify_kitty_control_repeats() -> Result<(bool, bool), String> {
     let conflicting_controls_rejected = matches!(
         conflict_final.outputs.as_slice(),
         [SessionTerminalOutput::Image {
-            boundary: TerminalImageBoundary::Failure(failure),
+            boundary: TerminalImageBoundary::Failure { framing: failure, .. },
             ..
         }] if failure.category
             == scribe_pty::graphics_framing::GraphicsFailureCategory::MalformedControl
@@ -3617,7 +3613,7 @@ async fn route(
     bytes: Vec<u8>,
 ) -> Result<SessionTerminalCommit, String> {
     process_pty_reader_ingress(
-        session,
+        PtyReaderIngress { terminal_images: session, images_enabled: true },
         bytes,
         |_| {},
         |_observer, _bytes, image_result| async move { (image_result, None) },
@@ -3637,7 +3633,7 @@ async fn route_observed(
     let rejection_sink = Rc::clone(&client);
     let term_sink = Rc::clone(&term);
     let result = process_pty_reader_ingress(
-        session,
+        PtyReaderIngress { terminal_images: session, images_enabled: true },
         bytes,
         move |bytes| client_sink.borrow_mut().observe(bytes),
         move |observer, bytes, mut image_result| async move {

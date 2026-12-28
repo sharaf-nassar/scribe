@@ -1834,10 +1834,12 @@ impl SseDecode for crate::api::simple::Failure {
         let mut var_code = <crate::api::simple::FailureCode>::sse_decode(deserializer);
         let mut var_message = <String>::sse_decode(deserializer);
         let mut var_fingerprint = <Option<String>>::sse_decode(deserializer);
+        let mut var_inputUncertain = <bool>::sse_decode(deserializer);
         return crate::api::simple::Failure {
             code: var_code,
             message: var_message,
             fingerprint: var_fingerprint,
+            input_uncertain: var_inputUncertain,
         };
     }
 }
@@ -1854,15 +1856,18 @@ impl SseDecode for crate::api::simple::FailureCode {
             4 => crate::api::simple::FailureCode::Closed,
             5 => crate::api::simple::FailureCode::StaleScene,
             6 => crate::api::simple::FailureCode::Refused,
-            7 => crate::api::simple::FailureCode::Authentication,
-            8 => crate::api::simple::FailureCode::Credential,
-            9 => crate::api::simple::FailureCode::Connection,
-            10 => crate::api::simple::FailureCode::Address,
-            11 => crate::api::simple::FailureCode::Pin,
-            12 => crate::api::simple::FailureCode::InvalidText,
-            13 => crate::api::simple::FailureCode::InvalidSize,
-            14 => crate::api::simple::FailureCode::InputUncertain,
-            15 => crate::api::simple::FailureCode::Image,
+            7 => crate::api::simple::FailureCode::SessionEnded,
+            8 => crate::api::simple::FailureCode::Authentication,
+            9 => crate::api::simple::FailureCode::Credential,
+            10 => crate::api::simple::FailureCode::Connection,
+            11 => crate::api::simple::FailureCode::Address,
+            12 => crate::api::simple::FailureCode::Pin,
+            13 => crate::api::simple::FailureCode::InvalidText,
+            14 => crate::api::simple::FailureCode::InvalidSize,
+            15 => crate::api::simple::FailureCode::InputUncertain,
+            16 => crate::api::simple::FailureCode::Image,
+            17 => crate::api::simple::FailureCode::AccessDenied,
+            18 => crate::api::simple::FailureCode::NotReady,
             _ => unreachable!("Invalid variant for FailureCode: {}", inner),
         };
     }
@@ -2915,6 +2920,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::simple::Failure {
             self.code.into_into_dart().into_dart(),
             self.message.into_into_dart().into_dart(),
             self.fingerprint.into_into_dart().into_dart(),
+            self.input_uncertain.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2938,15 +2944,18 @@ impl flutter_rust_bridge::IntoDart for crate::api::simple::FailureCode {
             Self::Closed => 4.into_dart(),
             Self::StaleScene => 5.into_dart(),
             Self::Refused => 6.into_dart(),
-            Self::Authentication => 7.into_dart(),
-            Self::Credential => 8.into_dart(),
-            Self::Connection => 9.into_dart(),
-            Self::Address => 10.into_dart(),
-            Self::Pin => 11.into_dart(),
-            Self::InvalidText => 12.into_dart(),
-            Self::InvalidSize => 13.into_dart(),
-            Self::InputUncertain => 14.into_dart(),
-            Self::Image => 15.into_dart(),
+            Self::SessionEnded => 7.into_dart(),
+            Self::Authentication => 8.into_dart(),
+            Self::Credential => 9.into_dart(),
+            Self::Connection => 10.into_dart(),
+            Self::Address => 11.into_dart(),
+            Self::Pin => 12.into_dart(),
+            Self::InvalidText => 13.into_dart(),
+            Self::InvalidSize => 14.into_dart(),
+            Self::InputUncertain => 15.into_dart(),
+            Self::Image => 16.into_dart(),
+            Self::AccessDenied => 17.into_dart(),
+            Self::NotReady => 18.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -3499,6 +3508,7 @@ impl SseEncode for crate::api::simple::Failure {
         <crate::api::simple::FailureCode>::sse_encode(self.code, serializer);
         <String>::sse_encode(self.message, serializer);
         <Option<String>>::sse_encode(self.fingerprint, serializer);
+        <bool>::sse_encode(self.input_uncertain, serializer);
     }
 }
 
@@ -3514,15 +3524,18 @@ impl SseEncode for crate::api::simple::FailureCode {
                 crate::api::simple::FailureCode::Closed => 4,
                 crate::api::simple::FailureCode::StaleScene => 5,
                 crate::api::simple::FailureCode::Refused => 6,
-                crate::api::simple::FailureCode::Authentication => 7,
-                crate::api::simple::FailureCode::Credential => 8,
-                crate::api::simple::FailureCode::Connection => 9,
-                crate::api::simple::FailureCode::Address => 10,
-                crate::api::simple::FailureCode::Pin => 11,
-                crate::api::simple::FailureCode::InvalidText => 12,
-                crate::api::simple::FailureCode::InvalidSize => 13,
-                crate::api::simple::FailureCode::InputUncertain => 14,
-                crate::api::simple::FailureCode::Image => 15,
+                crate::api::simple::FailureCode::SessionEnded => 7,
+                crate::api::simple::FailureCode::Authentication => 8,
+                crate::api::simple::FailureCode::Credential => 9,
+                crate::api::simple::FailureCode::Connection => 10,
+                crate::api::simple::FailureCode::Address => 11,
+                crate::api::simple::FailureCode::Pin => 12,
+                crate::api::simple::FailureCode::InvalidText => 13,
+                crate::api::simple::FailureCode::InvalidSize => 14,
+                crate::api::simple::FailureCode::InputUncertain => 15,
+                crate::api::simple::FailureCode::Image => 16,
+                crate::api::simple::FailureCode::AccessDenied => 17,
+                crate::api::simple::FailureCode::NotReady => 18,
                 _ => {
                     unimplemented!("");
                 }

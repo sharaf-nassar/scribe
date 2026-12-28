@@ -19,8 +19,10 @@
 //! holds a displaced state.
 
 use gpui::{AnyElement, Rgba, div, prelude::*, px};
+use scribe_common::protocol::ShareEndReason;
 use scribe_common::theme::ChromeColors;
 
+use crate::share::share_end_notice;
 use crate::tab_bar::srgba;
 
 /// What a displaced client renders after `WindowTakenOver`. Holds only the new
@@ -30,25 +32,66 @@ use crate::tab_bar::srgba;
 pub struct LostControlState {
     /// New controller's device name (or "this machine" for a local reclaim).
     device_name: String,
+    /// Why the share this remote window was in ended, when that is how it lost
+    /// the window.
+    ended: Option<ShareEndReason>,
 }
 
 impl LostControlState {
     #[must_use]
     pub fn new(device_name: String) -> Self {
-        Self { device_name }
+        Self { device_name, ended: None }
+    }
+
+    /// The same, for a window lost because its share ended for `reason`.
+    #[must_use]
+    pub fn after_share(device_name: String, reason: Option<ShareEndReason>) -> Self {
+        Self { device_name, ended: reason }
+    }
+
+    /// Why the share this window was in ended, if that is how it was lost.
+    #[must_use]
+    pub const fn share_ended(&self) -> Option<ShareEndReason> {
+        self.ended
+    }
+
+    /// Whether the window itself is gone from the host, so there is nothing to
+    /// take back and the banner's one action is to close. It was killed, or its
+    /// last workspace was moved into another window; the host does not say
+    /// which, and the banner claims neither.
+    #[must_use]
+    pub const fn window_is_gone(&self) -> bool {
+        matches!(self.ended, Some(ShareEndReason::WindowClosed))
     }
 
     /// Banner headline per FR-009b / settings-and-config.md:
-    /// `Controlled by <device>`.
+    /// `Controlled by <device>`. When the owning machine closed or left the
+    /// window nobody controls it, and the headline says that instead.
     #[must_use]
     pub fn headline(&self) -> String {
-        format!("Controlled by {}", self.device_name)
+        match self.ended {
+            Some(reason @ ShareEndReason::OwnerClosed) => share_end_notice(reason).to_owned(),
+            Some(ShareEndReason::WindowClosed) => {
+                format!("This window was closed on {}", self.device_name)
+            }
+            Some(ShareEndReason::ModeChangedToSingleController) | None => {
+                format!("Controlled by {}", self.device_name)
+            }
+        }
     }
 
-    /// The one-action reclaim hint drawn under the headline.
+    /// What the banner's one action does, drawn under the headline.
     #[must_use]
-    pub fn hint() -> &'static str {
-        "Press Enter or click to take back control"
+    pub const fn hint(&self) -> &'static str {
+        match self.ended {
+            Some(ShareEndReason::OwnerClosed) => {
+                "Its sessions are still running. Press Enter or click to reopen it here"
+            }
+            Some(ShareEndReason::WindowClosed) => "Press Enter or click to close it here",
+            Some(ShareEndReason::ModeChangedToSingleController) | None => {
+                "Press Enter or click to take back control"
+            }
+        }
     }
 
     /// Whether `key` triggers the one-action reclaim (Enter). The chrome also maps
@@ -142,7 +185,7 @@ pub fn lost_control_overlay(state: &LostControlState, colors: &LostControlColors
                 .border_color(colors.border)
                 .rounded(px(4.0))
                 .child(div().text_sm().text_color(colors.title_fg).child(state.headline()))
-                .child(div().text_xs().text_color(colors.body_fg).child(LostControlState::hint())),
+                .child(div().text_xs().text_color(colors.body_fg).child(state.hint())),
         )
         .into_any_element()
 }

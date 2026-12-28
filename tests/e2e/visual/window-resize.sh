@@ -1,5 +1,8 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 240
+# e2e-env: SCRIBE_SHARED_PANE=1
+# e2e-env: SCRIBE_SHARE_TAP=1
 # Scripted + visual E2E: a live window resize republishes every pane's grid.
 #
 # Resizing the window re-lays the panes locally from the grid band's measured
@@ -51,6 +54,8 @@
 # Requires the shared-pane rig plus the wire tap:
 #   just e2e-visual-window-resize
 set -e
+
+. /tests/visual/lib.bash
 
 RECORD="${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
@@ -156,13 +161,6 @@ fail() {
     exit 1
 }
 
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
-
 focus() {
     local wid
     wid=$(find_window)
@@ -186,14 +184,6 @@ capture() {
     scrot -o /output/resize-fullscreen.png
     convert /output/resize-fullscreen.png \
         -crop "${WIN_W}x${WIN_H}+${WIN_X}+${WIN_Y}" +repage "$1"
-}
-
-window_ink() {
-    local value
-    value=$(convert "$1" \
-        -gravity North -crop "${WIN_W}x$(( WIN_H - STATUS_BAR_INSET_PX ))+0+0" +repage \
-        -colorspace Gray -threshold 35% -format "%[fx:mean*w*h]" info:)
-    printf '%s' "${value%.*}"
 }
 
 # Differing pixels between two captures over the region they share. The frames

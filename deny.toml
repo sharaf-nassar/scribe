@@ -34,9 +34,6 @@ version = 2
 unmaintained = "all"
 unsound = "all"
 ignore = [
-  # Owner: Scribe maintainers. Review by 2026-08-01 or when transitive users update.
-  # time 0.3.x stack exhaustion DoS — transitive via various crates
-  "RUSTSEC-2026-0009",
   # Owner: Scribe maintainers. Review by 2026-09-01 or when wayland-scanner and
   # notify-rust move to quick-xml >=0.41 (the fix version; parents pin 0.39/0.37).
   # quick-xml DoS advisories (quadratic duplicate-attribute check, unbounded NsReader
@@ -62,11 +59,8 @@ ignore = [
   "RUSTSEC-2026-0206", # rustybuzz
   # Owner: Scribe maintainers. Review by 2026-10-01 or when the gpui pin moves to
   # patched transitive versions.
-  # The following are all pulled transitively by the pinned gpui git dependency
-  # for the scribe-client rebuild spike:
-  "RUSTSEC-2026-0190", # anyhow — Error::downcast_mut() unsoundness (via gpui)
+  # Pulled transitively by the pinned gpui git dependency:
   "RUSTSEC-2026-0173", # proc-macro-error2 unmaintained (build-time proc-macro)
-  "RUSTSEC-2026-0097", # rand — unsoundness with a custom logger using rng()
   # Owner: Scribe maintainers. Review by 2027-01-01 or when the gpui pin and
   # scribe-client move to zbus >=6.
   # zvariant/zvariant_derive/zbus_names unmaintained (merged into zbus 6), no
@@ -75,6 +69,13 @@ ignore = [
   "RUSTSEC-2026-0370", # zvariant
   "RUSTSEC-2026-0371", # zbus_names
   "RUSTSEC-2026-0372", # zvariant_derive
+  # Owner: Scribe maintainers. Review by 2027-03-01 or when the gpui pin moves to
+  # zbus >=6.9 (the fix version; accesskit_unix, ashpd and oo7 pin 5).
+  # zbus stops reading a connection after a message with an unknown header field.
+  # Local denial of service only: the sender must already be on the user's
+  # session bus, and the client loses notifications, portals, the secret service
+  # and screen-reader support until it restarts. No data is read and no code run.
+  "RUSTSEC-2026-0724", # zbus
   # Owner: Scribe maintainers. Review by 2027-01-01 or when hyper drops it.
   # pin-utils unmaintained, no safe upgrade — a tiny pinning helper hyper 1.x
   # still depends on, transitive via reqwest (release checks); no unsafe

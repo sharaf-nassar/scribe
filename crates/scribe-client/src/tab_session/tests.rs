@@ -314,10 +314,42 @@ fn session_list_rebuild_preserves_order_and_active_session() {
     assert_eq!(order(&tabs), [ids[0], ids[1], fresh]);
     assert_eq!(tabs.active_session_in(workspace_id), Some(ids[1]));
 
-    // When the attached session is gone the strip falls back to the first
-    // region's shown tab.
+    // When the attached session is gone the strip falls back to the tab its
+    // region now shows.
     let survivors = vec![TabEntry::new(ids[0], workspace_id, "shell0".to_owned())];
     assert_eq!(tabs.reconcile(survivors, Some(ids[1])), Some(ids[0]));
+}
+
+/// When the attached session is missing from a list (a redial after the
+/// focused session died), the window attaches the tab its own region now
+/// shows. Falling back to the first region moved the keyboard, and with it the
+/// focus ring, out of the region the user was in.
+#[test]
+fn a_lost_attached_session_falls_back_inside_its_own_region() {
+    let (first, second) = (WorkspaceId::new(), WorkspaceId::new());
+    let ids: Vec<SessionId> = (0..4).map(|_| SessionId::new()).collect();
+    let entry = |index: usize| {
+        let workspace_id = if index == 0 { first } else { second };
+        TabEntry::new(ids[index], workspace_id, format!("shell{index}"))
+    };
+    let mut tabs = TabSessions::new();
+    tabs.reconcile((0..4).map(entry).collect(), None);
+    tabs.show(ids[2]);
+
+    // The session typed into, in the second region, is gone from the list.
+    let survivors = vec![entry(0), entry(1), entry(3)];
+    let attach = tabs.reconcile(survivors, Some(ids[2]));
+    assert_eq!(attach, tabs.active_session_in(second));
+    assert_ne!(attach, Some(ids[0]), "the keyboard jumped to the first region");
+
+    // A pane session that vanished falls back to its own region as well.
+    let pane = SessionId::new();
+    tabs.insert_pane(pane, second);
+    let after_pane = tabs.reconcile(vec![entry(0), entry(1), entry(3)], Some(pane));
+    assert_eq!(after_pane, tabs.active_session_in(second));
+
+    // With its whole region gone there is only the first region left.
+    assert_eq!(tabs.reconcile(vec![entry(0)], Some(ids[1])), Some(ids[0]));
 }
 
 /// A `SessionList` that re-files a session under another workspace is the

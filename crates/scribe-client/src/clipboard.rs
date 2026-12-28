@@ -24,6 +24,7 @@
 
 use std::collections::VecDeque;
 
+use scribe_common::ids::SessionId;
 use scribe_common::protocol::{
     BridgeError, ClientMessage, ClipboardDecision, ClipboardOp, ClipboardSelection, PromptId,
 };
@@ -37,7 +38,8 @@ use crate::clipboard_cleanup::{self, CopyTextOptions};
 /// thread), so every bridge message is queued for the next foreground tick. A
 /// PTY program can emit OSC 52 far faster than that tick drains, so the queue
 /// is bounded and the oldest job is dropped once it is full — the same
-/// bounded-queue posture the server takes with `MAX_PENDING_FOR_PROMPT`.
+/// bounded-queue posture the server takes with `MAX_PENDING_FOR_PROMPT`. A
+/// dropped read is still answered, as a [`BridgeJob::RefusedRead`].
 pub const MAX_PENDING_BRIDGE_JOBS: usize = 64;
 
 /// One server-initiated host clipboard job the IPC reader parked for the GPUI
@@ -60,12 +62,21 @@ pub enum BridgeJob {
         /// Which pasteboard to read.
         selection: ClipboardSelection,
     },
+    /// A read that fell off the full queue, answered unavailable without
+    /// touching the clipboard. It is answered in its turn, after every read
+    /// asked before it: the server takes a reply as the end of all of those.
+    RefusedRead {
+        /// Correlation id the reply must echo.
+        request_id: PromptId,
+    },
 }
 
 /// A parked `ServerMessage::ClipboardPromptRequest` awaiting a confirmation
 /// overlay, kept whole so the raised dialog and its answer share one value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardPrompt {
+    /// Session whose program asked; it has one request open at a time.
+    pub session_id: SessionId,
     /// Correlation id the `ClipboardPromptResponse` must echo.
     pub request_id: PromptId,
     /// Whether the PTY program asked to read or to write.
@@ -88,8 +99,13 @@ pub struct ClipboardPrompt {
 #[derive(Debug, Default)]
 pub struct ClipboardBridge {
     gating: bool,
-    prompt: Option<ClipboardPrompt>,
+    /// In arrival order, one per session.
+    prompts: VecDeque<ClipboardPrompt>,
     jobs: VecDeque<BridgeJob>,
+    /// Reads that fell off the front of `jobs`, oldest first, so they still
+    /// come before it. The server holds at most 65 reads open per session and
+    /// asks for no more until one is answered, and every tick empties this.
+    refused_reads: Vec<PromptId>,
 }
 
 impl ClipboardBridge {
@@ -106,33 +122,45 @@ impl ClipboardBridge {
 
     /// Park a confirmation request for the window to raise.
     ///
-    /// A second prompt cannot be outstanding — the server keeps exactly one
-    /// per session and defers the rest — so a replacement simply overwrites,
-    /// which also means a prompt that arrived while the window was tearing down
-    /// can never wedge the slot.
+    /// The server keeps one prompt open per session, so a second one from the
+    /// same session means the first is over. Other sessions' prompts are still
+    /// being waited on.
     pub fn park_prompt(&mut self, prompt: ClipboardPrompt) {
-        self.prompt = Some(prompt);
+        self.forget_session(prompt.session_id);
+        self.prompts.push_back(prompt);
     }
 
-    /// Take the parked confirmation request, if any.
+    /// Drop the request a session left parked, which nobody waits on any more.
+    pub fn forget_session(&mut self, session_id: SessionId) {
+        self.prompts.retain(|prompt| prompt.session_id != session_id);
+    }
+
+    /// Take the confirmation request that has waited longest, if any.
     pub fn take_prompt(&mut self) -> Option<ClipboardPrompt> {
-        self.prompt.take()
+        self.prompts.pop_front()
     }
 
-    /// Queue a host clipboard job for the foreground, dropping the oldest when
-    /// the bound is reached. Returns `true` when a job was evicted.
-    pub fn push_job(&mut self, job: BridgeJob) -> bool {
-        let evicted = self.jobs.len() >= MAX_PENDING_BRIDGE_JOBS;
-        if evicted {
-            self.jobs.pop_front();
+    /// Queue a host clipboard job for the foreground. At the bound the oldest
+    /// job makes room: a write is dropped and a read is refused in its turn.
+    pub fn push_job(&mut self, job: BridgeJob) {
+        if self.jobs.len() >= MAX_PENDING_BRIDGE_JOBS
+            && let Some(oldest) = self.jobs.pop_front()
+        {
+            tracing::warn!("OSC 52 bridge queue full; dropped the oldest job");
+            if let BridgeJob::Read { request_id, .. } = oldest {
+                self.refused_reads.push(request_id);
+            }
         }
         self.jobs.push_back(job);
-        evicted
     }
 
     /// Take every queued job in arrival order, leaving the queue empty.
     pub fn drain_jobs(&mut self) -> Vec<BridgeJob> {
-        self.jobs.drain(..).collect()
+        let refused = self.refused_reads.drain(..);
+        refused
+            .map(|request_id| BridgeJob::RefusedRead { request_id })
+            .chain(self.jobs.drain(..))
+            .collect()
     }
 }
 
@@ -230,21 +258,51 @@ pub fn prompt_response(request_id: PromptId, decision: ClipboardDecision) -> Cli
     ClientMessage::ClipboardPromptResponse { request_id, decision }
 }
 
+/// Which window an OSC 52 prompt was answered in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnsweredIn {
+    /// A window of this machine's own server.
+    LocalWindow,
+    /// A window onto another machine's sessions.
+    RemoteWindow,
+}
+
+/// The mode an answer settles in THIS machine's `terminal.clipboard.*`, if
+/// it settles one.
+///
+/// Only a sticky choice does, and only for this machine's own sessions. An
+/// answer given in a remote window is about a session on another machine.
+/// That machine keeps the answer, for this device. This machine's
+/// `terminal.clipboard.*` is its policy as a host, for its own sessions, and
+/// writing a remote answer there would change what programs in those may do
+/// with the clipboard, for good and with nobody having asked for it.
+#[must_use]
+pub const fn settled_mode(
+    decision: ClipboardDecision,
+    answered_in: AnsweredIn,
+) -> Option<scribe_common::config::ClipboardMode> {
+    use scribe_common::config::ClipboardMode;
+
+    match (answered_in, decision) {
+        (AnsweredIn::RemoteWindow, _)
+        | (_, ClipboardDecision::AllowOnce | ClipboardDecision::DenyOnce) => None,
+        (AnsweredIn::LocalWindow, ClipboardDecision::AlwaysAllow) => Some(ClipboardMode::Allow),
+        (AnsweredIn::LocalWindow, ClipboardDecision::AlwaysDeny) => Some(ClipboardMode::Deny),
+    }
+}
+
 /// Spec 010 T042 — persist the policy axis an `Always*` decision settled.
 ///
-/// `AllowOnce` / `DenyOnce` are a no-op: only the sticky choices write config.
+/// `AllowOnce` / `DenyOnce` are a no-op: only the sticky choices write config,
+/// and only those made in a local window ([`settled_mode`]).
 /// The server flips its own in-memory snapshot the moment the response lands,
 /// so this write is what makes the choice survive a restart — and the config
 /// watcher's `ConfigReloaded` round trip re-applies the identical value, which
 /// is why a failed save is a warning rather than an error.
-pub fn persist_policy_axis(op: ClipboardOp, decision: ClipboardDecision) {
-    use scribe_common::config::{ClipboardMode, load_config, save_config};
+pub fn persist_policy_axis(op: ClipboardOp, decision: ClipboardDecision, answered_in: AnsweredIn) {
+    use scribe_common::config::{load_config, save_config};
 
-    let new_mode = match decision {
-        ClipboardDecision::AlwaysAllow => ClipboardMode::Allow,
-        ClipboardDecision::AlwaysDeny => ClipboardMode::Deny,
-        ClipboardDecision::AllowOnce | ClipboardDecision::DenyOnce => return,
-    };
+    let Some(new_mode) = settled_mode(decision, answered_in) else { return };
     let mut config = match load_config() {
         Ok(config) => config,
         Err(error) => {
@@ -317,12 +375,6 @@ impl ArboardClipboard {
             .map_err(|error| tracing::warn!("clipboard unavailable: {error}"))
             .ok();
         Self { inner }
-    }
-
-    /// Whether a live arboard handle is present.
-    #[must_use]
-    pub fn is_available(&self) -> bool {
-        self.inner.is_some()
     }
 }
 

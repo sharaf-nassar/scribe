@@ -1,5 +1,6 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || {
+# e2e-timeout: 300
     echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2
     exit 99
 }
@@ -47,6 +48,8 @@
 # Requires: visual container (see docker/entrypoint-visual.sh), which exports
 # SESSION, SCRIBE_CLIENT_PID and SCRIBE_CLIENT_LOG.
 set -e
+
+. /tests/visual/lib.bash
 
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 SERVER_LOG="${SCRIBE_SERVER_LOG:-/output/server.log}"
@@ -149,12 +152,6 @@ focus_settings() {
     sleep 0.5
 }
 
-shot() {
-    sleep 0.3
-    scrot -o "$1"
-    echo "captured $1"
-}
-
 settings_ink() {
     local wid info x y w h value
     wid=$(list_settings_windows | tail -1)
@@ -188,11 +185,6 @@ settings_changed_pixels() {
         -crop "${w}x${h}+${x}+${y}" +repage -colorspace Gray -threshold 3% \
         -format "%[fx:mean*w*h]" info:)
     printf '%s' "${value%.*}"
-}
-
-send_keys() {
-    xdotool key --clearmodifiers "$@"
-    sleep 0.5
 }
 
 press_tab() {
@@ -242,10 +234,6 @@ if actual != expected:
     print(f"{action} mismatch: expected {expected!r}, got {actual!r}")
     raise SystemExit(1)
 PY
-}
-
-count_log() {
-    grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true
 }
 
 wait_for_log_growth() {

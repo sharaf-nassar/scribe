@@ -20,6 +20,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -74,11 +75,12 @@ pub struct RecordedWorkspaceMove {
 
 /// State guarded by the transfer gate: the bounded result ledger plus the
 /// handoff latch that turns a post-snapshot transaction into a typed
-/// `HandoffInProgress` refusal instead of a silently lost commit.
+/// `HandoffInProgress` refusal instead of a silently lost commit, and refuses
+/// a create that would register a session the snapshot does not carry.
 #[derive(Default)]
 pub struct TransferState {
     entries: VecDeque<TransferLedgerEntry>,
-    handoff_in_progress: bool,
+    handoff_in_progress: Arc<AtomicBool>,
 }
 
 impl TransferState {
@@ -165,18 +167,25 @@ impl TransferState {
     /// Latch the handoff refusal: set under the gate before the snapshot is
     /// taken, so no transaction can commit state the payload no longer carries.
     pub fn begin_handoff(&mut self) {
-        self.handoff_in_progress = true;
+        self.handoff_in_progress.store(true, Ordering::Release);
     }
 
     /// Clear the latch after a failed handoff — the old server keeps serving.
     pub fn abort_handoff(&mut self) {
-        self.handoff_in_progress = false;
+        self.handoff_in_progress.store(false, Ordering::Release);
     }
 
     /// Whether a handoff snapshot has been taken and not aborted.
     #[must_use]
     pub fn handoff_in_progress(&self) -> bool {
-        self.handoff_in_progress
+        self.handoff_in_progress.load(Ordering::Acquire)
+    }
+
+    /// The latch itself, for a create. It checks under the live-session guard,
+    /// where waiting for the gate would invert the lock order.
+    #[must_use]
+    pub fn handoff_latch(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.handoff_in_progress)
     }
 
     /// Ledger entries in recording order, for handoff serialization.

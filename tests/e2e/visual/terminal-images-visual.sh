@@ -1,5 +1,6 @@
 #!/bin/bash
 # e2e-timeout: 900
+# e2e-env: RUST_LOG=scribe_server=debug,scribe_client=info
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe visual e2e container." >&2; exit 99; }
 # @lat: [[test#Running Client Terminal Images#A running client paints every image path]]
 #

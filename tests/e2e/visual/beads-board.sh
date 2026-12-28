@@ -1,5 +1,8 @@
 #!/bin/bash
 # e2e-timeout: 420
+# e2e-env: SCRIBE_SHARE_TAP=1
+# e2e-env: SCRIBE_SHARE_TAP_DROP_BEADS_BOARD=1
+# e2e-docker: -v ./.impeccable/mocks/a2a3-contract.json:/contract/a2a3-contract.json:ro
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || {
     echo "FATAL: Docker E2E only" >&2
     exit 99
@@ -382,7 +385,7 @@ board_park() {
 
 open_badge() {
     local offset=${1:-0}
-    xdotool mousemove --sync --window "$WID" "$((offset + 13))" 17
+    xdotool mousemove --sync --window "$WID" "$((offset + BEAD_X))" "$BEAD_Y"
     sleep 0.45
 }
 
@@ -466,6 +469,12 @@ start_board_keeper
 trap stop_board_keeper EXIT
 inject "{\"type\":\"WorkspaceInfo\",\"workspace_id\":\"$WORKSPACE\",\"name\":\"scribe\",\"accent_color\":\"#a78bfa\",\"split_direction\":null,\"project_root\":null}"
 inject "$(board_message "$WORKSPACE" sparse)"
+# Where the pill paints its Beads mark, relative to its region's left edge. The
+# project frame around the pill decides that, so it is measured, not assumed.
+BEAD_CENTER=$(await a2-badge-probe.png \
+    python3 "$IMAGE_ORACLE" badge-center --shot /output/a2-badge-probe.png) \
+    || fail "the titlebar never painted the Beads mark"
+read -r BEAD_X BEAD_Y <<<"$BEAD_CENTER"
 BOARD_TOP=
 for _ in 1 2 3; do
     park_pointer 0.2

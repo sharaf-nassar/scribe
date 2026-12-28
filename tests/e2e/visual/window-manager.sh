@@ -1,6 +1,7 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-visual-window-manager)." >&2; exit 99; }
 # e2e-timeout: 300
+# e2e-env: SCRIBE_SHARE_TAP=1
 # Visual + scripted E2E: the command palette's window manager.
 # @lat: [[test#Test Harness#Visual E2E Tests#Window manager]]
 #
@@ -21,8 +22,8 @@
 # would send for a remote-held window; the claim the client then makes is
 # asserted as the `Hello` it really put on the wire.
 #
-# Requires: visual container with SCRIBE_SHARE_TAP=1. Remote control stays off,
-# which proves the manager asks for the window list on its own.
+# The wire tap is declared above. No config is seeded: remote control stays
+# off, which proves the manager asks for the window list on its own.
 set -euo pipefail
 
 # shellcheck source=tests/e2e/visual/relaunch-common.bash

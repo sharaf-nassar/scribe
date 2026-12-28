@@ -90,6 +90,7 @@ async fn cancelling_input_discards_the_stream_and_cached_control() {
     let (stream, mut peer) = tokio::io::duplex(1024);
     let mut observer = Observer {
         stream: Some(Box::new(stream)),
+        shutdown: None,
         next_request: 1,
         attachment: Some("attachment".into()),
         control_available: true,
@@ -104,8 +105,10 @@ async fn cancelling_input_discards_the_stream_and_cached_control() {
             shared: false,
         },
     };
+    let mut input_uncertain = false;
     {
-        let input = observer.input(InputAction::Text { text: "once".into(), submit: true });
+        let input = observer
+            .input(InputAction::Text { text: "once".into(), submit: true }, &mut input_uncertain);
         tokio::pin!(input);
         tokio::select! {
             biased;
@@ -116,6 +119,7 @@ async fn cancelling_input_discards_the_stream_and_cached_control() {
         }
         // Drop the pending RPC after the peer received it, before any receipt.
     }
+    assert!(input_uncertain);
     assert!(observer.stream.is_none());
     assert!(!observer.control().yours());
     assert!(matches!(observer.sessions().await, Err(ClientError::Closed)));
@@ -128,6 +132,7 @@ async fn a_shared_session_types_with_epoch_zero_and_offers_no_claim() {
     let (stream, mut peer) = tokio::io::duplex(1024);
     let mut observer = Observer {
         stream: Some(Box::new(stream)),
+        shutdown: None,
         next_request: 1,
         attachment: Some("attachment".into()),
         control_available: true,
@@ -144,8 +149,12 @@ async fn a_shared_session_types_with_epoch_zero_and_offers_no_claim() {
         framing::write(&mut peer, &reply, RESPONSE_LIMIT).await.unwrap();
         peer
     });
-    let typed = observer.input(InputAction::Text { text: "ls".into(), submit: true }).await;
+    let mut input_uncertain = false;
+    let typed = observer
+        .input(InputAction::Text { text: "ls".into(), submit: true }, &mut input_uncertain)
+        .await;
     assert_eq!(typed.unwrap(), InputOutcome::Written);
+    assert!(!input_uncertain);
     assert!(observer.control().can_type() && !observer.control().yours());
     // Nothing is sent for a claim the host never offered.
     assert!(matches!(observer.claim().await, Err(ClientError::Refused(Refusal::NotReady))));
@@ -158,6 +167,7 @@ async fn a_shared_session_types_with_epoch_zero_and_offers_no_claim() {
 fn project_observer(stream: tokio::io::DuplexStream) -> Observer {
     Observer {
         stream: Some(Box::new(stream)),
+        shutdown: None,
         next_request: 1,
         attachment: None,
         control_available: true,
@@ -165,6 +175,23 @@ fn project_observer(stream: tokio::io::DuplexStream) -> Observer {
         next_input: 0,
         control: ControlStatus::default(),
     }
+}
+
+// @lat: [[test#Test Harness#Mobile Connection Trust]]
+#[tokio::test]
+async fn input_rejected_by_outgoing_framing_is_not_uncertain() {
+    let (stream, mut peer) = tokio::io::duplex(1024);
+    let mut observer = project_observer(stream);
+    observer.attachment = Some("attachment".into());
+    observer.control.shared = true;
+    let action = InputAction::Text { text: "x".repeat(REQUEST_LIMIT as usize), submit: true };
+    let mut input_uncertain = false;
+    assert!(matches!(
+        observer.input(action, &mut input_uncertain).await,
+        Err(ClientError::Wire(WireError::Limit))
+    ));
+    assert!(!input_uncertain);
+    assert_eq!(tokio::io::AsyncReadExt::read(&mut peer, &mut [0]).await.unwrap(), 0);
 }
 
 /// Read one request and send back `reply`, which is given the request's id.
@@ -175,6 +202,63 @@ async fn answer(
     let received: Request = framing::read(peer, REQUEST_LIMIT).await.unwrap();
     framing::write(peer, &reply(received.id()), RESPONSE_LIMIT).await.unwrap();
     received
+}
+
+/// A computer that ends the connection is not refusing the request it was
+/// reading: the link is gone, and the caller is told so apart from a refusal
+/// on a link that stays up. A queued request must see the same reason.
+#[tokio::test]
+async fn a_computer_ending_the_connection_is_told_apart_from_a_refusal() {
+    let (stream, mut peer) = tokio::io::duplex(1024);
+    let mut observer = project_observer(stream);
+    let host = tokio::spawn(async move {
+        answer(&mut peer, |request_id| Response::Refused {
+            request_id,
+            reason: Refusal::InvalidRequest,
+        })
+        .await;
+        answer(&mut peer, |_| Response::Shutdown { reason: Refusal::AccessRevoked }).await;
+        peer
+    });
+    let refused = observer.sessions().await;
+    assert!(matches!(refused, Err(ClientError::Refused(Refusal::InvalidRequest))), "{refused:?}");
+    assert!(observer.stream.is_some(), "a refusal leaves the link up");
+    let ended = observer.sessions().await;
+    assert!(matches!(ended, Err(ClientError::Shutdown(Refusal::AccessRevoked))), "{ended:?}");
+    assert!(observer.stream.is_none());
+    for result in [
+        observer.sessions().await.map(|_| ()),
+        observer.frame(0, true).await.map(|_| ()),
+        observer.release().await.map(|_| ()),
+        observer.detach().await,
+    ] {
+        assert!(matches!(result, Err(ClientError::Shutdown(Refusal::AccessRevoked))), "{result:?}");
+    }
+    drop(host.await.unwrap());
+}
+
+/// The computer says why and closes between two requests, so the next request
+/// cannot be sent. The reason it left is reported, not the failed write; a
+/// computer that left none is a lost link.
+#[tokio::test]
+async fn a_reason_left_before_the_close_outlives_the_failed_request() {
+    for left in [Some(Refusal::AccessRevoked), None] {
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let mut observer = project_observer(stream);
+        if let Some(reason) = left {
+            framing::write(&mut peer, &Response::Shutdown { reason }, RESPONSE_LIMIT)
+                .await
+                .unwrap();
+        }
+        drop(peer);
+        let ended = observer.sessions().await;
+        match left {
+            Some(_) => {
+                assert!(matches!(ended, Err(ClientError::Shutdown(Refusal::AccessRevoked))));
+            }
+            None => assert!(matches!(ended, Err(ClientError::Wire(WireError::Io(_))))),
+        }
+    }
 }
 
 fn sample_project(problem: &str) -> crate::project::Project {
@@ -290,4 +374,46 @@ fn a_refusal_reaches_the_phone_as_a_sentence() {
     }
     let shown = auth_error(Some("declined".to_owned())).to_string();
     assert!(shown.contains("not approved"), "{shown}");
+}
+
+/// The frame a computer answers a refused device with, field for field
+/// (`ServerMessage::LanApprovalResult` in scribe-common), the reason being
+/// the word it travels under.
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum HostReply {
+    LanApprovalResult {
+        approved: bool,
+        refusal: Option<&'static str>,
+        version_mismatch: Option<crate::terminal_images::RemoteProtocolMismatch>,
+    },
+}
+
+async fn refused_with(refusal: Option<&'static str>) -> ClientError {
+    let version_mismatch = (refusal == Some("incompatible_version"))
+        .then(|| crate::terminal_images::RemoteProtocolMismatch::between(0, 7))
+        .flatten();
+    let reply = HostReply::LanApprovalResult { approved: false, refusal, version_mismatch };
+    let mut frame = Vec::new();
+    framing::write(&mut frame, &reply, PREAMBLE_LIMIT).await.unwrap();
+    approve(&mut frame.as_slice()).await.unwrap_err()
+}
+
+/// These five words are every reason a computer refuses with, as scribe-common
+/// pins them (`remote_refusals_travel_under_their_fixed_names`). Each must
+/// reach the person as its own answer, never as "an unexpected response",
+/// with the version details a computer adds read past.
+#[tokio::test]
+async fn every_reason_a_computer_refuses_with_is_understood() {
+    for reason in ["declined", "not_trusted_network", "disabled", "busy"] {
+        let refused = refused_with(Some(reason)).await;
+        assert!(
+            matches!(&refused, ClientError::Authentication(word) if word == reason),
+            "{reason}"
+        );
+    }
+    assert!(matches!(refused_with(Some("incompatible_version")).await, ClientError::Incompatible));
+    // A reason this build has never heard of, or none at all, is not guessed at.
+    assert!(matches!(refused_with(Some("something_newer")).await, ClientError::Protocol));
+    assert!(matches!(refused_with(None).await, ClientError::Protocol));
 }

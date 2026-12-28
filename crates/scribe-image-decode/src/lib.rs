@@ -11,7 +11,7 @@ use std::error::Error;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Mutex, MutexGuard};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, TryLockError};
 use std::time::Instant;
 
 /// Number of distinct paired-ledger storage classes.
@@ -443,6 +443,20 @@ impl DecodeStorage {
 
     pub fn lock_transaction(&self) -> Result<MutexGuard<'_, ()>, DecodeStorageError> {
         self.process.transaction_gate.lock().map_err(|_| DecodeStorageError::InternalInvariant)
+    }
+
+    /// Take the process transaction gate only when no session holds it.
+    ///
+    /// `Ok(None)` means another session's transaction is running. The gate is
+    /// process-wide and can be held for a whole decode, so a caller on an
+    /// async runtime uses this to find out that [`Self::lock_transaction`]
+    /// would block before it commits a worker thread to waiting.
+    pub fn try_lock_transaction(&self) -> Result<Option<MutexGuard<'_, ()>>, DecodeStorageError> {
+        match self.process.transaction_gate.try_lock() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Poisoned(_)) => Err(DecodeStorageError::InternalInvariant),
+        }
     }
 
     #[must_use]

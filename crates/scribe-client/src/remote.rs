@@ -361,6 +361,14 @@ impl RemoteConnect {
         }
     }
 
+    /// The dial never left this machine: its own server did not supply the
+    /// device identity. Say so instead of blaming a peer nothing was sent to.
+    pub fn on_local_dial_failure(&mut self) {
+        if self.active {
+            self.fail(local_failure_lines(&self.peer_label()));
+        }
+    }
+
     /// The owning peer is holding this connection pending the user's device
     /// approval (feature 014, T019). Swap the window step's loading note for the
     /// cancelable "Waiting for approval…" overlay. Ignored once the list arrived.
@@ -370,21 +378,6 @@ impl RemoteConnect {
         }
         if let Stage::Windows { loading: true, awaiting_approval, .. } = &mut self.stage {
             *awaiting_approval = true;
-        }
-    }
-
-    /// A peer delivered a `RemoteDisconnect` sever notice. Lets the picker state
-    /// the disable as fact rather than inferring it from a cold connect failure.
-    pub fn on_severed(&mut self, reason: LanRefusal) {
-        if !self.active {
-            return;
-        }
-        let label = self.peer_label();
-        match reason {
-            LanRefusal::Disabled => self.fail(vec![format!(
-                "Remote access was turned off on {label} — connection closed."
-            )]),
-            other => self.fail(refusal_lines(other, &label)),
         }
     }
 
@@ -768,14 +761,6 @@ impl ReconnectOverlay {
         Self { peer, stage: ReconnectStage::Reconnecting { attempt } }
     }
 
-    /// Advance the visible attempt counter while still retrying. Ignored once
-    /// settled, so a late attempt event cannot revive the spinner.
-    pub fn set_attempt(&mut self, attempt: u32) {
-        if let ReconnectStage::Reconnecting { attempt: current } = &mut self.stage {
-            *current = attempt;
-        }
-    }
-
     /// Build the settled state after the user cancelled the auto-reconnect.
     #[must_use]
     pub fn settled_cancelled(peer: String) -> Self {
@@ -788,6 +773,14 @@ impl ReconnectOverlay {
     #[must_use]
     pub fn settled_unreachable(peer: String, route: PeerTransport) -> Self {
         let lines = connection_failure_lines(route, &peer);
+        Self { peer, stage: ReconnectStage::Settled { lines } }
+    }
+
+    /// Build the settled state after this machine could not present its own
+    /// device identity, so the peer was never contacted.
+    #[must_use]
+    pub fn settled_local(peer: String) -> Self {
+        let lines = local_failure_lines(&peer);
         Self { peer, stage: ReconnectStage::Settled { lines } }
     }
 
@@ -831,13 +824,6 @@ impl ReconnectOverlay {
                 _ => ReconnectAction::None,
             },
         }
-    }
-
-    /// The action a mouse click performs: a settled overlay reconnects; a retrying
-    /// one ignores it so a stray click cannot cancel.
-    #[must_use]
-    pub fn click_action(&self) -> ReconnectAction {
-        if self.is_settled() { ReconnectAction::Reconnect } else { ReconnectAction::None }
     }
 
     /// Flatten the current stage into a renderer-friendly [`PickerView`].
@@ -994,6 +980,19 @@ fn connection_failure_lines(route: PeerTransport, peer: &str) -> Vec<String> {
             "Can't reach {peer} on the local network — it may be offline, asleep, or not on this network."
         ),
     }]
+}
+
+/// The copy for a dial that failed on this machine before anything was sent.
+/// The peer may be perfectly reachable, so nothing here says it is offline.
+fn local_failure_lines(peer: &str) -> Vec<String> {
+    vec![
+        format!(
+            "Couldn't start the connection to {peer}: Scribe on this machine didn't provide its device identity."
+        ),
+        String::from(
+            "Its background server may not be running, or the system keyring may be locked.",
+        ),
+    ]
 }
 
 /// Parse a manual `host` or `host:port` entry, defaulting the port to the

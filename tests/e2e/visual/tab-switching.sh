@@ -1,5 +1,9 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 360
+# e2e-env: SCRIBE_SHARED_PANE=1
+# e2e-env: SCRIBE_SHARE_TAP=1
+# e2e-config: tab-switching-config.toml
 # Scripted E2E: keyboard and titlebar tab switching reach the live session
 # switch path.
 #
@@ -36,6 +40,8 @@
 #
 # Requires: visual container with SCRIBE_SHARED_PANE=1 and SCRIBE_SHARE_TAP=1.
 set -euo pipefail
+
+. /tests/visual/lib.bash
 
 . /tests/visual/tab-geometry-common.bash
 
@@ -437,35 +443,6 @@ jitter_click_terminal_at() {
     sleep 0.8
 }
 
-shot() {
-    sleep 0.3
-    scrot -o "$1"
-    echo "captured $1"
-}
-
-count_log() {
-    grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true
-}
-
-wait_for_log_growth() {
-    local pattern="$1" baseline="$2" timeout_secs="${3:-15}" now started
-    started=$(date +%s)
-    while true; do
-        now=$(count_log "$pattern")
-        if [ "$now" -gt "$baseline" ]; then
-            return 0
-        fi
-        if [ $(( "$(date +%s)" - started )) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
-}
-
-last_log_line() {
-    grep -F "$1" "$CLIENT_LOG" 2>/dev/null | tail -1 | sed -e 's/\x1b\[[0-9;]*m//g'
-}
-
 fail() {
     echo "FAIL: $1"
     echo "--- client log tail ---"
@@ -526,9 +503,9 @@ echo "PHASE 1 PASS: ctrl+shift+t created tab session $NEW_SESSION"
 PLAIN_ROWS=$(published_rows)
 [ -n "$PLAIN_ROWS" ] || fail "phase 1: no published plain-tab row count"
 PROMPTS_BEFORE=$(count_server_to PromptReceived "$SESSION")
-SCRIBE_HOOK_SOCK="$HOOK_SOCK" SCRIBE_SESSION_ID="$SESSION" scribe-hook-helper \
-    --provider=claude_code --event=prompt_received \
-    --text="You are writing customer-facing GitHub release notes for this repo."
+printf '%s' '{"text":"You are writing customer-facing GitHub release notes for this repo."}' \
+    | SCRIBE_HOOK_SOCK="$HOOK_SOCK" SCRIBE_SESSION_ID="$SESSION" scribe-hook-helper \
+        --provider=claude_code --event=prompt_received --payload-stdin
 if ! wait_for_server_to PromptReceived "$SESSION" "$PROMPTS_BEFORE" 15; then
     fail "phase 1: the server never sent the prompt state for $SESSION"
 fi
@@ -667,9 +644,11 @@ echo "PHASE 3 PASS: plain-tab first replay reclaimed prompt rows ($AI_ATTACH_ROW
 # Crop the current plain titlebar to the same painted-band detector used by
 # tab-width.sh. The two observed session ids are the strip's tab count; dividing
 # the painted width by that count lands phases 4 and 5 in the equal-share tabs.
+# The crop stops at the titlebar: the pane card's outline just below it spans
+# the window, and would read as a strip that wide.
 PLAIN_BAND_SHOT=/output/03-tab-switching-painted-band.png
 convert /output/03-tab-switching-key-next.png \
-    -crop "${TERM_WIDTH}x44+${TERM_X}+${TERM_Y}" +repage "$PLAIN_BAND_SHOT"
+    -crop "${TERM_WIDTH}x${TITLEBAR_HEIGHT}+${TERM_X}+${TERM_Y}" +repage "$PLAIN_BAND_SHOT"
 PAINTED_STRIP_WIDTH=$(band_ink_width "$PLAIN_BAND_SHOT")
 PAINTED_STRIP_WIDTH=${PAINTED_STRIP_WIDTH%.*}
 OBSERVED_TAB_COUNT=$(printf '%s\n' "$SESSION" "$NEW_SESSION" | sort -u | wc -l)

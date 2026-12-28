@@ -21,9 +21,15 @@
 //!     here intentionally to keep server-only ownership of `env_store`).
 //!   * Retained on crash; deleted on clean session close, clean Scribe
 //!     quit, or feature-disable.
+//!   * `<launch_id>` is a wire string, so every path builder goes through
+//!     [`checked_launch_id`] before it touches the filesystem or keystore.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex as SyncMutex, Weak};
+
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use scribe_common::app::current_state_dir;
 use scribe_common::ids::WindowId;
@@ -40,6 +46,10 @@ const PRIVATE_FILE_MODE: u32 = 0o600;
 /// Maximum attempts to create a unique private temp file before giving up.
 const TEMP_FILE_ATTEMPTS: u32 = 16;
 
+/// Longest launch id accepted as an envelope name. Minted ids are 36-char
+/// UUIDs; the slack covers hand-picked ids from tests and tooling.
+const MAX_LAUNCH_ID_LEN: usize = 64;
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("io error: {0}")]
@@ -50,6 +60,59 @@ pub enum StoreError {
     Keystore(#[from] KeystoreError),
     #[error("missing state dir (no XDG_STATE_HOME and no fallback)")]
     NoStateDir,
+    #[error("invalid launch id (expected 1..=64 characters of [A-Za-z0-9_-])")]
+    InvalidLaunchId,
+}
+
+/// Accept a launch id only if it is safe to use as one file-name component
+/// and keystore account suffix: 1..=64 ASCII letters, digits, `_` or `-`.
+///
+/// The id arrives as a bare wire string (`CreateSession::env_envelope_id`, a
+/// persisted restore snapshot), so without this an id such as `../x` or an
+/// absolute path would make `Path::join` leave the per-window directory.
+/// Every envelope sink — read, write, transfer staging, delete — runs it
+/// before any filesystem or keystore access. Minted ids
+/// ([`scribe_common::ids::new_launch_id`]) are hyphenated UUIDs and always
+/// pass.
+pub fn checked_launch_id(launch_id: &str) -> Result<&str, StoreError> {
+    let well_formed = (1..=MAX_LAUNCH_ID_LEN).contains(&launch_id.len())
+        && launch_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if well_formed { Ok(launch_id) } else { Err(StoreError::InvalidLaunchId) }
+}
+
+/// The lock of each launch with an operation in progress, by launch id.
+type LaunchLocks = HashMap<String, Weak<Mutex<()>>>;
+
+/// Serialize a launch's file and key operations together, including a transfer
+/// between windows. Unrelated launches never wait on another launch's I/O.
+#[derive(Debug)]
+pub(super) struct LockedLaunch<'a> {
+    pub(super) id: &'a str,
+    _guard: OwnedMutexGuard<()>,
+}
+
+impl<'a> LockedLaunch<'a> {
+    pub(super) async fn lock(id: &'a str) -> Self {
+        static LOCKS: LazyLock<SyncMutex<LaunchLocks>> = LazyLock::new(SyncMutex::default);
+        let lock = {
+            let mut locks = LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            locks.retain(|_, lock| lock.strong_count() != 0);
+            // Invalid wire ids all fail at the path boundary; never retain their strings.
+            let key = checked_launch_id(id).unwrap_or("");
+            locks.get(key).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                locks.insert(key.to_owned(), Arc::downgrade(&lock));
+                lock
+            })
+        };
+        Self { id, _guard: lock.lock_owned().await }
+    }
+}
+
+/// File name of one envelope, `<launch_id>.envz`, for a validated id. The
+/// only place the name is formatted, so no path builder can skip the check.
+fn envelope_file_name(launch_id: &str) -> Result<String, StoreError> {
+    Ok(format!("{}.envz", checked_launch_id(launch_id)?))
 }
 
 /// Returns the per-window env-envelope directory:
@@ -69,16 +132,26 @@ pub fn env_dir_for(window_id: WindowId) -> Result<PathBuf, StoreError> {
 /// Returns the root every per-window env dir hangs off:
 /// `<state_dir>/restore/env/`.
 ///
-/// Only [`crate::env_store::gc`] walks it — every other caller addresses a
-/// single window. Does NOT create the directory.
+/// Only [`crate::env_store::gc`] and [`saved_windows`] walk it: every other
+/// caller addresses a single window. Does NOT create the directory.
 pub fn env_root() -> Result<PathBuf, StoreError> {
-    let state = current_state_dir().ok_or(StoreError::NoStateDir)?;
+    // Switching persistence off deletes everything under here, so a unit test
+    // that does must never be looking at the user's own.
+    let state = if cfg!(test) {
+        std::env::temp_dir().join(format!("scribe-env-store-test-{}", std::process::id()))
+    } else {
+        current_state_dir().ok_or(StoreError::NoStateDir)?
+    };
     Ok(state.join("restore").join("env"))
 }
 
 /// Path to one envelope: `env_dir_for(window_id).join("<launch_id>.envz")`.
+///
+/// Returns [`StoreError::InvalidLaunchId`] for an id [`checked_launch_id`]
+/// rejects, before the state directory is even resolved.
 pub fn envelope_path(window_id: WindowId, launch_id: &str) -> Result<PathBuf, StoreError> {
-    Ok(env_dir_for(window_id)?.join(format!("{launch_id}.envz")))
+    let file_name = envelope_file_name(launch_id)?;
+    Ok(env_dir_for(window_id)?.join(file_name))
 }
 
 /// Ensures the per-window envelope directory exists with 0o700 perms.
@@ -112,6 +185,7 @@ pub async fn read_envelope(
     let path = envelope_path(window_id, launch_id)?;
     let launch_id_owned = launch_id.to_owned();
 
+    let _launch = LockedLaunch::lock(launch_id).await;
     let bytes = match tokio::fs::read(&path).await {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -126,13 +200,16 @@ pub async fn read_envelope(
 /// Encrypt + atomically write an envelope. Fetches the DEK (creating one
 /// if absent), seals the delta, and writes to disk via write-temp + rename
 /// with 0o600 perms. Idempotent: callers may invoke on every persist tick.
-pub async fn write_envelope(
+pub(super) async fn write_locked_envelope(
     window_id: WindowId,
-    launch_id: &str,
+    launch: &LockedLaunch<'_>,
     delta: &TerminalEnvDelta,
 ) -> Result<(), StoreError> {
+    let launch_id = launch.id;
+    // Validate before `ensure_env_dir` so a rejected id creates nothing.
+    let file_name = envelope_file_name(launch_id)?;
     let dir = ensure_env_dir(window_id).await?;
-    let final_path = dir.join(format!("{launch_id}.envz"));
+    let final_path = dir.join(file_name);
     let launch_id_owned = launch_id.to_owned();
 
     // Get-or-create DEK.
@@ -172,7 +249,9 @@ pub async fn stage_envelope_transfer(
     target_window: WindowId,
     launch_id: &str,
 ) -> Result<bool, StoreError> {
-    let source_path = envelope_path(source_window, launch_id)?;
+    let file_name = envelope_file_name(launch_id)?;
+    let source_path = env_dir_for(source_window)?.join(&file_name);
+    let _launch = LockedLaunch::lock(launch_id).await;
     let sealed = match tokio::fs::read(&source_path).await {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -186,7 +265,7 @@ pub async fn stage_envelope_transfer(
     }
 
     let target_dir = ensure_env_dir(target_window).await?;
-    let target_path = target_dir.join(format!("{launch_id}.envz"));
+    let target_path = target_dir.join(file_name);
     tokio::task::spawn_blocking(move || write_private_atomic_file(&target_path, &sealed))
         .await
         .map_err(|e| StoreError::Io(io::Error::other(format!("blocking panic: {e}"))))??;
@@ -208,6 +287,14 @@ fn write_private_atomic_file(final_path: &Path, content: &[u8]) -> Result<(), St
 
 /// Delete an envelope + its DEK. Idempotent; missing entries are not errors.
 pub async fn delete_envelope(window_id: WindowId, launch_id: &str) -> Result<(), StoreError> {
+    delete_locked_envelope(window_id, &LockedLaunch::lock(launch_id).await).await
+}
+
+pub(super) async fn delete_locked_envelope(
+    window_id: WindowId,
+    launch: &LockedLaunch<'_>,
+) -> Result<(), StoreError> {
+    let launch_id = launch.id;
     let path = envelope_path(window_id, launch_id)?;
     match tokio::fs::remove_file(&path).await {
         Ok(()) => {}
@@ -229,6 +316,30 @@ pub async fn delete_envelope(window_id: WindowId, launch_id: &str) -> Result<(),
         );
     }
     Ok(())
+}
+
+/// Every window with an env dir, whether or not anything still runs in it.
+pub async fn saved_windows() -> Result<Vec<WindowId>, StoreError> {
+    windows_under(&env_root()?).await
+}
+
+async fn windows_under(root: &Path) -> Result<Vec<WindowId>, StoreError> {
+    let mut entries = match tokio::fs::read_dir(root).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(StoreError::Io(e)),
+    };
+    let mut windows = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let window_id = entry.file_name().to_str().and_then(|name| name.parse().ok());
+        // Leave alone what the store did not write, links out of here above all.
+        if let Some(window_id) = window_id
+            && entry.file_type().await?.is_dir()
+        {
+            windows.push(window_id);
+        }
+    }
+    Ok(windows)
 }
 
 /// Delete every envelope under a window's env dir. Used on clean window
@@ -338,6 +449,21 @@ mod tests {
         dir
     }
 
+    /// Everything a disable has to delete, and nothing the store did not write.
+    // @lat: [[server#Env Persistence#Runtime Enable/Disable Transitions]]
+    #[tokio::test]
+    async fn saved_windows_are_found_on_disk() {
+        let root = scratch_dir("windows");
+        let window = WindowId::new();
+        std::fs::create_dir(root.join(window.to_full_string())).unwrap();
+        std::fs::create_dir(root.join("notes")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("notes", root.join(WindowId::new().to_full_string())).unwrap();
+        assert_eq!(windows_under(&root).await.unwrap(), [window]);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(windows_under(&root).await.unwrap().is_empty(), "nothing was ever saved");
+    }
+
     // @lat: [[server#Workspace Transfer#Staged env re-bind]]
     #[test]
     fn private_atomic_write_leaves_no_temp() {
@@ -360,5 +486,94 @@ mod tests {
         let target = dir.join("missing-subdir").join("launch-a.envz");
         assert!(write_private_atomic_file(&target, b"sealed-bytes").is_err());
         assert!(!target.exists(), "no partial file at the target coordinates");
+    }
+
+    /// Ids shaped to leave the per-window directory or break the file name,
+    /// plus the empty and over-long bounds.
+    fn hostile_launch_ids() -> Vec<String> {
+        let mut ids: Vec<String> =
+            ["", "../x", "a/b", "/etc/passwd", "..", ".", "a.b", "a\\b", "a b", "a\0b", "\u{e9}"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        ids.push("a".repeat(MAX_LAUNCH_ID_LEN + 1));
+        ids
+    }
+
+    #[test]
+    fn minted_and_hand_picked_launch_ids_are_accepted() {
+        // The real generator every client create path uses.
+        let minted = scribe_common::ids::new_launch_id();
+        assert_eq!(checked_launch_id(&minted).expect("minted id"), minted);
+        assert_eq!(envelope_file_name(&minted).expect("minted id"), format!("{minted}.envz"));
+
+        // Ids the E2E scripts and unit tests pass by hand, and the length bound.
+        let longest = "a".repeat(MAX_LAUNCH_ID_LEN);
+        for id in ["ai-launch-smoke-envelope", "launch_A-1", "0", longest.as_str()] {
+            assert!(checked_launch_id(id).is_ok(), "{id:?} must be accepted");
+        }
+    }
+
+    #[test]
+    fn accepted_launch_id_resolves_inside_its_window_dir() {
+        let window = WindowId::new();
+        let minted = scribe_common::ids::new_launch_id();
+        // A machine with no resolvable state dir has no path to check.
+        let (Ok(dir), Ok(path)) = (env_dir_for(window), envelope_path(window, &minted)) else {
+            return;
+        };
+        assert_eq!(path.parent(), Some(dir.as_path()));
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some(&*format!("{minted}.envz")));
+    }
+
+    #[test]
+    fn hostile_launch_ids_never_become_a_path() {
+        let window = WindowId::new();
+        for id in hostile_launch_ids() {
+            assert!(
+                matches!(checked_launch_id(&id), Err(StoreError::InvalidLaunchId)),
+                "{id:?} must be rejected"
+            );
+            assert!(
+                matches!(envelope_path(window, &id), Err(StoreError::InvalidLaunchId)),
+                "{id:?} must not resolve to a path"
+            );
+        }
+    }
+
+    /// Each sink refuses before it resolves the state dir, creates a
+    /// directory, or asks the keystore — `InvalidLaunchId` is only ever
+    /// produced by the up-front check.
+    #[tokio::test]
+    async fn every_envelope_sink_rejects_hostile_launch_ids() {
+        let window = WindowId::new();
+        let other = WindowId::new();
+        let delta = TerminalEnvDelta::default();
+        for id in hostile_launch_ids() {
+            assert!(
+                matches!(read_envelope(window, &id).await, Err(StoreError::InvalidLaunchId)),
+                "read must reject {id:?}"
+            );
+            let launch = LockedLaunch::lock(&id).await;
+            assert!(
+                matches!(
+                    write_locked_envelope(window, &launch, &delta).await,
+                    Err(StoreError::InvalidLaunchId)
+                ),
+                "write must reject {id:?}"
+            );
+            drop(launch);
+            assert!(
+                matches!(
+                    stage_envelope_transfer(window, other, &id).await,
+                    Err(StoreError::InvalidLaunchId)
+                ),
+                "transfer staging must reject {id:?}"
+            );
+            assert!(
+                matches!(delete_envelope(window, &id).await, Err(StoreError::InvalidLaunchId)),
+                "delete must reject {id:?}"
+            );
+        }
     }
 }

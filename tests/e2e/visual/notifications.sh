@@ -1,5 +1,8 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 240
+# e2e-env: SCRIBE_NOTIFY=1
+# e2e-env: SCRIBE_SHARED_PANE=1
 # Scripted E2E: the GPUI client's desktop notifications, driven end to end from
 # real AI state changes and answered by a real D-Bus notification service.
 #
@@ -23,6 +26,8 @@
 # therefore receives its AI notices).
 set -e
 
+. /tests/visual/lib.bash
+
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 RECORD="${SCRIBE_NOTIFY_RECORD:-/output/notifications.jsonl}"
 CONTROL="${SCRIBE_NOTIFY_CONTROL:-/tmp/scribe-notify.ctl}"
@@ -39,13 +44,6 @@ fail() {
     echo "--- notify daemon log ---"
     tail -20 /output/notify-daemon.log || true
     exit 1
-}
-
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
 }
 
 focus() {
@@ -79,10 +77,6 @@ notify_count() {
 notify_field() {
     grep '"call": "notify"' "$RECORD" | sed -n "${1}p" \
         | python3 -c "import json,sys; print(json.load(sys.stdin)['$2'])"
-}
-
-count_log() {
-    grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true
 }
 
 wait_for_notify_growth() {

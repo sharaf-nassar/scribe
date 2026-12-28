@@ -1,5 +1,7 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 300
+# e2e-env: SCRIBE_SHARED_PANE=1
 # @lat: [[test#GPUI Command Scrollbar#New tab wheel stays hidden]]
 # Scripted E2E: the command-mark overlay scrollbar is painted by the real client.
 #
@@ -25,6 +27,8 @@
 # which exports SESSION and joins the client to the daemon's window, so the OSC
 # 133 bytes a real shell writes land in the very pane being measured.
 set -e
+
+. /tests/visual/lib.bash
 
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
 SERVER_LOG="${SCRIBE_SERVER_LOG:-/output/server.log}"
@@ -88,13 +92,6 @@ WIN_Y=0
 WIN_W=0
 WIN_H=0
 
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
-
 focus() {
     local wid
     wid=$(find_window)
@@ -124,14 +121,6 @@ capture() {
     scrot -o /output/scrollbar-fullscreen.png
     convert /output/scrollbar-fullscreen.png \
         -crop "${WIN_W}x${WIN_H}+${WIN_X}+${WIN_Y}" +repage "$1"
-}
-
-window_ink() {
-    local value
-    value=$(convert "$1" \
-        -gravity North -crop "${WIN_W}x$(( WIN_H - STATUS_BAR_INSET_PX ))+0+0" +repage \
-        -colorspace Gray -threshold 35% -format "%[fx:mean*w*h]" info:)
-    printf '%s' "${value%.*}"
 }
 
 # The pane's right-edge strip, cropped out of a full-window capture: the only
@@ -207,31 +196,6 @@ hover_scrollbar() {
 unhover_scrollbar() {
     xdotool mousemove $(( WIN_X + WIN_W / 4 )) $(( WIN_Y + WIN_H / 2 ))
     sleep 0.5
-}
-
-count_log() {
-    grep -acF "$1" "$CLIENT_LOG" 2>/dev/null || true
-}
-
-wait_for_log_growth() {
-    local pattern="$1" baseline="$2" timeout_secs="${3:-15}" started now
-    started=$(date +%s)
-    while true; do
-        now=$(count_log "$pattern")
-        if [ "$now" -gt "$baseline" ]; then
-            return 0
-        fi
-        if [ $(("$(date +%s)" - started)) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
-}
-
-# The most recent client log line containing $1, with the tracing formatter's
-# ANSI colour codes stripped.
-last_log_line() {
-    grep -F "$1" "$CLIENT_LOG" 2>/dev/null | tail -1 | sed -e 's/\x1b\[[0-9;]*m//g'
 }
 
 log_field() {

@@ -9,8 +9,9 @@ use gpui::Modifiers;
 use scribe_common::config::KeybindingsConfig;
 
 use super::{
-    Bindings, KeyAction, Keybinding, LayoutAction, OVERLAY_CHORDS, translate_key_action,
-    translate_layout_shortcut, translate_overlay_chord, translate_terminal_shortcut,
+    Bindings, KeyAction, Keybinding, LayoutAction, OVERLAY_CHORDS, TEST_SEAM_CHORDS,
+    TestSeamChords, translate_key_action, translate_layout_shortcut, translate_overlay_chord,
+    translate_terminal_shortcut,
 };
 use crate::input::{KeyInput, KeyLocation, KeyState, KeyToken, NamedKey};
 
@@ -284,14 +285,37 @@ fn pressed_combo(combo: &str) -> KeyInput {
 fn overlay_chords_stay_clear_of_the_default_bindings() {
     let bindings = Bindings::parse(&KeybindingsConfig::default());
 
-    for (combo, chord) in OVERLAY_CHORDS {
+    for (combo, chord) in OVERLAY_CHORDS.into_iter().chain(TEST_SEAM_CHORDS) {
         let input = pressed_combo(combo);
         assert_eq!(
             translate_key_action(&input, &bindings),
             None,
             "{combo} collides with a default binding, so overlay {chord:?} is unreachable",
         );
-        assert_eq!(translate_overlay_chord(&input, &bindings), Some(chord));
+        assert_eq!(translate_overlay_chord(&input, &bindings, TestSeamChords::Armed), Some(chord));
+    }
+}
+
+#[test]
+fn test_seam_chords_are_claimed_only_when_armed() {
+    let bindings = Bindings::parse(&KeybindingsConfig::default());
+
+    // Unarmed, a seam chord is neither an overlay nor a bound action, so the
+    // caller falls through to the terminal encoder and the PTY gets the key.
+    for (combo, chord) in TEST_SEAM_CHORDS {
+        let input = pressed_combo(combo);
+        assert_eq!(
+            translate_overlay_chord(&input, &bindings, TestSeamChords::Off),
+            None,
+            "{combo} is swallowed by test seam {chord:?} on an ordinary launch",
+        );
+        assert_eq!(translate_key_action(&input, &bindings), None);
+    }
+
+    // The user-facing overlays do not depend on the switch.
+    for (combo, chord) in OVERLAY_CHORDS {
+        let input = pressed_combo(combo);
+        assert_eq!(translate_overlay_chord(&input, &bindings, TestSeamChords::Off), Some(chord));
     }
 }
 
@@ -307,7 +331,7 @@ fn tab_and_window_chords_are_never_claimed_by_an_overlay() {
     for (set, expected) in cases {
         let input = pressed_first(set);
         assert_eq!(
-            translate_overlay_chord(&input, &bindings),
+            translate_overlay_chord(&input, &bindings, TestSeamChords::Armed),
             None,
             "the {expected:?} chord is swallowed by a shell overlay before it can dispatch",
         );
@@ -323,7 +347,7 @@ fn a_rebind_onto_an_overlay_chord_wins() {
     let bindings = Bindings::parse(&config);
 
     let input = pressed_combo("ctrl+shift+d");
-    assert_eq!(translate_overlay_chord(&input, &bindings), None);
+    assert_eq!(translate_overlay_chord(&input, &bindings, TestSeamChords::Armed), None);
     assert_eq!(
         translate_key_action(&input, &bindings),
         Some(KeyAction::Layout(LayoutAction::CloseTab)),
@@ -335,7 +359,7 @@ fn overlay_chords_ignore_key_release() {
     let bindings = Bindings::parse(&KeybindingsConfig::default());
     let binding = Keybinding::parse("ctrl+shift+d").expect("valid combo");
     let released = input_for(&binding, KeyState::Released);
-    assert_eq!(translate_overlay_chord(&released, &bindings), None);
+    assert_eq!(translate_overlay_chord(&released, &bindings, TestSeamChords::Armed), None);
 }
 
 #[test]
@@ -352,4 +376,140 @@ fn invalid_bindings_are_skipped_not_fatal() {
     assert_eq!(bindings.split_vertical.len(), 1);
     let input = pressed_first(&bindings.split_vertical);
     assert_eq!(translate_layout_shortcut(&input, &bindings), Some(LayoutAction::SplitVertical));
+}
+
+/// A keybindings config in which exactly `bound` answer to `chord` and every
+/// other action answers to nothing, built through the same key names a
+/// `config.toml` uses.
+fn config_binding(bound: &[String], chord: &str) -> KeybindingsConfig {
+    let mut table = serde_json::to_value(KeybindingsConfig::default()).expect("serialize");
+    let map = table.as_object_mut().expect("a table of actions");
+    for (name, combos) in map.iter_mut() {
+        *combos =
+            if bound.contains(name) { serde_json::json!([chord]) } else { serde_json::json!([]) };
+    }
+    serde_json::from_value(table).expect("a keybindings table")
+}
+
+/// Every action name in `[keybindings]`.
+fn config_action_names() -> Vec<String> {
+    let table = serde_json::to_value(KeybindingsConfig::default()).expect("serialize");
+    table.as_object().expect("a table of actions").keys().cloned().collect()
+}
+
+/// The order in which actions claim a chord they share, first claimant first.
+///
+/// Read from the dispatcher itself: bind every remaining action to one chord,
+/// see which fires, take it out, repeat.
+fn dispatch_order() -> Vec<String> {
+    const CHORD: &str = "ctrl+alt+shift+home";
+    let input = input_for(&Keybinding::parse(CHORD).expect("valid"), KeyState::Pressed);
+    let fired = |bound: &[String]| {
+        translate_key_action(&input, &Bindings::parse(&config_binding(bound, CHORD)))
+    };
+    let mut remaining = config_action_names();
+    let alone: Vec<(String, KeyAction)> = remaining
+        .iter()
+        .map(|name| {
+            let action = fired(std::slice::from_ref(name));
+            (name.clone(), action.unwrap_or_else(|| panic!("{name} is bound and fires nothing")))
+        })
+        .collect();
+    let mut order = Vec::new();
+    while !remaining.is_empty() {
+        let winner = fired(&remaining).expect("a bound chord fires something");
+        let name = alone
+            .iter()
+            .find_map(|(name, action)| (*action == winner).then_some(name))
+            .expect("the winner is one of the actions")
+            .clone();
+        remaining.retain(|candidate| *candidate != name);
+        order.push(name);
+    }
+    order
+}
+
+/// Which action a chord fires when a config binds it to several is decided by
+/// position in the dispatch tables, and nothing else says so. The whole order
+/// is written out here so that reorganising those tables cannot change it
+/// unnoticed. It also proves completeness from the config side: every key
+/// under `[keybindings]` fires something, and no two fire the same thing.
+// @lat: [[test#GPUI Client Headless Suites#GPUI keybindings dispatch#Dispatch precedence is pinned]]
+#[test]
+fn a_shared_chord_goes_to_the_same_action_it_always_did() {
+    let order = dispatch_order();
+    let expected = [
+        // Panes
+        "split_vertical",
+        "split_horizontal",
+        "close_pane",
+        "cycle_pane",
+        "focus_left",
+        "focus_right",
+        "focus_up",
+        "focus_down",
+        "equalize",
+        // Workspaces
+        "workspace_split_vertical",
+        "workspace_split_horizontal",
+        "workspace_focus_left",
+        "workspace_focus_right",
+        "workspace_focus_up",
+        "workspace_focus_down",
+        // Tabs and windows
+        "new_window",
+        "new_claude_tab",
+        "new_claude_resume_tab",
+        "new_codex_tab",
+        "new_codex_resume_tab",
+        "new_pi_tab",
+        "new_tab",
+        "close_tab",
+        "next_tab",
+        "prev_tab",
+        "select_tab_1",
+        "select_tab_2",
+        "select_tab_3",
+        "select_tab_4",
+        "select_tab_5",
+        "select_tab_6",
+        "select_tab_7",
+        "select_tab_8",
+        "select_tab_9",
+        // Clipboard, scrollback and zoom
+        "copy",
+        "paste",
+        "scroll_up",
+        "scroll_down",
+        "scroll_top",
+        "scroll_bottom",
+        "prompt_jump_up",
+        "prompt_jump_down",
+        "jump_to_failure",
+        "zoom_in",
+        "zoom_out",
+        "zoom_reset",
+        // Overlays, after every layout action
+        "command_palette",
+        "settings",
+        "find",
+        // Fixed escape sequences, last
+        "word_left",
+        "word_right",
+        "delete_word_backward",
+        "delete_word_backward_ctrl",
+        "delete_word_forward",
+        "line_start",
+        "line_end",
+    ];
+    assert_eq!(order, expected);
+}
+
+/// The table is the dispatch order, and it names exactly the config's keys:
+/// what the dispatcher is observed to do with a shared chord is the order of
+/// [`Bindings::NAMES`], no more and no fewer.
+// @lat: [[test#GPUI Client Headless Suites#GPUI keybindings dispatch#Dispatch precedence is pinned]]
+#[test]
+fn the_action_table_is_the_dispatch_order_and_covers_the_config() {
+    assert_eq!(dispatch_order(), Bindings::NAMES);
 }

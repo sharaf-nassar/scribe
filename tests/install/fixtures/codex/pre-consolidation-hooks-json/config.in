@@ -1,0 +1,38 @@
+[features]
+hooks = true
+
+[hooks.state."@HOME@/.codex/hooks.json:pre_tool_use:0:0"]
+enabled = false
+trusted_hash = "sha256:57e335b439261dcdbaade527c8a610f5fb6ea8c83fb8b00deb9724794cbada18"
+
+[hooks.state."@HOME@/.codex/hooks.json:permission_request:0:0"]
+enabled = true
+trusted_hash = "sha256:1321ad01d26a5015cde43e6ee8bc30e88db661734f7b0b98bbe658e9166fb48a"
+
+[hooks.state."@HOME@/.codex/hooks.json:post_tool_use:0:0"]
+enabled = true
+trusted_hash = "sha256:162529545b84f63793af36c366a1a9234b9c767f9de0c3234fe04b04638f39fd"
+
+[hooks.state."@HOME@/.codex/hooks.json:post_tool_use:1:0"]
+enabled = true
+trusted_hash = "sha256:2446b120fb3ebf5a5805c29e173b6bdc36fc7d446b07b0630bbdb87ae7d2d524"
+
+[hooks.state."@HOME@/.codex/hooks.json:session_start:0:0"]
+enabled = true
+trusted_hash = "sha256:cbff38231b7fe88deb9f6b9262302b484c2903766ac40bb8c08e6e479da1b509"
+
+[hooks.state."@HOME@/.codex/hooks.json:user_prompt_submit:0:0"]
+enabled = true
+trusted_hash = "sha256:0e7e6c5203a304104020b30f39583512ecdf38b6f8f36349f8aceadaa759e91d"
+
+[hooks.state."@HOME@/.codex/hooks.json:stop:0:0"]
+enabled = true
+trusted_hash = "sha256:2047924992f16ee28f13e23f611c97d19dcfba37cf7f1092993d3b768b9b8e6f"
+
+[hooks.state."@HOME@/.codex/hooks.json:stop:1:0"]
+enabled = true
+trusted_hash = "sha256:96ff43f3fe8771e7db71b3010ddb63e770618794f7631fb3597dccc4b1e3eb6e"
+
+[hooks.state."@HOME@/.codex/hooks.json:stop:2:0"]
+enabled = true
+trusted_hash = "sha256:93bda06bf8f9a06170470ebfeb361c6bae51d279c9558e3f4f9cc2fc69cd3ebe"

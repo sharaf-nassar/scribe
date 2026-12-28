@@ -1,5 +1,6 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-config: pane-workspace-layout-config.toml
 # Scripted E2E: the pane and workspace layout is live in the running client.
 #
 # `pane_tree`, `workspace_tree` and `workspace_layout` shipped with green
@@ -48,6 +49,8 @@
 # SESSION, SCRIBE_CLIENT_PID and SCRIBE_CLIENT_LOG. Run it with:
 #   -e SCRIBE_EXTRA_CONFIG=$'[keybindings]\nworkspace_focus_left = "ctrl+alt+h"'
 set -e
+
+. /tests/visual/lib.bash
 
 # The chord `workspace_focus_left` is bound to for this run. Kept in a variable
 # so the rebind above and the keypress below can never drift.
@@ -140,11 +143,6 @@ window_diff() {
         \( "$2" -crop "${WIN_W}x${WIN_H}+${WIN_X}+${WIN_Y}" +repage \) \
         null: 2>&1 || true)
     printf '%s' "${value%%.*}"
-}
-
-send_keys() {
-    xdotool key --clearmodifiers "$@"
-    sleep 0.5
 }
 
 type_line() {

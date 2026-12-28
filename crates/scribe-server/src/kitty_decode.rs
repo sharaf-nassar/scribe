@@ -3,13 +3,12 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use flate2::{Decompress, FlushDecompress, Status};
+use scribe_common::terminal_images::{ImageLimitName, ImageLimits, TerminalImageRejectionReason};
 use scribe_image_decode::{
     BudgetError, DecodeAllocationClass, DecodeBudget, DecodeBuffer, DecodeStats, DecodeStorageError,
 };
 use scribe_png_decoder::{PngError, PngLimits, decode_png};
 use serde::{Deserialize, Serialize};
-
-use crate::terminal_images::{ImageLimitName, ImageLimits, TerminalImageRejectionReason};
 
 /// Kitty payload formats accepted by terminal-images v1.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -215,11 +214,15 @@ impl KittyTransfer {
             ));
         }
         if matches!(params.format, KittyFormat::Rgb | KittyFormat::Rgba) {
+            // A raw transmit that does not say how large it is carries a
+            // malformed control set, not an oversized image: `s=` and `v=`
+            // are simply missing. An orphaned continuation chunk lands here
+            // too, since it spells no controls at all.
             let width = params.width.ok_or_else(|| {
-                KittyDecodeError::reason(TerminalImageRejectionReason::InvalidDimensions)
+                KittyDecodeError::reason(TerminalImageRejectionReason::MalformedControl)
             })?;
             let height = params.height.ok_or_else(|| {
-                KittyDecodeError::reason(TerminalImageRejectionReason::InvalidDimensions)
+                KittyDecodeError::reason(TerminalImageRejectionReason::MalformedControl)
             })?;
             limits.canonical_rgba_len(width, height).map_err(|_| {
                 KittyDecodeError::reason(TerminalImageRejectionReason::InvalidDimensions)
@@ -593,10 +596,10 @@ fn normalize_raw(
 ) -> Result<DecodedParts, KittyDecodeError> {
     let width = params
         .width
-        .ok_or_else(|| KittyDecodeError::reason(TerminalImageRejectionReason::InvalidDimensions))?;
+        .ok_or_else(|| KittyDecodeError::reason(TerminalImageRejectionReason::MalformedControl))?;
     let height = params
         .height
-        .ok_or_else(|| KittyDecodeError::reason(TerminalImageRejectionReason::InvalidDimensions))?;
+        .ok_or_else(|| KittyDecodeError::reason(TerminalImageRejectionReason::MalformedControl))?;
     let rgba_len =
         usize::try_from(limits.canonical_rgba_len(width, height).map_err(|_| {
             KittyDecodeError::reason(TerminalImageRejectionReason::InvalidDimensions)

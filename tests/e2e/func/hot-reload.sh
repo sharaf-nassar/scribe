@@ -24,6 +24,25 @@ scribe-test daemon stop
 scribe-test server upgrade
 echo "PHASE 3 PASS: server hot-reload completed"
 
+# --- Phase 3b: the successor told its installer that it is serving ---
+# Debian postinst decides whether a hot-reload worked from this file rather
+# than from the log, so its place, name and `<phase> <pid>` line are a contract
+# between the server binary and a root-run shell script that no unit test on
+# either side can see across.
+RUNTIME_DIR="/run/user/$(id -u)/scribe"
+UPGRADE_PHASE="" UPGRADE_STATUS_PID=""
+for _ in $(seq 1 100); do
+    read -r UPGRADE_PHASE UPGRADE_STATUS_PID < "$RUNTIME_DIR/upgrade-status" 2>/dev/null || true
+    [ "$UPGRADE_PHASE" != "ready" ] || break
+    sleep 0.1
+done
+NEW_SERVER_PID="$(cat "$RUNTIME_DIR/scribe-server.pid")"
+if [ "$UPGRADE_PHASE" != "ready" ] || [ "$UPGRADE_STATUS_PID" != "$NEW_SERVER_PID" ]; then
+    echo "PHASE 3b FAIL: upgrade-status reads '${UPGRADE_PHASE} ${UPGRADE_STATUS_PID}', expected 'ready ${NEW_SERVER_PID}'"
+    exit 1
+fi
+echo "PHASE 3b PASS: successor reported 'ready ${NEW_SERVER_PID}' in upgrade-status"
+
 # --- Phase 4: Reconnect daemon and reattach to the session ---
 scribe-test daemon start
 scribe-test session attach "$SAVED_SESSION"

@@ -27,9 +27,13 @@ typedef FoundHost = ({String name, SavedHost host});
 /// attached session's frames, control and the ordered input queue. Screens
 /// listen to it and never talk to the bridge themselves.
 class Connection extends ChangeNotifier with WidgetsBindingObserver {
-  Connection() {
+  /// [dial] makes the dialer of each attempt. A test hands in one that
+  /// answers as told, which is how a failing link is reached without one.
+  Connection({Dial Function() dial = Dial.new}) : _newDial = dial {
     WidgetsBinding.instance.addObserver(this);
   }
+
+  final Dial Function() _newDial;
 
   final saved = SavedState();
 
@@ -38,7 +42,16 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   Future<bool> Function(SavedHost host, String fingerprint)? confirmHost;
 
   ControlState? control;
-  String? deliveryWarning;
+  String? get deliveryWarning {
+    if (_unconfirmedSessions.isEmpty && _interruptedInput.isEmpty) return null;
+    final sessions = {
+      ..._unconfirmedSessions,
+      for (final session in _interruptedInput.values) session.id: session.title,
+    };
+    return 'Input to ${sessions.values.join(', ')} may not have arrived. '
+        'Check ${sessions.length == 1 ? 'that session' : 'those sessions'} before sending again.';
+  }
+
   String? error;
   String status = 'Loading saved computers';
   SavedHost? host;
@@ -104,6 +117,9 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   /// Whether a dropped link is waiting out its backoff before redialling.
   bool get retrying => _retrying;
 
+  /// The last screen is stale until a fresh read restores input readiness.
+  bool get waitingForFrame => _frameRetries != 0;
+
   /// This phone holds the session's input; the computer's typing is refused.
   bool get controlling => online && control?.yours == true;
 
@@ -124,11 +140,16 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   /// Rows scrolled back from live output.
   int get offset => _offset;
 
-  bool _sendingInput = false;
+  // Writes awaiting a reply, including those whose session was left.
+  final _pendingInput = <Object, SessionRow>{};
+  // A close warns provisionally until the bridge says what was sent.
+  final _interruptedInput = <Object, SessionRow>{};
+  final _unconfirmedSessions = <String, String>{};
   // Key strokes waiting for the link, sent strictly in order.
   final _strokes = <Stroke>[];
   bool _draining = false;
-  Future<void> _drained = Future.value();
+  Future<void>? _drained;
+  int _inputGeneration = 0;
   int _mods = 0;
   int _locked = 0;
   bool _foreground = true;
@@ -139,9 +160,15 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   int _generation = 0;
   int _offset = 0;
   int _retries = 0;
+  int _frameRetries = 0;
+  bool _accessDenied = false;
   Dial? _dial;
   RemoteSession? _remote;
+  // The next read of the open session's screen, and nothing else.
   Timer? _timer;
+  // The wait before a dropped link is redialled. It is a handle of its own:
+  // the screen left up while it runs still scrolls, which re-reads the screen.
+  Timer? _retryTimer;
   Timer? _listTimer;
   Timer? _projectTimer;
   bool _boardOpen = false;
@@ -179,19 +206,16 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _cancelConnection() {
-    if (_sendingInput || _draining) {
-      deliveryWarning =
-          'Input to ${selected?.title ?? 'the previous session'} may not have arrived. Check that session before sending again.';
-    }
-    _sendingInput = false;
-    _strokes.clear();
-    _mods = 0;
-    _locked = 0;
+    _interruptedInput.addAll(_pendingInput);
+    _pendingInput.clear();
+    _resetInput();
     _generation++;
     _timer?.cancel();
+    _retryTimer?.cancel();
     _listTimer?.cancel();
     _projectTimer?.cancel();
     _retrying = false;
+    _frameRetries = 0;
     _dial?.cancel();
     _dial?.dispose();
     _dial = null;
@@ -201,6 +225,15 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     _polling = false;
     busy = false;
     control = null;
+  }
+
+  void _resetInput() {
+    _inputGeneration++;
+    _draining = false;
+    _drained = null;
+    _strokes.clear();
+    _mods = 0;
+    _locked = 0;
   }
 
   void _dropFrame() {
@@ -232,6 +265,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       final wasBackground = !_foreground;
       _foreground = true;
       if (wasBackground &&
+          !_accessDenied &&
           host != null &&
           (storageReady || identical(host, demoHost))) {
         unawaited(connect(host!, resume: true));
@@ -258,6 +292,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     final demo = identical(target, demoHost);
     if ((!storageReady && !demo) || !_foreground || _disposed) return;
     final reopen = resume ? selected : null;
+    _accessDenied = false;
     _cancelConnection();
     final generation = _generation;
     _set(() {
@@ -291,7 +326,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       final credential = demo ? null : await _credential();
       final name = demo ? '' : await device.deviceName();
       if (_disposed || generation != _generation || !_foreground) return;
-      final dial = Dial();
+      final dial = _newDial();
       _dial = dial;
       _set(() {
         status = demo
@@ -323,6 +358,10 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       if (_disposed || generation != _generation) return;
       if (!demo) await saved.remember(target);
       if (_disposed || generation != _generation) return;
+      // The dial has made its link. Holding it no longer is what tells a
+      // dial still being made from one that is done.
+      dial.dispose();
+      _dial = null;
       _set(() {
         sessions = rows;
         windows = layout ?? [];
@@ -338,7 +377,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
             selected = null;
             _dropFrame();
             _forgetProject();
-            error = 'That session has ended. Choose another one.';
+            error = _sessionEnded;
           });
         } else {
           await open(matching.first);
@@ -368,6 +407,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
           leaveHost();
         }
       } else {
+        _accessDenied = failure.code == FailureCode.accessDenied;
         _set(() {
           error = failure.message;
           status = 'Disconnected';
@@ -403,6 +443,16 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     _remote = null;
   }
 
+  void _disconnected(Failure failure) {
+    _accessDenied = failure.code == FailureCode.accessDenied;
+    _cancelConnection();
+    _set(() {
+      error = failure.message;
+      status = 'Disconnected';
+    });
+    _retry(failure.code);
+  }
+
   /// Keep the session list, the window layout and the previews some screen
   /// asked for current while the link is up.
   void _watchSessions(RemoteSession remote, {bool soon = false}) {
@@ -417,12 +467,10 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
           if (!busy) await _refresh(remote);
         } on Failure catch (failure) {
           if (!identical(remote, _remote)) return;
-          _cancelConnection();
-          _set(() {
-            error = failure.message;
-            status = 'Disconnected';
-          });
-          _retry(failure.code);
+          _disconnected(failure);
+          return;
+        } catch (fault, stack) {
+          _faulted(fault, stack, current: identical(remote, _remote));
           return;
         } finally {
           _watching = false;
@@ -526,14 +574,17 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
         await _poll(generation);
       }
     } on Failure catch (failure) {
-      if (!_disposed && generation == _generation) {
-        _cancelConnection();
-        _set(() {
-          error = failure.message;
-          status = 'Disconnected';
-        });
-        _retry(failure.code);
+      if (_disposed || generation != _generation) return;
+      if (failure.code == FailureCode.sessionEnded) {
+        busy = false;
+        await _leaveSession(notice: _sessionEnded);
+        return;
       }
+      _disconnected(failure);
+    } catch (fault, stack) {
+      // Left to escape, this would leave the link busy for good: nothing
+      // could be opened and the list would stop being read.
+      _faulted(fault, stack, current: !_disposed && generation == _generation);
     }
   }
 
@@ -556,6 +607,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       );
       if (_disposed || generation != _generation) return;
       _forceFrame = false;
+      _frameRetries = 0;
       _retries = 0;
       if (next != null) {
         final scene = next.scene;
@@ -610,15 +662,61 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       );
     } on Failure catch (failure) {
       if (_disposed || generation != _generation) return;
-      _cancelConnection();
-      _set(() {
-        error = failure.message;
-        status = 'Disconnected';
-      });
-      _retry(failure.code);
+      if (failure.code == FailureCode.sessionEnded) {
+        await _leaveSession(notice: _sessionEnded);
+        return;
+      }
+      if (failure.code == FailureCode.refused) {
+        // Only this read was refused: the link still answers.
+        await _leaveSession(notice: failure.message);
+        return;
+      }
+      if (failure.code == FailureCode.notReady) {
+        // Capture timed out. The host dropped control, not the attachment.
+        _resetInput();
+        _forceFrame = true;
+        control = null;
+        if (_frameRetries == _maxRetries) {
+          await _leaveSession(notice: failure.message);
+          return;
+        }
+        _timer = Timer(
+          _backoff(_frameRetries++),
+          () => unawaited(_poll(generation)),
+        );
+        _set(() => status = 'Waiting for a screen');
+        return;
+      }
+      _disconnected(failure);
+    } catch (fault, stack) {
+      _faulted(fault, stack, current: !_disposed && generation == _generation);
     } finally {
       if (generation == _generation) _polling = false;
     }
+  }
+
+  /// Not an answer from the computer but a fault on this side of the link:
+  /// the bridge panicking on generated code older than the Rust it calls,
+  /// say. The loop that met it reads nothing more, so a link still in use is
+  /// given up like a lost one, since a screen that has stopped updating must
+  /// not pass for a live one. It is not redialled, as the fault would only
+  /// repeat, and it is reported and not swallowed: it is a bug to be seen.
+  void _faulted(Object fault, StackTrace stack, {required bool current}) {
+    if (current) {
+      _cancelConnection();
+      _set(() {
+        error = 'Scribe ran into a problem and closed the connection.';
+        status = 'Disconnected';
+      });
+    }
+    FlutterError.reportError(
+      FlutterErrorDetails(
+        exception: fault,
+        stack: stack,
+        library: 'scribe connection',
+        context: ErrorDescription('while reading from a computer'),
+      ),
+    );
   }
 
   /// Keep what the open session's project shows current while the session
@@ -664,9 +762,17 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
               });
             }
           }
-        } on Failure {
+        } on Failure catch (failure) {
+          if (failure.code == FailureCode.accessDenied &&
+              identical(remote, _remote)) {
+            _disconnected(failure);
+            return;
+          }
           // A lost link is the screen poll's to report and retry, and a
           // refusal leaves what was last shown.
+        } catch (fault, stack) {
+          _faulted(fault, stack, current: current());
+          return;
         }
         if (current() && selected != null) _watchProject(remote);
       },
@@ -712,10 +818,22 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     Future<ControlState?> Function(RemoteSession remote) operation, {
     bool sendsInput = false,
   }) async {
-    // An explicit send keeps its place behind key strokes already queued.
-    if (sendsInput) await _drained;
     final remote = _remote;
-    if (remote == null || busy || !_foreground) return false;
+    if (remote == null || busy || !_foreground || waitingForFrame) return false;
+    if (sendsInput) {
+      // A send waits behind existing strokes, but cannot follow them into
+      // another view or start after another operation has taken its turn.
+      final waiting = _generation;
+      final input = _inputGeneration;
+      await _drained;
+      if (_disposed ||
+          waiting != _generation ||
+          input != _inputGeneration ||
+          busy ||
+          !canType) {
+        return false;
+      }
+    }
     _timer?.cancel();
     // Ignore an older viewport completing after this control operation.
     final generation = ++_generation;
@@ -723,9 +841,9 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     _polling = false;
     _set(() {
       busy = true;
-      _sendingInput = sendsInput;
       error = null;
     });
+    if (_disposed || generation != _generation) return false;
     try {
       final next = await operation(remote);
       if (_disposed || generation != _generation) return false;
@@ -742,10 +860,7 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       return false;
     } finally {
       if (!_disposed && generation == _generation) {
-        _set(() {
-          busy = false;
-          _sendingInput = false;
-        });
+        _set(() => busy = false);
         unawaited(_poll(generation));
       }
     }
@@ -772,15 +887,22 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     return _operate((remote) async {
       // Typed text is one line without tabs; anything else is a paste.
       if (text.contains(RegExp(r'[\t\n\r]'))) {
-        await remote.sendPaste(text: text);
-        if (submit) {
-          await remote.sendKey(
-            key: TerminalKey.enter,
-            held: const Held(shift: false, alt: false, control: false),
+        final generation = _generation;
+        await _sendInput(() => remote.sendPaste(text: text), composed: true);
+        if (submit && generation == _generation) {
+          await _sendInput(
+            () => remote.sendKey(
+              key: TerminalKey.enter,
+              held: const Held(shift: false, alt: false, control: false),
+            ),
+            composed: true,
           );
         }
       } else {
-        await remote.sendText(text: text, submit: submit);
+        await _sendInput(
+          () => remote.sendText(text: text, submit: submit),
+          composed: true,
+        );
       }
       return null;
     }, sendsInput: true);
@@ -789,20 +911,55 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
   Future<bool> sendPaste(String text) async {
     if (!_types(control)) return false;
     return _operate((remote) async {
-      await remote.sendPaste(text: text);
+      await _sendInput(() => remote.sendPaste(text: text), composed: true);
       return null;
     }, sendsInput: true);
   }
 
+  /// [composed] text is reported unsent when its link closes under it, and is
+  /// still there to send again.
+  Future<void> _sendInput(
+    Future<void> Function() send, {
+    bool composed = false,
+  }) async {
+    final request = Object();
+    _pendingInput[request] = selected!;
+    bool? inputUncertain;
+    try {
+      await send();
+      // Confirmed too late: a second copy would be a second delivery.
+      inputUncertain = composed && _interruptedInput.containsKey(request);
+    } on Failure catch (failure) {
+      inputUncertain = failure.inputUncertain;
+      rethrow;
+    } finally {
+      final pending = _pendingInput.remove(request);
+      if (inputUncertain != null) {
+        final interrupted = _interruptedInput.remove(request);
+        final session = pending ?? interrupted;
+        if (session != null && inputUncertain) {
+          _set(() => _unconfirmedSessions[session.id] = session.title);
+        } else if (interrupted != null && !_disposed) {
+          notifyListeners();
+        }
+      }
+    }
+  }
+
   void report(String? message) => _set(() => error = message);
 
-  void acknowledgeDelivery() => _set(() => deliveryWarning = null);
+  void acknowledgeDelivery() => _set(() {
+    _interruptedInput.clear();
+    _unconfirmedSessions.clear();
+  });
 
   void _operationFailed(Failure failure) {
-    if (failure.code == FailureCode.inputUncertain ||
+    if (failure.code == FailureCode.accessDenied ||
         linkLost(code: failure.code)) {
-      _cancelConnection();
+      _disconnected(failure);
+      return;
     }
+    if (failure.code == FailureCode.inputUncertain) _cancelConnection();
     _set(() {
       error = failure.code == FailureCode.inputUncertain
           ? null
@@ -855,12 +1012,22 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     if (event is KeyUpEvent || busy || !canType || keyboard.isMetaPressed) {
       return false;
     }
+    final down = keyboard.logicalKeysPressed;
     final held =
         _mods |
         (keyboard.isShiftPressed ? modShift : 0) |
-        (keyboard.isAltPressed ? modAlt : 0) |
+        (down.contains(LogicalKeyboardKey.altLeft) ? modAlt : 0) |
         (keyboard.isControlPressed ? modControl : 0);
-    final stroke = terminalStroke(event.logicalKey, event.character, held);
+    final stroke = terminalStroke(
+      event.logicalKey,
+      event.character,
+      held,
+      // Android reports AltGr as the right Alt, and an iPhone keyboard's
+      // right Option does the same job.
+      altGr:
+          down.contains(LogicalKeyboardKey.altRight) ||
+          down.contains(LogicalKeyboardKey.altGraph),
+    );
     if (stroke == null) return false;
     // A held key repeats only as fast as the link delivers it.
     if (event is! KeyRepeatEvent || _strokes.isEmpty) enqueue(stroke);
@@ -887,20 +1054,22 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _drain({({int column, int row, bool up})? wheel}) async {
     final remote = _remote;
+    final generation = _inputGeneration;
+    bool current() => generation == _inputGeneration;
     _draining = true;
     try {
       if (remote == null) return;
       if (wheel != null) {
-        await remote.sendWheel(
-          column: wheel.column,
-          row: wheel.row,
-          up: wheel.up,
+        await _sendInput(
+          () => remote.sendWheel(
+            column: wheel.column,
+            row: wheel.row,
+            up: wheel.up,
+          ),
         );
-        if (identical(remote, _remote)) _pollNow();
+        if (current()) _pollNow();
       }
-      while (_strokes.isNotEmpty &&
-          identical(remote, _remote) &&
-          _types(control)) {
+      while (current() && _strokes.isNotEmpty && _types(control)) {
         final first = _strokes.removeAt(0);
         var text = first.text;
         // Consecutive typed characters travel as one write.
@@ -908,26 +1077,28 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
           text += _strokes.removeAt(0).text;
         }
         final key = first.key;
-        if (first.literal) {
-          await remote.sendText(text: text, submit: false);
-        } else if (key != null) {
-          await remote.sendKey(key: key, held: first.held);
-        } else {
-          await remote.sendChord(character: text, held: first.held);
-        }
+        await _sendInput(() {
+          if (first.literal) return remote.sendText(text: text, submit: false);
+          if (key != null) return remote.sendKey(key: key, held: first.held);
+          return remote.sendChord(character: text, held: first.held);
+        });
         // Read the echo now instead of waiting out the poll timer.
-        if (identical(remote, _remote)) _pollNow();
+        if (current()) _pollNow();
       }
     } on Failure catch (failure) {
       // Later strokes are never sent after one whose delivery failed.
-      if (!_disposed && identical(remote, _remote)) _operationFailed(failure);
+      if (current()) _operationFailed(failure);
     } finally {
-      _strokes.clear();
-      _draining = false;
+      if (current()) {
+        _strokes.clear();
+        _draining = false;
+      }
     }
   }
 
   void _pollNow() {
+    // With no link there is nothing to read, and nothing of this to cancel.
+    if (_remote == null || waitingForFrame) return;
     _timer?.cancel();
     unawaited(_poll(_generation));
   }
@@ -942,16 +1113,20 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
     _pollNow();
   }
 
+  static const _maxRetries = 5;
+  static Duration _backoff(int attempt) =>
+      Duration(milliseconds: 500 * (1 << attempt));
+
   void _retry(FailureCode code) {
     if (!_foreground ||
         host == null ||
-        _retries >= 5 ||
+        _retries >= _maxRetries ||
         !linkLost(code: code)) {
       return;
     }
-    final delay = Duration(milliseconds: 500 * (1 << _retries++));
+    final delay = _backoff(_retries++);
     _set(() => _retrying = true);
-    _timer = Timer(delay, () {
+    _retryTimer = Timer(delay, () {
       _retrying = false;
       if (!_disposed && _foreground && host != null) {
         unawaited(connect(host!, resume: true));
@@ -969,16 +1144,32 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Leave the open session and return to the list. The session itself keeps
   /// running on the computer.
-  Future<void> backToSessions() async {
+  Future<void> backToSessions() => _leaveSession();
+
+  /// What the user reads when the session they had open is gone.
+  static const _sessionEnded = 'That session has ended. Choose another one.';
+
+  /// Return to the list, with a [notice] when the computer ended the
+  /// session, refused its screen or could not provide one within the retry
+  /// budget.
+  Future<void> _leaveSession({String? notice}) async {
     final remote = _remote;
     final target = host;
-    final held = control?.yours == true || control?.pending == true;
+    // After a failed read, detaching releases any control still held.
+    final held =
+        notice == null && (control?.yours == true || control?.pending == true);
+    _frameRetries = 0;
     _timer?.cancel();
+    // A dial that has its link but has not yet said so is given up with the
+    // view it was for, and made again for the list: its own end would find
+    // the view gone, and leave the link busy and unwatched.
+    final dialling = _dial != null;
     final generation = ++_generation;
     _polling = false;
-    _strokes.clear();
-    _mods = 0;
-    _locked = 0;
+    // The server accepts only one attachment per link. Keep the list from
+    // opening another session until this one has detached.
+    busy = remote != null && !dialling;
+    _resetInput();
     forgetLayouts();
     // What the workspace's project showed is kept for its next session.
     _projectTimer?.cancel();
@@ -988,23 +1179,46 @@ class Connection extends ChangeNotifier with WidgetsBindingObserver {
       _dropFrame();
       _boardOpen = false;
       _offset = 0;
-      error = null;
+      if (!_accessDenied) error = notice;
       status = remote == null ? 'Disconnected' : 'Connected';
     });
-    if (remote == null) {
-      if (target != null) await connect(target);
+    if (remote == null || dialling) {
+      if (target != null && !_accessDenied) await connect(target);
       return;
     }
+    bool current() =>
+        !_disposed && generation == _generation && selected == null;
     try {
+      if (!current()) return;
       if (held) await remote.releaseControl();
+      if (!current()) return;
       await remote.detach();
+      if (!current()) return;
+      _set(() => busy = false);
       final rows = await remote.sessions();
-      if (!_disposed && generation == _generation) _set(() => sessions = rows);
-    } on Failure {
-      // A link that cannot detach cleanly is replaced, never reused.
-      if (!_disposed && generation == _generation && target != null) {
-        await connect(target);
+      if (current()) _set(() => sessions = rows);
+    } on Failure catch (failure) {
+      if (!current()) return;
+      if (failure.code == FailureCode.accessDenied) {
+        _disconnected(failure);
+        return;
       }
+      // A link that cannot detach cleanly is replaced, never reused.
+      if (target != null) {
+        final connecting = connect(target);
+        final replacement = _generation;
+        await connecting;
+        if (notice != null &&
+            replacement == _generation &&
+            !_disposed &&
+            online &&
+            selected == null &&
+            error == null) {
+          _set(() => error = notice);
+        }
+      }
+    } catch (fault, stack) {
+      _faulted(fault, stack, current: current());
     }
   }
 

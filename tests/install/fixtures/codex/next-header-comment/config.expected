@@ -1,0 +1,38 @@
+[features]
+web_search = true
+hooks = true
+
+[mcp_servers.docs]   # a table that happens to use the same key names
+hooks = "keep me"
+codex_hooks = "and me"
+
+  [tui]  
+notifications = true
+
+[hooks.state."@HOME@/.codex/hooks.json:pre_tool_use:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/hooks.json:permission_request:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/hooks.json:post_tool_use:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/hooks.json:session_start:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/hooks.json:session_end:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/hooks.json:user_prompt_submit:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"
+
+[hooks.state."@HOME@/.codex/hooks.json:stop:0:0"]
+enabled = true
+trusted_hash = "sha256:@SCRIBE@"

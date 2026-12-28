@@ -22,13 +22,13 @@ use scribe_common::protocol::{
     TerminalSize, WorkspaceTreeNode,
 };
 
-use crate::layout::{LayoutNode, PaneId, Rect, SplitDirection};
+use crate::layout::{LayoutNode, LayoutTree, PaneId, Rect, SplitDirection};
 use crate::prompt_bar::PromptBarData;
 use crate::restore_state::{
-    LaunchBinding, LaunchKind, LaunchRecord, PaneSnapshot, TabSnapshot, WindowRestoreState,
-    WorkspaceLayoutSnapshot, WorkspaceSnapshot,
+    LaunchBinding, LaunchKind, LaunchRecord, PaneSnapshot, RESTORE_SCHEMA_VERSION, TabSnapshot,
+    WindowRestoreState, WorkspaceLayoutSnapshot, WorkspaceSnapshot,
 };
-use crate::workspace_layout::WindowLayout;
+use crate::workspace_layout::{WindowLayout, pane_tree_to_layout_node};
 
 /// Terminal grid dimensions (columns × rows) for a pane.
 ///
@@ -112,20 +112,99 @@ pub struct PaneRestore {
     pub last_conversation_id: Option<String>,
 }
 
+/// One saved tab on its way into or out of a snapshot: its pane split, the
+/// session that anchors it, and the pane focused inside it.
+///
+/// Snapshot-only. The live focused pane is the shell's; this records what a
+/// snapshot being written will save, or what one being replayed saved.
+pub struct TabDraft {
+    pub session_id: SessionId,
+    pub pane_layout: LayoutTree,
+    pub focused_pane: PaneId,
+}
+
+/// The tabs of one region, in strip order, and the index of the one shown.
+#[derive(Default)]
+pub struct RegionDraft {
+    pub tabs: Vec<TabDraft>,
+    pub active_tab: usize,
+}
+
+/// Every region's tabs for one window while a cold-restart snapshot is
+/// written or replayed.
+///
+/// A [`WindowLayout`] holds the regions and no tabs, and the persisted
+/// snapshot names panes by launch id, not by [`PaneId`]. This is the form
+/// between the two: the live shell lowers its per-tab trees into it to write
+/// a snapshot, and a replay builds it from a snapshot for the shell to adopt.
+#[derive(Default)]
+pub struct TabDrafts {
+    regions: HashMap<WorkspaceId, RegionDraft>,
+}
+
+impl TabDrafts {
+    /// Append a tab to `workspace_id`'s region from a wire pane tree, minting
+    /// a fresh [`PaneId`] per leaf, and make it the region's shown tab.
+    ///
+    /// Returns the `(SessionId, PaneId)` pairs in depth-first order, the
+    /// first being the tab's root pane, or `None` for a tree with no leaf.
+    pub fn add_tab(
+        &mut self,
+        workspace_id: WorkspaceId,
+        session_id: SessionId,
+        pane_tree: &PaneTreeNode,
+    ) -> Option<Vec<(SessionId, PaneId)>> {
+        let (layout_root, pairs) = pane_tree_to_layout_node(pane_tree);
+        let first_pane_id = pairs.first().map(|&(_, pane_id)| pane_id)?;
+        let region = self.regions.entry(workspace_id).or_default();
+        region.tabs.push(TabDraft {
+            session_id,
+            pane_layout: LayoutTree::from_root(layout_root, first_pane_id),
+            focused_pane: first_pane_id,
+        });
+        region.active_tab = region.tabs.len().saturating_sub(1);
+        Some(pairs)
+    }
+
+    /// Mark the tab at `index` as the one `workspace_id`'s region shows.
+    /// An index past the region's tabs is ignored.
+    pub fn set_active_tab(&mut self, workspace_id: WorkspaceId, index: usize) {
+        if let Some(region) = self.regions.get_mut(&workspace_id)
+            && index < region.tabs.len()
+        {
+            region.active_tab = index;
+        }
+    }
+
+    /// The tab `workspace_id`'s region shows.
+    pub fn active_tab_mut(&mut self, workspace_id: WorkspaceId) -> Option<&mut TabDraft> {
+        let region = self.regions.get_mut(&workspace_id)?;
+        region.tabs.get_mut(region.active_tab)
+    }
+
+    /// One region's tabs, if it has any.
+    #[must_use]
+    pub fn region(&self, workspace_id: WorkspaceId) -> Option<&RegionDraft> {
+        self.regions.get(&workspace_id)
+    }
+
+    /// Take one region's tabs out, leaving it with none.
+    pub fn take_region(&mut self, workspace_id: WorkspaceId) -> RegionDraft {
+        self.regions.remove(&workspace_id).unwrap_or_default()
+    }
+}
+
 /// A window rebuilt from a cold-restart snapshot.
 pub struct RebuiltWindow {
     pub layout: WindowLayout,
+    pub tabs: TabDrafts,
     pub panes: HashMap<PaneId, PaneRestore>,
     pub launches: VecDeque<ReplayLaunch>,
 }
 
-/// Ordered replay queue drained one launch at a time.
-pub struct ReplayState {
-    pub launches: VecDeque<ReplayLaunch>,
-}
-
 struct ReplayRebuildContext<'a> {
-    layout: &'a mut WindowLayout,
+    layout: &'a WindowLayout,
+    tabs: &'a mut TabDrafts,
     panes: &'a mut HashMap<PaneId, PaneRestore>,
     launches: &'a mut VecDeque<ReplayLaunch>,
     records: &'a [LaunchRecord],
@@ -186,18 +265,16 @@ pub fn new_ai_binding(
 pub fn snapshot_window_restore<S: BuildHasher>(
     window_id: WindowId,
     layout: &WindowLayout,
+    tabs: &TabDrafts,
     panes: &HashMap<PaneId, PaneRestore, S>,
 ) -> WindowRestoreState {
-    let pane_to_session: HashMap<PaneId, SessionId> =
-        panes.iter().map(|(pane_id, pane)| (*pane_id, pane.session_id)).collect();
-
     WindowRestoreState {
-        version: 1,
+        version: RESTORE_SCHEMA_VERSION,
         window_id,
         focused_workspace_id: layout.focused_workspace_id(),
-        root: snapshot_workspace_tree(&layout.to_tree(&pane_to_session)),
-        workspaces: snapshot_workspaces(layout, panes),
-        launches: snapshot_launches(layout, panes),
+        root: snapshot_workspace_tree(&layout.to_tree()),
+        workspaces: snapshot_workspaces(layout, tabs, panes),
+        launches: snapshot_launches(layout, tabs, panes),
     }
 }
 
@@ -305,11 +382,6 @@ pub fn replay_command_from_record(record: &LaunchRecord) -> ReplayCommand {
         }
         LaunchKind::ShellTool { tool } => ReplayCommand::Tool(*tool),
     }
-}
-
-/// Pop the next launch from the replay queue.
-pub fn next_launch(replay: &mut ReplayState) -> Option<ReplayLaunch> {
-    replay.launches.pop_front()
 }
 
 // ---------------------------------------------------------------------------
@@ -476,10 +548,18 @@ fn collect_launch_ids_from_pane_snapshot(node: &PaneSnapshot, out: &mut Vec<Stri
 
 fn rebuild_layout_from_snapshot(snapshot: &WindowRestoreState) -> RebuiltWindow {
     let mut layout = layout_from_snapshot(&snapshot.root, snapshot.focused_workspace_id);
+    for workspace in &snapshot.workspaces {
+        if let Some(slot) = layout.find_workspace_mut(workspace.workspace_id) {
+            slot.name.clone_from(&workspace.name);
+            slot.accent_color = workspace.accent_color;
+        }
+    }
+    let mut tabs = TabDrafts::default();
     let mut panes = HashMap::new();
     let mut launches = VecDeque::new();
     let mut context = ReplayRebuildContext {
-        layout: &mut layout,
+        layout: &layout,
+        tabs: &mut tabs,
         panes: &mut panes,
         launches: &mut launches,
         records: &snapshot.launches,
@@ -489,7 +569,7 @@ fn rebuild_layout_from_snapshot(snapshot: &WindowRestoreState) -> RebuiltWindow 
         apply_workspace_snapshot(workspace, &mut context);
     }
 
-    RebuiltWindow { layout, panes, launches }
+    RebuiltWindow { layout, tabs, panes, launches }
 }
 
 fn layout_from_snapshot(
@@ -503,16 +583,16 @@ fn layout_from_snapshot(
 }
 
 fn apply_workspace_snapshot(workspace: &WorkspaceSnapshot, context: &mut ReplayRebuildContext<'_>) {
-    if let Some(slot) = context.layout.find_workspace_mut(workspace.workspace_id) {
-        slot.name.clone_from(&workspace.name);
-        slot.accent_color = workspace.accent_color;
+    // A workspace the saved topology has no region for restores nothing.
+    if context.layout.find_workspace(workspace.workspace_id).is_none() {
+        return;
     }
 
     for tab in &workspace.tabs {
         restore_tab_snapshot(workspace, tab, context);
     }
 
-    context.layout.set_active_tab(workspace.workspace_id, workspace.active_tab_index);
+    context.tabs.set_active_tab(workspace.workspace_id, workspace.active_tab_index);
 }
 
 fn restore_tab_snapshot(
@@ -522,21 +602,11 @@ fn restore_tab_snapshot(
 ) {
     let placeholder_session = SessionId::new();
     let pane_pairs = context
-        .layout
-        .add_tab_with_pane_tree(
-            workspace.workspace_id,
-            placeholder_session,
-            &restore_pane_tree(&tab.pane_tree),
-        )
+        .tabs
+        .add_tab(workspace.workspace_id, placeholder_session, &restore_pane_tree(&tab.pane_tree))
         .unwrap_or_default();
     let tab_placeholder_session_id =
         pane_pairs.first().map(|(placeholder_session_id, _)| *placeholder_session_id);
-
-    let active_tab_index = context
-        .layout
-        .find_workspace(workspace.workspace_id)
-        .map(|slot| slot.active_tab)
-        .unwrap_or_default();
 
     let mut focused_pane_id = None;
     let mut launch_ids = Vec::new();
@@ -560,16 +630,15 @@ fn restore_tab_snapshot(
         }
     }
 
+    // The tab just added is the one its region shows until the caller's
+    // `set_active_tab` says otherwise.
     if let Some(focused_pane_id) = focused_pane_id
-        && let Some(restored_tab) = context
-            .layout
-            .find_workspace_mut(workspace.workspace_id)
-            .and_then(|slot| slot.tabs.get_mut(active_tab_index))
+        && let Some(restored_tab) = context.tabs.active_tab_mut(workspace.workspace_id)
     {
         if let Some(tab_placeholder_session_id) = tab_placeholder_session_id {
             restored_tab.session_id = tab_placeholder_session_id;
         }
-        restored_tab.restored_focused_pane = focused_pane_id;
+        restored_tab.focused_pane = focused_pane_id;
     }
 }
 
@@ -663,9 +732,8 @@ fn workspace_tree_from_snapshot(node: &WorkspaceLayoutSnapshot) -> WorkspaceTree
             workspace_id: *workspace_id,
             session_ids: Vec::new(),
             pane_trees: Vec::new(),
-            // Active tab is restored later via `apply_workspace_snapshot` →
-            // `set_active_tab`; this builder only synthesises the structural
-            // tree, so 0 is fine.
+            // This builds only the region topology. The tabs, and which one
+            // each region shows, are restored beside it in `TabDrafts`.
             active_tab_index: 0,
         },
         WorkspaceLayoutSnapshot::Split { direction, ratio, first, second } => {
@@ -681,30 +749,39 @@ fn workspace_tree_from_snapshot(node: &WorkspaceLayoutSnapshot) -> WorkspaceTree
 
 fn snapshot_workspaces<S: BuildHasher>(
     layout: &WindowLayout,
+    tabs: &TabDrafts,
     panes: &HashMap<PaneId, PaneRestore, S>,
 ) -> Vec<WorkspaceSnapshot> {
     layout
         .workspace_ids_in_order()
         .into_iter()
         .filter_map(|workspace_id| layout.find_workspace(workspace_id))
-        .map(|workspace| WorkspaceSnapshot {
-            workspace_id: workspace.workspace_id,
-            name: workspace.name.clone(),
-            accent_color: workspace.accent_color,
-            active_tab_index: workspace.active_tab,
-            tabs: workspace
-                .tabs
-                .iter()
-                .map(|tab| TabSnapshot {
-                    focused_launch_id: panes
-                        .get(&tab.restored_focused_pane)
-                        .map(|pane| pane.launch_binding.launch_id.clone())
-                        .unwrap_or_default(),
-                    pane_tree: snapshot_pane_tree(tab.pane_layout.root(), panes),
-                })
-                .collect(),
+        .map(|workspace| {
+            let region = tabs.region(workspace.workspace_id);
+            WorkspaceSnapshot {
+                workspace_id: workspace.workspace_id,
+                name: workspace.name.clone(),
+                accent_color: workspace.accent_color,
+                active_tab_index: region.map_or(0, |region| region.active_tab),
+                tabs: region.map_or_else(Vec::new, |region| {
+                    region.tabs.iter().map(|tab| snapshot_tab(tab, panes)).collect()
+                }),
+            }
         })
         .collect()
+}
+
+fn snapshot_tab<S: BuildHasher>(
+    tab: &TabDraft,
+    panes: &HashMap<PaneId, PaneRestore, S>,
+) -> TabSnapshot {
+    TabSnapshot {
+        focused_launch_id: panes
+            .get(&tab.focused_pane)
+            .map(|pane| pane.launch_binding.launch_id.clone())
+            .unwrap_or_default(),
+        pane_tree: snapshot_pane_tree(tab.pane_layout.root(), panes),
+    }
 }
 
 fn snapshot_pane_tree<S: BuildHasher>(
@@ -729,12 +806,13 @@ fn snapshot_pane_tree<S: BuildHasher>(
 
 fn snapshot_launches<S: BuildHasher>(
     layout: &WindowLayout,
+    tabs: &TabDrafts,
     panes: &HashMap<PaneId, PaneRestore, S>,
 ) -> Vec<LaunchRecord> {
     let mut launches = Vec::new();
     for workspace_id in layout.workspace_ids_in_order() {
-        let Some(workspace) = layout.find_workspace(workspace_id) else { continue };
-        for tab in &workspace.tabs {
+        let Some(region) = tabs.region(workspace_id) else { continue };
+        for tab in &region.tabs {
             launches.extend(tab.pane_layout.all_pane_ids().into_iter().filter_map(|pane_id| {
                 let pane = panes.get(&pane_id)?;
                 Some(LaunchRecord {
@@ -798,6 +876,49 @@ mod tests {
         }
     }
 
+    /// Adding a draft tab shows it, so a replay sets the shown tab only once
+    /// every tab of the region is in; an index past the tabs changes nothing.
+    #[test]
+    fn a_draft_region_shows_the_last_tab_added_until_told_otherwise() {
+        let workspace_id = WorkspaceId::new();
+        let mut drafts = TabDrafts::default();
+        let sessions = [SessionId::new(), SessionId::new(), SessionId::new()];
+        for session_id in sessions {
+            drafts.add_tab(workspace_id, session_id, &PaneTreeNode::Leaf { session_id });
+        }
+        assert_eq!(drafts.region(workspace_id).map(|region| region.active_tab), Some(2));
+
+        drafts.set_active_tab(workspace_id, 1);
+        assert_eq!(
+            drafts.active_tab_mut(workspace_id).map(|tab| tab.session_id),
+            Some(sessions[1])
+        );
+        drafts.set_active_tab(workspace_id, 3);
+        assert_eq!(drafts.region(workspace_id).map(|region| region.active_tab), Some(1));
+    }
+
+    /// A split pane tree becomes one draft tab whose panes are paired with
+    /// their sessions in depth-first order, the root pane first and focused.
+    #[test]
+    fn a_draft_tab_pairs_the_panes_of_a_split_in_order() {
+        let (root, split) = (SessionId::new(), SessionId::new());
+        let tree = PaneTreeNode::Split {
+            direction: LayoutDirection::Horizontal,
+            ratio: 0.6,
+            first: Box::new(PaneTreeNode::Leaf { session_id: root }),
+            second: Box::new(PaneTreeNode::Leaf { session_id: split }),
+        };
+        let workspace_id = WorkspaceId::new();
+        let mut drafts = TabDrafts::default();
+        let pairs = drafts.add_tab(workspace_id, root, &tree).expect("the tree has leaves");
+        let (sessions, panes): (Vec<SessionId>, Vec<PaneId>) = pairs.into_iter().unzip();
+        assert_eq!(sessions, [root, split]);
+
+        let tab = drafts.active_tab_mut(workspace_id).expect("the tab was added");
+        assert_eq!(tab.pane_layout.all_pane_ids(), panes);
+        assert_eq!(Some(tab.focused_pane), panes.first().copied());
+    }
+
     // @lat: [[client#GPUI Client Spike#Cold Restart Restore#Replay rebuilds layout and queue]]
     #[test]
     fn prepare_replay_rebuilds_layout_and_queue() {
@@ -832,7 +953,8 @@ mod tests {
         let snapshot = single_pane_snapshot(window_id, workspace_id, "launch-a");
 
         let rebuilt = prepare_replay(&snapshot);
-        let reserialised = snapshot_window_restore(window_id, &rebuilt.layout, &rebuilt.panes);
+        let reserialised =
+            snapshot_window_restore(window_id, &rebuilt.layout, &rebuilt.tabs, &rebuilt.panes);
 
         assert_eq!(reserialised.window_id, window_id);
         assert_eq!(reserialised.focused_workspace_id, workspace_id);
@@ -913,7 +1035,8 @@ mod tests {
         assert_eq!(pane.prompts.prompts.latest_prompt_at, Some(1_700_000_000));
         assert_eq!(pane.prompts.prompts.latest_prompt_finished_at, Some(1_700_000_042));
 
-        let reserialised = snapshot_window_restore(window_id, &rebuilt.layout, &rebuilt.panes);
+        let reserialised =
+            snapshot_window_restore(window_id, &rebuilt.layout, &rebuilt.tabs, &rebuilt.panes);
         let written = &reserialised.launches[0];
         assert_eq!(written.prompts.first_prompt.as_deref(), Some("build the thing"));
         assert_eq!(written.prompts.latest_prompt.as_deref(), Some("now ship it"));
@@ -1136,7 +1259,8 @@ mod tests {
         // The prompt history still belongs to the conversation it was saved in.
         assert_eq!(pane.last_conversation_id.as_deref(), Some("/s/session.jsonl"));
 
-        let reserialised = snapshot_window_restore(window_id, &rebuilt.layout, &rebuilt.panes);
+        let reserialised =
+            snapshot_window_restore(window_id, &rebuilt.layout, &rebuilt.tabs, &rebuilt.panes);
         assert_eq!(reserialised.launches[0].resume, Some(program));
     }
 
@@ -1155,7 +1279,8 @@ mod tests {
             conversation_id: Some("/s/session.jsonl".to_owned()),
         };
 
-        let reserialised = snapshot_window_restore(window_id, &rebuilt.layout, &rebuilt.panes);
+        let reserialised =
+            snapshot_window_restore(window_id, &rebuilt.layout, &rebuilt.tabs, &rebuilt.panes);
         let replayed = promote_pi_replay_launches(prepare_replay(&reserialised), true);
 
         // The file has to survive the write and the replay: it is the only

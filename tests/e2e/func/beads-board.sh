@@ -1,5 +1,8 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func)." >&2; exit 99; }
+# e2e-timeout: 1500
+# e2e-env: SCRIBE_SHARE_TAP=1
+# e2e-docker: -v ./.impeccable/mocks/a2a3-contract.json:/mocks/a2a3-contract.json:ro
 # @lat: [[test#Test Harness#E2E Functional Tests#Real Beads Board Refresh]]
 set -euo pipefail
 
@@ -104,13 +107,13 @@ else
     BOARD=$(scribe-test beads-board)
 fi
 
-printf '%s\n' "$BOARD" | grep -q '"Ready"' \
+grep -q '"Ready"' <<<"$BOARD" \
     || fail "board refresh did not reach Ready: $BOARD"
 READY_LANE=${BOARD#*'"ready":['}
 READY_LANE=${READY_LANE%%'],"in_progress"'*}
-printf '%s\n' "$READY_LANE" | grep -Fq '"id":"e2e-ready","title":"Real board refresh"' \
+grep -Fq '"id":"e2e-ready","title":"Real board refresh"' <<<"$READY_LANE" \
     || fail "seeded ready issue was absent from the Ready lane: $BOARD"
-printf '%s\n' "$BOARD" | grep -Fq '"ready_total":5' \
+grep -Fq '"ready_total":5' <<<"$BOARD" \
     || fail "Ready total included the epic record: $BOARD"
 python3 - "$BOARD" <<'PY'
 import json
@@ -132,10 +135,10 @@ PY
     cd "$PROJECT"
     bd delete e2e-order-old e2e-order-new --force >/dev/null
 )
-if printf '%s\n' "$BOARD" | grep -Fq '"id":"e2e-epic"'; then
+if grep -Fq '"id":"e2e-epic"' <<<"$BOARD"; then
     fail "epic appeared as a standalone board card: $BOARD"
 fi
-printf '%s\n' "$BOARD" | grep -Fq '"id":"e2e-detail","title":"Complete card detail","priority":1,"blocker_ids":["e2e-blocker"],"parent_epic_name":"Card detail epic"' \
+grep -Fq '"id":"e2e-detail","title":"Complete card detail","priority":1,"blocker_ids":["e2e-blocker"],"parent_epic_name":"Card detail epic"' <<<"$BOARD" \
     || fail "child card lost its parent epic name: $BOARD"
 
 DETAIL=$(cd "$PROJECT" && bd show e2e-detail --json --include-comments --include-dependents)
@@ -169,24 +172,24 @@ for expected in \
     '"author": "Fixture Reviewer"' \
     '"text": "Newest deterministic fixture comment."'
 do
-    printf '%s\n' "$DETAIL" | grep -Fq "$expected" \
+    grep -Fq "$expected" <<<"$DETAIL" \
         || fail "seeded detail omitted $expected: $DETAIL"
 done
-printf '%s\n' "$DETAIL" | grep -Fq '"beads"' \
+grep -Fq '"beads"' <<<"$DETAIL" \
     || fail "seeded detail omitted beads label: $DETAIL"
-printf '%s\n' "$DETAIL" | grep -Fq '"detail-fixture"' \
+grep -Fq '"detail-fixture"' <<<"$DETAIL" \
     || fail "seeded detail omitted detail-fixture label: $DETAIL"
-printf '%s\n' "$DETAIL" | grep -Eq '"created_at": "[0-9]{4}-[0-9]{2}-[0-9]{2}T' \
+grep -Eq '"created_at": "[0-9]{4}-[0-9]{2}-[0-9]{2}T' <<<"$DETAIL" \
     || fail "seeded detail omitted created_at: $DETAIL"
-printf '%s\n' "$DETAIL" | grep -Eq '"updated_at": "[0-9]{4}-[0-9]{2}-[0-9]{2}T' \
+grep -Eq '"updated_at": "[0-9]{4}-[0-9]{2}-[0-9]{2}T' <<<"$DETAIL" \
     || fail "seeded detail omitted updated_at: $DETAIL"
-printf '%s\n' "$CLOSED" | grep -Fq '"status": "closed"' \
+grep -Fq '"status": "closed"' <<<"$CLOSED" \
     || fail "closed fixture stayed open: $CLOSED"
-printf '%s\n' "$CLOSED" | grep -Fq '"close_reason": "Closed fixture reason."' \
+grep -Fq '"close_reason": "Closed fixture reason."' <<<"$CLOSED" \
     || fail "closed fixture omitted its reason: $CLOSED"
-printf '%s\n' "$CLOSED" | grep -Eq '"closed_at": "[0-9]{4}-[0-9]{2}-[0-9]{2}T' \
+grep -Eq '"closed_at": "[0-9]{4}-[0-9]{2}-[0-9]{2}T' <<<"$CLOSED" \
     || fail "closed fixture omitted closed_at: $CLOSED"
-printf '%s\n' "$DEFERRED" | grep -Fq '"defer_until": "2030-03-01T00:00:00Z"' \
+grep -Fq '"defer_until": "2030-03-01T00:00:00Z"' <<<"$DEFERRED" \
     || fail "deferred fixture omitted defer_until: $DEFERRED"
 
 # @lat: [[test#Test Harness#E2E Functional Tests#Real Beads Board Refresh#Flow epic admission]]
@@ -209,9 +212,9 @@ graph_outcome() {
 # Same epic id, a region that never seeded it: the server resolves the graph
 # from the requesting workspace's own root, so this must not leak across.
 ISOLATED=$(graph_outcome flow-epic)
-printf '%s\n' "$ISOLATED" | grep -Fq '"no_graph"' \
+grep -Fq '"no_graph"' <<<"$ISOLATED" \
     || fail "flow-epic leaked into the real-board region: $ISOLATED"
-printf '%s\n' "$ISOLATED" | grep -Fq '"no_epic"' \
+grep -Fq '"no_epic"' <<<"$ISOLATED" \
     || fail "cross-region epic miss was not reported as no_epic: $ISOLATED"
 
 # The create is what binds the new workspace to the Flow project root, and a
@@ -219,7 +222,7 @@ printf '%s\n' "$ISOLATED" | grep -Fq '"no_epic"' \
 # cached list rather than issuing a second `bd` query.
 scribe-test session create --cwd "$BEADS_FLOW_PROJECT" >/dev/null
 FLOW_BOARD=$(scribe-test beads-board)
-printf '%s\n' "$FLOW_BOARD" | grep -Fq '"id":"flow-release"' \
+grep -Fq '"id":"flow-release"' <<<"$FLOW_BOARD" \
     || fail "the Flow workspace board never carried its own issues: $FLOW_BOARD"
 
 ADMITTED=$(graph_outcome flow-epic)
@@ -257,13 +260,13 @@ PY
 # Both tracker-representable refusals leave the board in lanes. bd cannot store
 # a cycle, so that admission arm stays a unit case over an in-memory graph.
 REFUSED=$(graph_outcome flow-inadmissible-epic)
-printf '%s\n' "$REFUSED" | grep -Fq '"no_graph"' \
+grep -Fq '"no_graph"' <<<"$REFUSED" \
     || fail "inadmissible epic was not refused: $REFUSED"
-printf '%s\n' "$REFUSED" | grep -Eq '"(disconnected|external_blocker)"' \
+grep -Eq '"(disconnected|external_blocker)"' <<<"$REFUSED" \
     || fail "inadmissible epic gave no admission reason: $REFUSED"
 
 NOT_AN_EPIC=$(graph_outcome flow-external-blocker)
-printf '%s\n' "$NOT_AN_EPIC" | grep -Fq '"no_epic"' \
+grep -Fq '"no_epic"' <<<"$NOT_AN_EPIC" \
     || fail "a non-epic issue returned something other than no_epic: $NOT_AN_EPIC"
 
 echo 'PASS: real bd admitted the Flow epic with its satisfied blocker edge, refused both' \
@@ -332,7 +335,9 @@ measure_rail() {
     BOARD_INSET=$(board_inset "${PRIMARY_WORKSPACE:-}")
     report=$(rail_report "${1:-/output/beads-rail.png}") \
         || fail "the painted board exposed no A2 seam row to measure"
-    STRIP_TOP=$(printf '%s\n' "$report" | head -1)
+    # Not `| head -1`: it can close the pipe on `printf`, and `pipefail` then
+    # ends the script without a word.
+    STRIP_TOP=${report%%$'\n'*}
     RAIL_TRACKS=$(printf '%s\n' "$report" | tail -n +2)
     tracks=$(printf '%s\n' "$RAIL_TRACKS" | wc -l)
     [ "$tracks" -eq 5 ] || fail "the painted rail showed $tracks tracks, not five"
@@ -374,7 +379,7 @@ pin_lane() {
     measure_rail
     [ "$(track_field "$1" 2)" -gt "$A2_TAB_W" ] \
         || fail "clicking track $1's tab left it $(track_field "$1" 2)px wide"
-    xdotool mousemove --sync --window "$WID" 13 17
+    xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
     sleep 0.5
 }
 
@@ -648,7 +653,7 @@ wait_for_applied_line() {
     [ -n "${result:-}" ] || fail "$issue returned no write result"
     line=${result%% *}
     payload=${result#* }
-    printf '%s\n' "$payload" | grep -Fq '"applied"' \
+    grep -Fq '"applied"' <<<"$payload" \
         || fail "$issue returned non-Applied result: $payload"
     printf '%s\n' "$line"
 }
@@ -716,7 +721,7 @@ drag_issue() {
     local press_x press_y target_x reports_before reports_after
     # A native release ends the hover overlay. Re-enter through the painted bead
     # target before resolving fresh card geometry for every gesture.
-    xdotool mousemove --sync --window "$WID" 13 17
+    xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
     sleep 0.5
     position=$(issue_position "$issue") || fail "$issue has no painted card"
     read -r source_lane index <<<"$position"
@@ -738,12 +743,23 @@ drag_issue() {
     reports_after=$(mouse_report_count)
     [ "$reports_after" -eq "$reports_before" ] \
         || fail "$issue drag leaked mouse reports ($reports_before -> $reports_after)"
-    xdotool mousemove --sync --window "$WID" 13 17
+    xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
     sleep 0.5
 }
 
+# Where the pill paints its Beads mark, relative to its region's left edge. The
+# project frame around the pill decides that, so it is measured, not assumed.
+for _ in $(seq 1 50); do
+    import -window "$WID" /output/beads-real-badge.png
+    BEAD_CENTER=$(python3 "$IMAGE_ORACLE" badge-center \
+        --shot /output/beads-real-badge.png 2>/dev/null) && break
+    sleep 0.2
+done
+[ -n "$BEAD_CENTER" ] || fail "the titlebar never painted the workspace's Beads mark"
+read -r BEAD_X BEAD_Y <<<"$BEAD_CENTER"
+
 # Hover the rooted workspace's bead and wait for the real board to paint.
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 for _ in $(seq 1 30); do
     sleep 0.2
     import -window "$WID" /output/beads-real-board.png
@@ -929,7 +945,7 @@ xdotool key --clearmodifiers Return
 wait_for_write e2e-detail set_title "$EDITOR_WRITES_BEFORE"
 wait_for_applied e2e-detail "$EDITOR_APPLIED_BEFORE"
 EDITOR_SHOW=$(cd "$PROJECT" && bd show e2e-detail --json)
-printf '%s\n' "$EDITOR_SHOW" | grep -Fq "\"title\": \"$EDITOR_TITLE\"" \
+grep -Fq "\"title\": \"$EDITOR_TITLE\"" <<<"$EDITOR_SHOW" \
     || fail "pointer title edit did not persist exactly once: $EDITOR_SHOW"
 printf '%s\n' \
     'PASS: real pointer editor painted caret and selection, then committed set_title without KeyInput leakage' \
@@ -974,7 +990,7 @@ xdotool click 1
 panel_move_outside
 sleep 0.3
 NONZERO_SHOW=$(cd "$PROJECT" && bd show e2e-detail --json)
-printf '%s\n' "$NONZERO_SHOW" | grep -Fq "\"title\": \"$EDITOR_TITLE\"" \
+grep -Fq "\"title\": \"$EDITOR_TITLE\"" <<<"$NONZERO_SHOW" \
     || fail "GPUI nonzero write replaced last-good detail: $NONZERO_SHOW"
 
 # Timeout convergence must request both board and detail again while the
@@ -1008,7 +1024,7 @@ done
 [ "$(board_request_count)" -gt "$TIMEOUT_BOARD_BEFORE" ] \
     || fail "timeout did not request an authoritative board"
 TIMEOUT_SHOW=$(cd "$PROJECT" && bd show e2e-detail --json)
-printf '%s\n' "$TIMEOUT_SHOW" | grep -Fq "\"title\": \"$EDITOR_TITLE\"" \
+grep -Fq "\"title\": \"$EDITOR_TITLE\"" <<<"$TIMEOUT_SHOW" \
     || fail "GPUI timeout write replaced last-good detail: $TIMEOUT_SHOW"
 printf '%s\n' "$TIMEOUT_SHOW" >/output/beads-write-gpui-final-show.json
 
@@ -1016,7 +1032,7 @@ echo 'PASS: real bd detail persisted, editor input stayed local, and write failu
 
 # @lat: [[test#Test Harness#E2E Functional Tests#Real Beads Board Refresh#Card drag writes and pointer isolation]]
 xdotool key --clearmodifiers Escape
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 
 # Keep SingleController write authority: type the DEC modes through the client
@@ -1035,7 +1051,7 @@ for _ in $(seq 1 20); do
 done
 [ "$(mouse_report_count)" -ge "$(( CLICK_BEFORE + 2 ))" ] \
     || fail "owner-visible pane click emitted no SGR mouse reports"
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 
 CLAIM_BEFORE=$(issue_write_count e2e-ready claim)
@@ -1045,11 +1061,11 @@ wait_for_write e2e-ready claim "$CLAIM_BEFORE"
 wait_for_applied e2e-ready "$CLAIM_APPLIED_BEFORE"
 wait_for_lane e2e-ready 2
 CLAIMED=$(cd "$PROJECT" && bd show e2e-ready --json)
-printf '%s\n' "$CLAIMED" | grep -Fq '"status": "in_progress"' \
+grep -Fq '"status": "in_progress"' <<<"$CLAIMED" \
     || fail "Ready drag did not claim through native bd: $CLAIMED"
-printf '%s\n' "$CLAIMED" | grep -Fq '"assignee": "Scribe E2E"' \
+grep -Fq '"assignee": "Scribe E2E"' <<<"$CLAIMED" \
     || fail "native claim did not resolve the local actor: $CLAIMED"
-printf '%s\n' "$CLAIMED" | grep -Eq '"started_at": "[0-9]{4}-[0-9]{2}-[0-9]{2}T' \
+grep -Eq '"started_at": "[0-9]{4}-[0-9]{2}-[0-9]{2}T' <<<"$CLAIMED" \
     || fail "native claim omitted started_at: $CLAIMED"
 
 CLOSE_BEFORE=$(issue_write_count e2e-close close_issue)
@@ -1073,9 +1089,9 @@ wait_for_write e2e-close undo_close "$UNDO_BEFORE"
 UNDO_RESULT_LINE=$(wait_for_applied_line e2e-close "$UNDO_RECORD_BEFORE")
 wait_for_lane_after_result e2e-close 1 "$UNDO_RESULT_LINE"
 REOPENED_DROP=$(cd "$PROJECT" && bd show e2e-close --json)
-printf '%s\n' "$REOPENED_DROP" | grep -Fq '"status": "open"' \
+grep -Fq '"status": "open"' <<<"$REOPENED_DROP" \
     || fail "board-side Undo did not restore open: $REOPENED_DROP"
-if printf '%s\n' "$REOPENED_DROP" | grep -Eq '"closed_at": "'; then
+if grep -Eq '"closed_at": "' <<<"$REOPENED_DROP"; then
     fail "board-side Undo retained closed_at: $REOPENED_DROP"
 fi
 
@@ -1084,9 +1100,9 @@ drag_issue e2e-deferred 1
 wait_for_write e2e-deferred set_status "$DEFER_BEFORE"
 wait_for_lane e2e-deferred 1
 CLEARED=$(cd "$PROJECT" && bd show e2e-deferred --json)
-printf '%s\n' "$CLEARED" | grep -Fq '"status": "open"' \
+grep -Fq '"status": "open"' <<<"$CLEARED" \
     || fail "Backlog drag did not restore open: $CLEARED"
-if printf '%s\n' "$CLEARED" | grep -Eq '"defer_until": "'; then
+if grep -Eq '"defer_until": "' <<<"$CLEARED"; then
     fail "Backlog drag retained defer_until: $CLEARED"
 fi
 
@@ -1107,7 +1123,7 @@ NOTICE_CHANGED=$(crop_diff /output/beads-drag-classifier-before.png \
 [ "${NOTICE_CHANGED:-0}" -ge 1000 ] \
     || fail "classifier-won notice changed only ${NOTICE_CHANGED:-0}px"
 CLASSIFIED=$(cd "$PROJECT" && bd show e2e-classifier --json)
-printf '%s\n' "$CLASSIFIED" | grep -Fq '"status": "open"' \
+grep -Fq '"status": "open"' <<<"$CLASSIFIED" \
     || fail "classifier fixture did not stay open: $CLASSIFIED"
 
 # Same-lane, derived-lane, and collapsed-Blocked drops never enter the write
@@ -1121,7 +1137,7 @@ sleep 0.8
 [ "$(issue_write_count e2e-close)" -eq "$REJECT_BEFORE" ] \
     || fail "rejected or no-op drop queued an issue write"
 REJECTED=$(cd "$PROJECT" && bd show e2e-close --json)
-printf '%s\n' "$REJECTED" | grep -Fq '"status": "open"' \
+grep -Fq '"status": "open"' <<<"$REJECTED" \
     || fail "rejected or no-op drop changed persisted state: $REJECTED"
 
 import -window "$WID" /output/beads-drag-functional.png
@@ -1198,7 +1214,7 @@ assert_drawer_open /output/beads-drawer-returned.png \
 # the expiry timer's own single frame. A cached strip that waits for some
 # later repaint to apply its new inputs leaves the drawer painted here
 # (scribe-sa1d) and nowhere else in this suite.
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.6
 assert_drawer_closed /output/beads-drawer-grace-expired.png \
     "the drawer outlived the hover grace with no input left to repaint it"
@@ -1223,7 +1239,7 @@ assert_drawer_closed /output/beads-drawer-escaped.png "Escape left the transient
 # Escape left the pointer on the tab, and hover is edge-triggered: re-issuing a
 # move to the coordinates it already holds produces no event and reopens
 # nothing. Leave the tab first, then enter it again.
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 xdotool mousemove --sync --window "$WID" "$BLOCKED_TAB_X" "$TAB_Y"
 sleep 0.6
@@ -1234,7 +1250,7 @@ xdotool mousemove --sync --window "$WID" \
 sleep 0.6
 xdotool click 1
 sleep 0.6
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 measure_rail /output/beads-rail-pinned.png
 [ "$(track_field 3 2)" -gt "$A2_TAB_W" ] \
@@ -1272,9 +1288,9 @@ drag_issue e2e-deferred 4
 wait_for_write e2e-deferred close_issue "$PINNED_CLOSE_BEFORE"
 wait_for_applied e2e-deferred "$PINNED_APPLIED_BEFORE"
 PINNED_CLOSED=$(cd "$PROJECT" && bd show e2e-deferred --json)
-printf '%s\n' "$PINNED_CLOSED" | grep -Fq '"status": "closed"' \
+grep -Fq '"status": "closed"' <<<"$PINNED_CLOSED" \
     || fail "a drop on the pinned Done lane did not close through bd: $PINNED_CLOSED"
-printf '%s\n' "$PINNED_CLOSED" | grep -Eq '"closed_at": "[0-9]{4}-' \
+grep -Eq '"closed_at": "[0-9]{4}-' <<<"$PINNED_CLOSED" \
     || fail "a Done drop omitted native closed_at: $PINNED_CLOSED"
 
 # The pinned head's own `×` unpins by pointer. Dropping keyboard focus
@@ -1283,7 +1299,7 @@ unpin_lane 4
 xdotool mousemove --sync --window "$WID" "$(( WIN_W / 2 ))" "$(( HEIGHT - 80 ))"
 xdotool click 1
 sleep 0.4
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.8
 measure_rail /output/beads-rail-restored.png
 [ "$(track_field 3 2)" -eq "$A2_TAB_W" ] && [ "$(track_field 4 2)" -eq "$A2_TAB_W" ] \
@@ -1326,7 +1342,7 @@ PY
 
 xdotool key --clearmodifiers Escape
 sleep 0.3
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 measure_rail /output/beads-key-move-lanes.png
 [ "$(issue_position e2e-ready)" = "2 0" ] \
@@ -1363,7 +1379,7 @@ wait_for_write e2e-ready set_status "$KEY_STATUS_BEFORE"
 wait_for_applied e2e-ready "$KEY_APPLIED_BEFORE"
 wait_for_lane e2e-ready 1
 KEY_MOVED=$(cd "$PROJECT" && bd show e2e-ready --json)
-printf '%s\n' "$KEY_MOVED" | grep -Fq '"status": "open"' \
+grep -Fq '"status": "open"' <<<"$KEY_MOVED" \
     || fail "the keyboard drop on Ready did not reopen through native bd: $KEY_MOVED"
 
 # Escape cancels the next move with no write at all.
@@ -1379,7 +1395,7 @@ sleep 0.8
 [ "$(key_input_count)" -eq "$KEY_INPUT_BEFORE" ] \
     || fail "the keyboard move leaked keystrokes to the pane program"
 CANCELLED=$(cd "$PROJECT" && bd show e2e-ready --json)
-printf '%s\n' "$CANCELLED" | grep -Fq '"status": "open"' \
+grep -Fq '"status": "open"' <<<"$CANCELLED" \
     || fail "the cancelled keyboard move changed persisted state: $CANCELLED"
 
 # Leave the rail as the pointer phases found it: unpin, then drop focus so the
@@ -1388,7 +1404,7 @@ unpin_lane 3
 xdotool mousemove --sync --window "$WID" "$(( WIN_W / 2 ))" "$(( HEIGHT - 80 ))"
 xdotool click 1
 sleep 0.4
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.8
 measure_rail /output/beads-key-move-restored.png
 [ "$(track_field 3 2)" -eq "$A2_TAB_W" ] \
@@ -1399,7 +1415,7 @@ echo 'PASS: the keyboard move stepped named targets, dropped through the guarded
 # @lat: [[test#Test Harness#E2E Functional Tests#Real Beads Board Refresh#Board text scale]]
 # The steppers live in the strip's own left control gutter now. Scaling text
 # repaints every track and row without moving the strip the board reserved.
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 measure_rail /output/beads-scale-before.png
 SCALE_STRIP_TOP=$STRIP_TOP
@@ -1423,7 +1439,7 @@ for _ in 1 2; do
     xdotool click 1
     sleep 0.4
 done
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 measure_rail /output/beads-scale-restored.png
 [ "$STRIP_TOP" -eq "$SCALE_STRIP_TOP" ] \
@@ -1443,7 +1459,7 @@ echo 'PASS: the board text steppers rescaled the rail and restored it without mo
 rm -f /usr/local/bin/bd
 mv /usr/local/bin/bd-real /usr/local/bin/bd
 xdotool key --clearmodifiers Escape
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 
 # Five ranks, so the graph is wider than the strip and its wheel travel, edge
@@ -1551,7 +1567,7 @@ wait_for_seeded_card() {
         issue_position "$issue" >/dev/null 2>&1 && return 0
         xdotool mousemove --sync --window "$WID" "$(( WIN_W / 2 ))" "$(( HEIGHT - 80 ))"
         sleep 0.3
-        xdotool mousemove --sync --window "$WID" 13 17
+        xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
         sleep 1.7
     done
     fail "$issue never reached the painted board after seeding"
@@ -1811,7 +1827,7 @@ echo 'PASS: a real card click opened the panel and swapped the strip into Flow, 
 # is the oracle for the half that once handed the pane a gesture the board had
 # already handled.
 xdotool key --clearmodifiers Escape
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.6
 measure_rail /output/beads-lane-scroll-idle.png
 
@@ -1850,7 +1866,7 @@ lane_scroll_diff() {
 # Captures must not hold a row tooltip open: a scroll changes which row sits
 # beneath the pointer, while this phase compares rows rather than tooltip state.
 capture_lane_scroll() {
-    xdotool mousemove --sync --window "$WID" 13 17
+    xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
     sleep 0.4
     import -window "$WID" "$1"
 }
@@ -1899,7 +1915,7 @@ LANE_HOME_DIFF=$(lane_scroll_diff /output/beads-lane-scroll-origin.png \
     || fail "scrolling back did not clamp at the first row (${LANE_HOME_DIFF:-0}px)"
 [ "$(wheel_report_count)" -eq "$LANE_WHEEL_REPORTS_BEFORE" ] \
     || fail "a wheel clamped at a lane's first row leaked wheel reports to the pane"
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 echo 'PASS: the wheel travelled one lane, clamped at both of its ends, and the pane behind' \
     'the board received no wheel report at travel or at either clamp'
@@ -2043,7 +2059,7 @@ region_measure() {
         BOARD_INSET=$(board_inset "${SECOND_WORKSPACE:-}")
     fi
     report=$(rail_search_board "$REGION_IMAGE" "$REGION_WIDTH") || return 1
-    REGION_TOP=$(printf '%s\n' "$report" | head -1)
+    REGION_TOP=${report%%$'\n'*}
     REGION_TRACKS=$(printf '%s\n' "$report" | tail -n +2)
     tracks=$(printf '%s\n' "$REGION_TRACKS" | wc -l)
     [ "$tracks" -eq 5 ]
@@ -2217,7 +2233,7 @@ restart_client() {
 }
 
 toggle_board_pin() {
-    xdotool mousemove --sync --window "$WID" "$(( $1 + 13 ))" 17
+    xdotool mousemove --sync --window "$WID" "$(( $1 + BEAD_X ))" "$BEAD_Y"
     sleep 0.4
     xdotool click 1
     sleep 0.6
@@ -2304,7 +2320,7 @@ for _ in $(seq 1 80); do
     sleep 0.2
 done
 session_exited "$LIVE_SECOND_SESSION" || fail "the liveness phase's second tab never closed"
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.8
 
 # @lat: [[test#Test Harness#E2E Functional Tests#Real Beads Board Refresh#Board resize and text scale lifetime]]
@@ -2312,7 +2328,7 @@ sleep 0.8
 # as the oracle for what the board persisted and the painted rail as the oracle
 # for what it allocated.
 #
-# A2-R2's threshold is each active lane's own measured legible header width, so
+# A2-R2's limit applies to an active lane that holds work, so
 # a lane holding nothing is never starved and an empty Backlog or In-progress
 # board can never reach the auto-collapse rule at all. The phases above leave
 # both of those lanes empty, so this one seeds its own card into each: without
@@ -2321,7 +2337,7 @@ sleep 0.8
 # fixture rather than about the contract.
 xdotool key --clearmodifiers Escape
 sleep 0.3
-xdotool mousemove --sync --window "$WID" 13 17
+xdotool mousemove --sync --window "$WID" "$BEAD_X" "$BEAD_Y"
 sleep 0.5
 (
     cd "$PROJECT"
@@ -2607,7 +2623,7 @@ NOT_DETECTED_OFFSET=$(wc -c <"$RECORD")
 set_region_cwd "$SECOND_SESSION" "$HALF" /tmp
 for _ in $(seq 1 40); do
     xdotool mousemove --sync --window "$WID" "$(( HALF / 2 ))" "$(( HEIGHT - 80 ))"
-    xdotool mousemove --sync --window "$WID" "$(( HALF + 13 ))" 17
+    xdotool mousemove --sync --window "$WID" "$(( HALF + BEAD_X ))" "$BEAD_Y"
     not_detected_seen "$SECOND_WORKSPACE" "$NOT_DETECTED_OFFSET" && break
     sleep 0.5
 done
@@ -2640,7 +2656,7 @@ set_region_cwd "$SECOND_SESSION" "$HALF" "$PROJECT"
 for _ in $(seq 1 80); do
     xdotool mousemove --sync --window "$WID" "$(( HALF + 12 ))" "$(( HEIGHT - 80 ))"
     sleep 0.2
-    xdotool mousemove --sync --window "$WID" "$(( HALF + 13 ))" 17
+    xdotool mousemove --sync --window "$WID" "$(( HALF + BEAD_X ))" "$BEAD_Y"
     sleep 0.6
     region_measure "$HALF" "$HALF" /output/beads-restart-ready.png && break
     sleep 0.2

@@ -1,5 +1,6 @@
 #!/bin/bash
 # e2e-timeout: 90
+# e2e-env: SCRIBE_SHARE_TAP=1
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: Docker E2E only" >&2; exit 99; }
 set -euo pipefail
 

@@ -12,7 +12,6 @@ use scribe_common::protocol::{
     WorkspaceMoveResult, WorkspaceTransferRefusal, WorkspaceTransferResult, WorkspaceTreeEdge,
     WorkspaceTreeNode,
 };
-use scribe_common::terminal_images::TerminalImageCapabilities;
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -94,27 +93,19 @@ impl Peer {
         let workspace_move = capabilities.workspace_move();
         let stream = crate::ipc::connect().await.map_err(|error| error.to_string())?;
         let (mut reader, mut writer) = stream.into_split();
-        send(
-            &mut writer,
-            &ClientMessage::Hello {
-                window_id: requested_window,
-                clipboard_gating: true,
-                takeover: false,
-                join_window: false,
-                terminal_images: TerminalImageCapabilities::default(),
-                ci_run_bar: false,
-                pi_provider: false,
-                agent_api: false,
-                workspace_transfer,
-                workspace_move,
-                tab_transfer: false,
-                ai_background_wait: false,
-                lan_approval_dismiss: false,
-                binary_output: false,
-                program_resume: false,
-            },
-        )
-        .await?;
+        let mut hello = ClientMessage::bare_hello(requested_window);
+        if let ClientMessage::Hello {
+            clipboard_gating,
+            workspace_transfer: transfer,
+            workspace_move: moves,
+            ..
+        } = &mut hello
+        {
+            *clipboard_gating = true;
+            *transfer = workspace_transfer;
+            *moves = workspace_move;
+        }
+        send(&mut writer, &hello).await?;
         let welcome =
             recv_matching(&mut reader, |message| matches!(message, ServerMessage::Welcome { .. }))
                 .await?;
@@ -391,22 +382,22 @@ fn assert_old_server_schema_compatibility(source_window: WindowId) -> Result<(),
         return Err("old Welcome did not default workspace capabilities to false".to_owned());
     }
 
-    let current = ServerMessage::Welcome {
-        session_controls: true,
-        window_id: source_window,
-        other_windows: Vec::new(),
-        clipboard_gating: true,
-        participant_id: None,
-        terminal_images: TerminalImageCapabilities::default(),
-        beads_detail: false,
-        beads_write: false,
-        beads_flow: false,
-        pi_provider: false,
-        agent_api: false,
-        workspace_transfer: true,
-        workspace_move: true,
-        tab_transfer: true,
-    };
+    let mut current = ServerMessage::bare_welcome(source_window);
+    if let ServerMessage::Welcome {
+        session_controls,
+        clipboard_gating,
+        workspace_transfer,
+        workspace_move,
+        tab_transfer,
+        ..
+    } = &mut current
+    {
+        *session_controls = true;
+        *clipboard_gating = true;
+        *workspace_transfer = true;
+        *workspace_move = true;
+        *tab_transfer = true;
+    }
     let current_bytes = rmp_serde::to_vec_named(&current).map_err(|error| error.to_string())?;
     let _: LegacyServerMessage =
         rmp_serde::from_slice(&current_bytes).map_err(|error| error.to_string())?;

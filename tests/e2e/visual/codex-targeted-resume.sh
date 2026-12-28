@@ -1,5 +1,7 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 240
+# e2e-env: SCRIBE_AI_STUB_RECORD=/output/codex-targeted-resume.invocations
 set -euo pipefail
 
 # @lat: [[test#Visual E2E Tests#Codex metadata survives update and cold replay]]

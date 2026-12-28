@@ -10,14 +10,13 @@ use alacritty_terminal_gpui::Term;
 use alacritty_terminal_gpui::event::VoidListener;
 use alacritty_terminal_gpui::grid::Dimensions as _;
 use alacritty_terminal_gpui::index::{Column, Line};
-use alacritty_terminal_gpui::term::cell::Flags;
 use regex::Regex;
 use scribe_common::config::{
     SmartSelectionAction, SmartSelectionActionKind, SmartSelectionConfig,
     SmartSelectionParameterMode, SmartSelectionPrecision,
 };
 
-use crate::selection::{SelectionPoint, read_cell_char, read_cell_flags};
+use crate::selection::{SelectionPoint, logical_line_at, read_cell_char};
 
 #[derive(Debug, Clone)]
 pub struct SmartSelectionCandidate {
@@ -389,25 +388,8 @@ impl LogicalLine {
             return None;
         }
 
-        let last_col = Column(cols.saturating_sub(1));
-        let mut first = point.row;
-        while first > topmost {
-            let above = first - 1;
-            if read_cell_flags(term, Line(above), last_col).contains(Flags::WRAPLINE) {
-                first = above;
-            } else {
-                break;
-            }
-        }
-
-        let mut last = point.row;
-        while last < bottommost {
-            if read_cell_flags(term, Line(last), last_col).contains(Flags::WRAPLINE) {
-                last += 1;
-            } else {
-                break;
-            }
-        }
+        let line = logical_line_at(term, point.row);
+        let (first, last) = (line.first, line.last);
 
         let mut text = String::new();
         let mut cells = Vec::new();

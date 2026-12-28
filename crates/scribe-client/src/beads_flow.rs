@@ -16,11 +16,14 @@ use scribe_common::protocol::{
 };
 
 use crate::beads_board_a2::{
-    FLOW_BAND_GAP, FLOW_BAND_HEIGHT, FLOW_BAND_PAD_LEFT, FLOW_CHIP_GAP_Y, FLOW_CHIP_OFFSET_X,
-    FLOW_CHIP_PAD_H, FLOW_CHIP_PAD_V, FLOW_CHIP_RADIUS, FLOW_DOT_SIZE, FLOW_FADE_WIDTH,
-    FLOW_GRAPH_HEIGHT, FLOW_GRAPH_TOP, FLOW_HBAR_HEIGHT, FLOW_HBAR_TOP, FLOW_NODE_GAP,
-    FLOW_NODE_GUTTER, FLOW_NODE_HEIGHT, FLOW_NODE_LEFT_PAD, FLOW_NODE_PAD_H, FLOW_NODE_ROW_GAP,
-    FLOW_NODE_WIDTH, FLOW_PROGRESS_WIDTH, FLOW_RULER_HEIGHT,
+    FLOW_BACK_SIZE, FLOW_BAND_GAP, FLOW_BAND_HEIGHT, FLOW_BAND_PAD_LEFT, FLOW_CHIP_GAP_Y,
+    FLOW_CHIP_OFFSET_X, FLOW_CHIP_PAD_H, FLOW_CHIP_PAD_V, FLOW_CHIP_RADIUS, FLOW_CHIP_SIZE,
+    FLOW_DOT_SIZE, FLOW_EPIC_CHEVRON_SIZE, FLOW_EPIC_SIZE, FLOW_FADE_WIDTH, FLOW_GRAPH_HEIGHT,
+    FLOW_GRAPH_TOP, FLOW_HBAR_HEIGHT, FLOW_HBAR_TOP, FLOW_MODES_SIZE, FLOW_NODE_GAP,
+    FLOW_NODE_GUTTER, FLOW_NODE_HEIGHT, FLOW_NODE_ID_SIZE, FLOW_NODE_LEFT_PAD, FLOW_NODE_PAD_H,
+    FLOW_NODE_PRIORITY_SIZE, FLOW_NODE_ROW_GAP, FLOW_NODE_TITLE_SIZE, FLOW_NODE_WIDTH,
+    FLOW_PROGRESS_HEIGHT, FLOW_PROGRESS_WIDTH, FLOW_RANK_LABEL_SIZE, FLOW_RULER_HEIGHT,
+    FLOW_TALLY_SIZE,
 };
 use crate::{
     beads_board::{BeadsBoardColors, alpha, short_id},
@@ -1227,7 +1230,12 @@ fn flow_band(
             text_scale,
         ))
         .child(epic_label(&graph.epic_title, colors, text_scale))
-        .child(div().text_size(px(10.0 * text_scale)).text_color(colors.chevron).child("⌄"))
+        .child(
+            div()
+                .text_size(px(FLOW_EPIC_CHEVRON_SIZE * text_scale))
+                .text_color(colors.chevron)
+                .child("⌄"),
+        )
         .child(tally(graph, colors, text_scale))
         .child(progress_bar(progress, colors))
         .child(opened_tag(cursor_issue_id, colors, text_scale))
@@ -1267,7 +1275,7 @@ fn flow_exit_control(
         .py(px(5.0))
         .cursor_pointer()
         .font_weight(gpui::FontWeight(600.0))
-        .text_size(px(9.0 * text_scale))
+        .text_size(px(FLOW_BACK_SIZE * text_scale))
         .text_color(colors.muted)
         .hover(move |style| style.bg(hover_bg).text_color(hover_ink))
         .focus_visible(move |style| style.bg(hover_bg).text_color(hover_ink))
@@ -1286,7 +1294,7 @@ fn epic_label(epic: &str, colors: &BeadsBoardColors, text_scale: f32) -> AnyElem
         .min_w(px(0.0))
         .truncate()
         .font_weight(gpui::FontWeight(700.0))
-        .text_size(px(9.5 * text_scale))
+        .text_size(px(FLOW_EPIC_SIZE * text_scale))
         .text_color(colors.title)
         .child(epic.to_uppercase())
         .into_any_element()
@@ -1302,7 +1310,7 @@ fn tally(graph: &BeadsEpicGraph, colors: &BeadsBoardColors, text_scale: f32) -> 
         .child(
             div()
                 .font_weight(gpui::FontWeight(600.0))
-                .text_size(px(17.0 * text_scale))
+                .text_size(px(FLOW_TALLY_SIZE * text_scale))
                 .child(graph.closed.to_string()),
         )
         .child(
@@ -1326,9 +1334,17 @@ fn progress_bar(done_width: f32, colors: &BeadsBoardColors) -> AnyElement {
         .relative()
         .flex_none()
         .w(px(FLOW_PROGRESS_WIDTH))
-        .h(px(2.0))
+        .h(px(FLOW_PROGRESS_HEIGHT))
         .bg(colors.progress_track)
-        .child(div().absolute().left_0().top_0().w(px(done_width)).h(px(2.0)).bg(colors.done_state))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .w(px(done_width))
+                .h(px(FLOW_PROGRESS_HEIGHT))
+                .bg(colors.done_state),
+        )
         .into_any_element()
 }
 
@@ -1376,7 +1392,7 @@ fn flow_mode_label(colors: &BeadsBoardColors, text_scale: f32) -> AnyElement {
         .px(px(8.0))
         .py(px(5.0))
         .font_weight(gpui::FontWeight(600.0))
-        .text_size(px(9.0 * text_scale))
+        .text_size(px(FLOW_MODES_SIZE * text_scale))
         .text_color(colors.title)
         .bg(colors.button_hover)
         .child("FLOW")
@@ -1403,7 +1419,7 @@ fn rank_ruler(
                 .top_0()
                 .font_family(TERMINAL_FONT_FAMILY)
                 .font_weight(gpui::FontWeight(500.0))
-                .text_size(px(9.5 * text_scale))
+                .text_size(px(FLOW_RANK_LABEL_SIZE * text_scale))
                 .text_color(colors.rank_label)
                 .child(label.text)
         }))
@@ -1481,7 +1497,7 @@ fn trace_chip(chip: &FlowChip, colors: &BeadsBoardColors, text_scale: f32) -> An
         .border_color(colors.chip_border)
         .font_family(TERMINAL_FONT_FAMILY)
         .font_weight(gpui::FontWeight(500.0))
-        .text_size(px(9.5 * text_scale))
+        .text_size(px(FLOW_CHIP_SIZE * text_scale))
         .text_color(colors.queue_name)
         .child(chip.text.clone())
         .into_any_element()
@@ -1625,7 +1641,7 @@ fn priority_text(priority: u8, colors: &BeadsBoardColors, text_scale: f32) -> An
         .flex_none()
         .font_family(TERMINAL_FONT_FAMILY)
         .font_weight(gpui::FontWeight(700.0))
-        .text_size(px(9.5 * text_scale))
+        .text_size(px(FLOW_NODE_PRIORITY_SIZE * text_scale))
         .text_color(color)
         .child(format!("P{priority}"))
         .into_any_element()
@@ -1661,7 +1677,7 @@ fn node_title(
         .min_w(px(0.0))
         .truncate()
         .font_weight(gpui::FontWeight(weight))
-        .text_size(px(12.0 * text_scale))
+        .text_size(px(FLOW_NODE_TITLE_SIZE * text_scale))
         .text_color(color)
         .child(node.title.clone())
         .into_any_element()
@@ -1672,7 +1688,7 @@ fn node_id(id: &str, colors: &BeadsBoardColors, text_scale: f32) -> AnyElement {
         .flex_none()
         .font_family(TERMINAL_FONT_FAMILY)
         .font_weight(gpui::FontWeight(500.0))
-        .text_size(px(9.5 * text_scale))
+        .text_size(px(FLOW_NODE_ID_SIZE * text_scale))
         .text_color(colors.muted)
         .child(short_id(id).to_owned())
         .into_any_element()

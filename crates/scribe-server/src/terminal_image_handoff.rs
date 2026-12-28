@@ -2,9 +2,12 @@
 //!
 //! A hot reload pauses PTY reads wherever the last one ended and hands the
 //! successor everything it needs to resume without the application noticing.
-//! For images that is three distinct things, and dropping any one of them is a
-//! visible regression:
+//! The pause is the bounded reader park in
+//! [`crate::ipc_server::pause_pty_readers_for_handoff`]; the crash-recovery
+//! dump reuses this export with the readers live.
+//! The successor needs:
 //!
+//! * the negotiated capability, even if the session has no images yet;
 //! * the committed scene — definitions and placements under one generation,
 //!   shipped as the same bounded `Begin`/chunk/`Commit` burst a late attacher
 //!   receives, so the successor stages a whole scene or none of it;
@@ -18,11 +21,13 @@
 //! retain 128 MiB of canonical pixels, so image bytes get their own ceiling
 //! across the payload: a scene that does not fit is exported as an *empty*
 //! scene rather than a truncated one. The successor then shows that session
-//! with no images instead of half a scene, and its text is untouched.
+//! with no images instead of half a scene, and its text is untouched. An
+//! unfinished transfer shares that ceiling and is dropped when it does not fit.
 
-use scribe_common::kitty_decode::KittyTransferState;
+use crate::kitty_decode::KittyTransferState;
 use scribe_common::terminal_images::{
-    TerminalImageGeneration, TerminalImageReplayMessage, TerminalOutputSequence, TerminalScreenKind,
+    TerminalImageCapabilities, TerminalImageGeneration, TerminalImageReplayMessage,
+    TerminalOutputSequence, TerminalScreenKind,
 };
 use scribe_pty::graphics_framing::{
     KittyCommandControls, KittyControlPresence, PartialFramingState, RawByteRange,
@@ -32,7 +37,8 @@ use serde::{Deserialize, Serialize};
 use crate::terminal_image_publication::DefinitionPayload;
 use crate::terminal_image_state::SessionTerminal;
 
-/// Total canonical image bytes one handoff payload may carry.
+/// Total image bytes one handoff payload may carry: canonical pixels, held
+/// control strings and unfinished transfers.
 ///
 /// Half of the 256 MiB `HandoffState` ceiling, which leaves the other half for
 /// every session's compressed text replay. One maximum v1 scene is exactly
@@ -54,6 +60,9 @@ pub struct SessionImageHandoff {
     pub records: Vec<TerminalImageReplayMessage>,
     pub framing: PartialFramingState,
     pub pending_kitty: Option<PendingKittyHandoff>,
+    /// Older senders did not record the negotiated subset; never infer it from a scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latched: Option<TerminalImageCapabilities>,
 }
 
 /// A chunked Kitty transfer that was mid-accumulation when reads paused.
@@ -80,10 +89,18 @@ pub struct HandoffImageCounters {
     /// Sessions whose scene did not fit the payload ceiling and were exported
     /// empty. A dropped scene is never a partial scene.
     pub dropped_scenes: u32,
+    /// Unfinished Kitty transfers that did not fit the payload ceiling.
+    pub dropped_transfers: u32,
     /// Sessions that paused mid-APC or mid-DCS.
     pub partial_framers: u32,
     /// Sessions that paused mid-chunk-accumulation.
     pub pending_transfers: u32,
+}
+
+/// What `MessagePack` writes for a `Vec<u8>`, which it carries as an array of
+/// integers: two bytes for each value from 0x80 up.
+fn encoded_bytes(bytes: &[u8]) -> u64 {
+    bytes.iter().map(|byte| 1 + u64::from(*byte >= 0x80)).sum()
 }
 
 /// Ordered, bounded image export for one handoff payload.
@@ -123,6 +140,7 @@ impl HandoffImageExport {
                 total_rgba_bytes: 0,
                 max_chunk_bytes: 0,
                 dropped_scenes: 0,
+                dropped_transfers: 0,
                 partial_framers: 0,
                 pending_transfers: 0,
             },
@@ -135,7 +153,8 @@ impl HandoffImageExport {
         self.counters
     }
 
-    /// Export one session, charging its canonical pixels to the shared ceiling.
+    /// Export one session, charging its canonical pixels, held string and
+    /// unfinished transfer to the shared ceiling, in that order.
     ///
     /// Returns `None` only when images are disabled, so an enabled session
     /// always carries its cursor, generation, and framing even if its scene
@@ -165,6 +184,23 @@ impl HandoffImageExport {
             self.counters.max_chunk_bytes =
                 self.counters.max_chunk_bytes.max(exported.max_chunk_bytes);
         }
+        // Framing always travels: without it the successor would print the rest
+        // of a split string as text. Its held bytes travel only if they fit.
+        if encoded_bytes(exported.state.framing.retained()) > self.remaining_bytes {
+            exported.state.framing.discard_held_bytes();
+        }
+        self.remaining_bytes =
+            self.remaining_bytes.saturating_sub(encoded_bytes(exported.state.framing.retained()));
+        let pending = exported.state.pending_kitty.as_ref();
+        let pending_bytes = pending
+            .and_then(|pending| pending.transfer.decoded.as_deref())
+            .map_or(0, encoded_bytes);
+        if pending_bytes > self.remaining_bytes {
+            self.counters.dropped_transfers = self.counters.dropped_transfers.saturating_add(1);
+            exported.state.pending_kitty = None;
+        } else {
+            self.remaining_bytes = self.remaining_bytes.saturating_sub(pending_bytes);
+        }
         self.counters.sessions = self.counters.sessions.saturating_add(1);
         if exported.state.framing.is_partial() {
             self.counters.partial_framers = self.counters.partial_framers.saturating_add(1);
@@ -184,4 +220,57 @@ pub struct ExportedSessionImages {
     pub chunks: u32,
     pub scene_bytes: u64,
     pub max_chunk_bytes: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HandoffImageExport;
+    use crate::terminal_image_state::{
+        PtyTerminalImageState, SessionTerminalOutput, TerminalImageProcessPolicy,
+    };
+
+    /// Unfinished transfers are charged what `MessagePack` writes for them, so
+    /// they cannot push the payload over its limit and refuse the upgrade.
+    // @lat: [[terminal-images#Terminal Images#Image State Across Handoff#Payload ceiling]]
+    #[test]
+    fn a_pending_transfer_that_does_not_fit_is_dropped_and_framing_still_travels() {
+        let mut images = PtyTerminalImageState::new(TerminalImageProcessPolicy::v1());
+        // Three 0xFF bytes, two encoded bytes each, then a string holding four.
+        let read = b"\x1b_Ga=T,f=24,s=2,v=1,i=7,m=1;////\x1b\\\x1bPq~~~~";
+        drop(images.process_bytes(read).unwrap());
+        for (ceiling, fits) in [(10, true), (9, false)] {
+            let mut export = HandoffImageExport::with_ceiling_for_validation(true, ceiling);
+            let state = export.session(images.session(), &mut |_| None).unwrap();
+            assert_eq!(state.pending_kitty.is_some(), fits, "ceiling {ceiling}");
+            assert!(state.framing.is_partial());
+        }
+    }
+
+    /// A held string that does not fit travels as the framer's own skip state,
+    /// so the successor swallows the rest of it and prints none of it.
+    // @lat: [[terminal-images#Terminal Images#Image State Across Handoff#Payload ceiling]]
+    #[test]
+    fn a_held_string_that_does_not_fit_travels_without_its_bytes() {
+        let mut images = PtyTerminalImageState::new(TerminalImageProcessPolicy::v1());
+        drop(images.process_bytes(b"\x1bPq\xff\xff\xff\xff").unwrap());
+        let mut export = HandoffImageExport::with_ceiling_for_validation(true, 4);
+        let state = export.session(images.session(), &mut |_| None).unwrap();
+        assert!(state.framing.retained().is_empty(), "the held bytes went over the ceiling");
+
+        let mut successor = PtyTerminalImageState::new(TerminalImageProcessPolicy::v1());
+        successor.restore_handoff(&state, &mut |_, _| {}).unwrap();
+        let commit = successor.process_bytes(b"\xff\xff\x1b\\after").unwrap();
+        let shown: Vec<u8> = commit
+            .outputs
+            .as_slice()
+            .iter()
+            .filter_map(|output| match output {
+                SessionTerminalOutput::Raw(raw) => Some(raw.as_slice()),
+                SessionTerminalOutput::Image { .. } => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(shown, b"after");
+    }
 }

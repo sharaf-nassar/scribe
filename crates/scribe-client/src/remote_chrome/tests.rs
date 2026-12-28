@@ -59,7 +59,7 @@ fn displacement_freezes_and_reclaims_exactly_once() {
         remote.displaced().map(LostControlState::headline).as_deref(),
         Some("Controlled by desk-mini")
     );
-    // Displacement has its own banner; the status bar keeps the severance reason.
+    // Displacement has its own banner; the status line keeps the severance reason.
     assert!(remote.status_line().is_some_and(|line| line.contains("connection limit")));
 
     assert!(remote.reclaim());
@@ -116,4 +116,32 @@ fn correlated_action_reserves_capacity_without_dropping_older_work() {
         drained.len()
     );
     assert_eq!(drained.first().and_then(|action| action.correlation_id), Some(0));
+}
+
+// @lat: [[test#GPUI Client Headless Suites#GPUI remote chrome#A retired link keeps what is the window's]]
+#[test]
+fn a_retired_link_forgets_its_standing_and_keeps_what_is_the_windows() {
+    let mut remote = RemoteChrome::new();
+    remote.set_env(RemoteEnvSummary { tailscale_detected: true });
+    remote.set_peers(vec![peer("desk", true)]);
+    assert!(remote.queue_correlated_action(7, AutomationAction::NewTab));
+    remote.displace(LostControlState::new("desk-mini".to_owned()));
+    remote.sever(LanRefusal::Disabled);
+
+    remote.retire_link();
+
+    // What the old connection said about itself is gone with it.
+    assert!(remote.displaced().is_none());
+    assert_eq!(remote.severed(), None);
+    assert!(remote.status_line().is_none());
+    assert!(!remote.reclaim());
+    // The machine's peers are not the link's.
+    assert_eq!(remote.peers().len(), 1);
+
+    // A remote link that ended takes its undelivered actions with it: the host
+    // has already failed them to their callers, so none may run after a redial.
+    remote.queue_action(AutomationAction::CloseTab);
+    remote.retire_actions();
+    assert!(remote.take_action().is_none());
+    assert_eq!(remote.peers().len(), 1);
 }

@@ -211,6 +211,13 @@ pub struct StatusBarData<'a> {
     pub last_command_status: Option<CommandStatus>,
     /// Env-capture runtime state for the focused pane (feature 006).
     pub env_status: Option<&'a EnvStatusState>,
+    /// Why this machine's server is running on its fail-closed config
+    /// fallback, as its `Welcome` said it; `None` while `config.toml` applies.
+    pub config_fallback: Option<&'a str>,
+    /// Why this window itself is running on the client's fail-closed
+    /// settings: the one-line summary of its own failed load. `None` once a
+    /// load has succeeded. Shares the server notice's glyph.
+    pub client_config_fallback: Option<&'a str>,
     /// Total number of active sessions in this window.
     pub session_count: usize,
     /// Feature 013 (T022): owning-machine remote-control status.
@@ -420,6 +427,12 @@ fn accessibility_label(data: &StatusBarData<'_>) -> String {
     if matches!(data.env_status, Some(EnvStatusState::Degraded { .. })) {
         states.push("Environment capture degraded".to_owned());
     }
+    if data.config_fallback.is_some() {
+        states.push("config.toml not applied; restricted settings in effect".to_owned());
+    }
+    if data.client_config_fallback.is_some() {
+        states.push("config.toml not loaded by this window; safe settings in effect".to_owned());
+    }
     if let Some(uri) = data.hover_uri {
         states.push(format!("Link target {uri}"));
     }
@@ -431,7 +444,9 @@ fn accessibility_label(data: &StatusBarData<'_>) -> String {
         Some(UpdateProgressState::CompletedRestartRequired { .. }) => {
             states.push("Update complete; restart required".to_owned());
         }
-        Some(UpdateProgressState::Failed { .. }) => states.push("Update failed".to_owned()),
+        Some(UpdateProgressState::Failed { reason }) => {
+            states.push(format!("Update failed: {reason}"));
+        }
         None => {
             if let Some(version) = data.update_available {
                 states.push(format!("Update {version} available"));
@@ -461,6 +476,12 @@ fn build_left(data: &StatusBarData<'_>, colors: &StatusBarColors) -> Vec<Span> {
 
     push_command_status(&mut spans, colors, data.last_command_status);
     push_env_status_warning(&mut spans, colors, data.env_status);
+    push_config_fallback_warning(
+        &mut spans,
+        colors,
+        data.config_fallback,
+        data.client_config_fallback,
+    );
     push_remote_status(&mut spans, colors, data);
 
     if let Some(name) = data.workspace_name {
@@ -518,6 +539,43 @@ fn push_env_status_warning(
     spans.push(Span::new(" ", colors.text));
 }
 
+/// Config-fallback warning glyph: `config.toml` could not be applied, by the
+/// server, by this window, or by both, and whoever could not is running on its
+/// restricted settings.
+///
+/// One glyph however many notices are active; the tooltip lists them, one per
+/// line. Each carries one sanitized line of the load error. The glyph stays for
+/// as long as either side is on its fallback, which is what a toast cannot do.
+fn push_config_fallback_warning(
+    spans: &mut Vec<Span>,
+    colors: &StatusBarColors,
+    server: Option<&str>,
+    client: Option<&str>,
+) {
+    let notices: Vec<String> = [
+        client.map(|reason| {
+            format!(
+                "This window could not load config.toml ({reason}) — pastes ask first, and \
+                 clipboard access and Smart Selection actions are off, until it loads"
+            )
+        }),
+        server.map(|reason| {
+            format!(
+                "config.toml was not applied ({reason}) — restricted settings are in effect \
+                 until it loads"
+            )
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if notices.is_empty() {
+        return;
+    }
+    spans.push(Span::new("\u{26A0}", colors.warning).with_tooltip(notices.join("\n")));
+    spans.push(Span::new(" ", colors.text));
+}
+
 /// Owning-machine remote-control (013), transport-agnostic controller summary,
 /// and share-presence badge (015).
 fn push_remote_status(spans: &mut Vec<Span>, colors: &StatusBarColors, data: &StatusBarData<'_>) {
@@ -567,7 +625,9 @@ fn build_center(data: &StatusBarData<'_>, colors: &StatusBarColors) -> Option<(S
         Some(UpdateProgressState::CompletedRestartRequired { .. }) => {
             ("Updated! Restart required".to_owned(), true)
         }
-        Some(UpdateProgressState::Failed { .. }) => ("Update failed".to_owned(), false),
+        Some(UpdateProgressState::Failed { reason }) => {
+            return Some((Span::new("Update failed", colors.text).with_tooltip(reason), false));
+        }
         None => match data.update_available {
             Some(version) => (format!("\u{2191} Update to v{version}"), true),
             None => return None,
@@ -1333,16 +1393,20 @@ fn span_element(
     let Some(tooltip) = span.tooltip.clone() else { return element.into_any_element() };
     element
         .id(("status-span", id))
-        .tooltip(move |_window, cx| {
-            cx.new(|_| SpanTooltip {
-                text: tooltip.clone(),
-                colors,
-                font_family: font_family.clone(),
-                text_size: metrics.text,
-            })
-            .into()
-        })
+        .tooltip(span_tooltip(tooltip, colors, font_family, metrics.text))
         .into_any_element()
+}
+
+fn span_tooltip(
+    text: String,
+    colors: StatusBarColors,
+    font_family: gpui::SharedString,
+    text_size: f32,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    move |_window, cx| {
+        let (text, font_family) = (text.clone(), font_family.clone());
+        cx.new(|_| SpanTooltip { text, colors, font_family, text_size }).into()
+    }
 }
 
 /// Shared update callback used by pointer and AccessKit activation.
@@ -1372,14 +1436,16 @@ pub struct StatusBarActions<'a> {
 ///
 /// An actionable CTA gets a pointer cursor and an accent hover tint so it reads
 /// as a control, matching the legacy client's hit-tested update rect; a purely
-/// informational label ("Downloading...", "Update failed") stays inert.
+/// informational label ("Downloading...") stays inert, and "Update failed"
+/// tells the reason on hover.
 fn center_cta(
     span: &Span,
     clickable: bool,
-    colors: &StatusBarColors,
+    geometry: &StatusBarGeometry<'_>,
     update_focus: Option<&FocusHandle>,
     on_update: Option<UpdateActionHandler>,
 ) -> gpui::AnyElement {
+    let colors = geometry.colors;
     let base = div()
         .flex()
         .items_center()
@@ -1413,7 +1479,18 @@ fn center_cta(
                 .on_click(move |_, window, cx| action(window, cx))
                 .into_any_element()
         }
-        _ => base.into_any_element(),
+        _ => match span.tooltip.clone() {
+            Some(reason) => base
+                .id("status-bar-update-state")
+                .tooltip(span_tooltip(
+                    reason,
+                    colors,
+                    geometry.font_family.to_owned().into(),
+                    geometry.metrics.text,
+                ))
+                .into_any_element(),
+            None => base.into_any_element(),
+        },
     }
 }
 
@@ -1437,7 +1514,7 @@ pub fn render(
     let center = model
         .center
         .as_ref()
-        .map(|span| center_cta(span, model.center_clickable, &colors, update_focus, on_update));
+        .map(|span| center_cta(span, model.center_clickable, geometry, update_focus, on_update));
     div()
         .id("terminal-status-bar")
         .role(Role::Status)
@@ -1604,6 +1681,8 @@ mod tests {
             git_branch: None,
             last_command_status: None,
             env_status: None,
+            config_fallback: None,
+            client_config_fallback: None,
             session_count: 0,
             remote: RemoteStatusData { enabled: false, controllers: &[] },
             share_presence: None,
@@ -1756,6 +1835,68 @@ mod tests {
         push_env_status_warning(&mut warned, &colors, Some(&degraded));
         assert_eq!(warned[0].text, "\u{26A0}");
         crate::assert_rgba_eq(warned[0].color, colors.warning);
+    }
+
+    #[test]
+    fn config_fallback_warning_shows_only_while_the_server_is_on_it() {
+        let colors = colors();
+        let applied = build_model(&data(), &colors);
+        assert!(!joined(&applied.left).contains('\u{26A0}'));
+        assert!(!applied.accessibility_label.contains("config.toml"));
+
+        let reason = "TOML parse error at line 3, column 1";
+        let on_fallback =
+            build_model(&StatusBarData { config_fallback: Some(reason), ..data() }, &colors);
+        let glyph = on_fallback
+            .left
+            .iter()
+            .find(|span| span.text == "\u{26A0}")
+            .expect("the fallback is marked in the left group");
+        crate::assert_rgba_eq(glyph.color, colors.warning);
+        assert!(glyph.tooltip.as_deref().is_some_and(|tip| tip.contains(reason)));
+        assert!(on_fallback.accessibility_label.contains("config.toml not applied"));
+    }
+
+    // @lat: [[test#GPUI Status Bar#The config-fallback mark covers the window's own fallback]]
+    #[test]
+    fn the_window_s_own_fallback_shares_the_mark_and_lists_its_notice() {
+        let colors = colors();
+        let glyphs = |model: &StatusBarModel| {
+            model.left.iter().filter(|span| span.text == "\u{26A0}").cloned().collect::<Vec<_>>()
+        };
+        let own = "config parse error: TOML parse error at line 3, column 22";
+        let server = "TOML parse error at line 3, column 1";
+
+        // The window alone: the mark is there for as long as the reason is.
+        let window_only =
+            build_model(&StatusBarData { client_config_fallback: Some(own), ..data() }, &colors);
+        let marks = glyphs(&window_only);
+        assert_eq!(marks.len(), 1);
+        let tip = marks.first().and_then(|mark| mark.tooltip.as_deref()).expect("a tooltip");
+        assert!(tip.contains(own), "{tip}");
+        assert!(tip.contains("pastes ask first"), "{tip}");
+        assert!(!tip.contains('\n'), "one notice is one line: {tip}");
+        assert!(window_only.accessibility_label.contains("not loaded by this window"));
+        assert!(!window_only.accessibility_label.contains("not applied"));
+
+        // Both: still one mark, and the tooltip lists each notice on its own line.
+        let both = build_model(
+            &StatusBarData {
+                client_config_fallback: Some(own),
+                config_fallback: Some(server),
+                ..data()
+            },
+            &colors,
+        );
+        let shared = glyphs(&both);
+        assert_eq!(shared.len(), 1);
+        let listed = shared.first().and_then(|mark| mark.tooltip.as_deref()).expect("a tooltip");
+        let lines: Vec<&str> = listed.lines().collect();
+        assert_eq!(lines.len(), 2, "{listed}");
+        assert!(lines.iter().any(|line| line.contains(own)));
+        assert!(lines.iter().any(|line| line.contains(server)));
+        assert!(both.accessibility_label.contains("not loaded by this window"));
+        assert!(both.accessibility_label.contains("config.toml not applied"));
     }
 
     // @lat: [[test#GPUI Status Bar#Sparkline maps percentage to bar level]]
@@ -1961,6 +2102,14 @@ mod tests {
         let (restart_span, restart_clickable) = build_center(&d, &colors).unwrap();
         assert_eq!(restart_span.text, "Updated! Restart required");
         assert!(restart_clickable);
+
+        // The label is short, so the reason is on hover and in the spoken label.
+        let failed = UpdateProgressState::Failed { reason: "still running".to_owned() };
+        d.update_progress = Some(&failed);
+        let (failed_span, failed_clickable) = build_center(&d, &colors).unwrap();
+        assert_eq!(failed_span.tooltip.as_deref(), Some("still running"));
+        assert!(!failed_clickable);
+        assert!(accessibility_label(&d).contains("Update failed: still running"));
     }
 
     // @lat: [[test#GPUI Status Bar#Sparklines pad short history to fixed width]]

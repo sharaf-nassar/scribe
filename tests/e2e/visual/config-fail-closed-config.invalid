@@ -1,0 +1,4 @@
+# Deliberately not valid TOML: the value below is unterminated. The client and
+# the server must both start, on fail-closed settings, rather than on defaults.
+[terminal]
+paste_confirmation = fals

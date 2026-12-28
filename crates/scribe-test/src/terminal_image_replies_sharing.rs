@@ -23,7 +23,7 @@ use scribe_server::image_sharing_probe;
 use scribe_server::session_manager::build_term_config;
 use scribe_server::terminal_image_replay::{ReplayInputs, plan_replay};
 use scribe_server::terminal_image_sharing::{
-    KillSwitchTransition, SessionImageSharing, augment_device_attributes,
+    ImageCommitVerdict, KillSwitchTransition, SessionImageSharing, augment_device_attributes,
     effective_connection_subset, plan_pty_replies,
 };
 use scribe_server::terminal_image_state::{
@@ -274,7 +274,7 @@ fn verify_reply_order(fixtures: &Path) -> Result<ReplyEvidence, String> {
 
     // Production order: the reply planner writes first, then the reader drains
     // the terminal's own event queue.
-    let image_replies = plan_pty_replies(&commit, true);
+    let image_replies = plan_pty_replies(&commit, true, ImageCommitVerdict::Committed(&[]));
     let term_replies = probe.drain_term_replies();
 
     let mut ordered: Vec<&'static str> = Vec::new();
@@ -302,8 +302,8 @@ fn verify_reply_order(fixtures: &Path) -> Result<ReplyEvidence, String> {
 
     // Replanning the same committed read is the operation a second viewer, a
     // reattach, or a replay would trigger; it must add nothing to the PTY.
-    let replayed = plan_pty_replies(&commit, true);
-    let disabled = plan_pty_replies(&commit, false);
+    let replayed = plan_pty_replies(&commit, true, ImageCommitVerdict::Committed(&[]));
+    let disabled = plan_pty_replies(&commit, false, ImageCommitVerdict::Committed(&[]));
 
     Ok(ReplyEvidence {
         ordered_pty_writes: ordered.join(","),
@@ -324,19 +324,22 @@ fn verify_reply_order(fixtures: &Path) -> Result<ReplyEvidence, String> {
 /// `q=1` a success-only suppressor, so an error must still be answered there;
 /// only `q=2` silences it. A `q=` value that is not a defined level cannot be
 /// honored at all, and its failure stays loud.
+///
+/// The command names its image, because a reply answers only a command that
+/// did, and the error echoes that identifier exactly as a success would.
 fn verify_failure_quiet() -> Result<FailureQuietEvidence, String> {
-    let rejected = |quiet: &str| format!("\u{1b}_Ga=T,t=f,q={quiet};\u{1b}\\").into_bytes();
+    let rejected = |quiet: &str| format!("\u{1b}_Ga=T,t=f,i=31,q={quiet};\u{1b}\\").into_bytes();
 
     let mut codes = Vec::new();
     let mut counts = Vec::new();
     for quiet in ["0", "1", "2"] {
         let mut probe = Probe::new();
         let commit = probe.feed(&rejected(quiet))?;
-        let planned = plan_pty_replies(&commit, true);
+        let planned = plan_pty_replies(&commit, true, ImageCommitVerdict::Committed(&[]));
         for reply in &planned {
             let text = String::from_utf8_lossy(&reply.bytes).into_owned();
             let code = text
-                .strip_prefix("\u{1b}_G;")
+                .strip_prefix("\u{1b}_Gi=31;")
                 .and_then(|rest| rest.strip_suffix("\u{1b}\\"))
                 .ok_or_else(|| {
                     format!("q={quiet} failure reply is not an APC G error: {text:?}")
@@ -360,7 +363,7 @@ fn verify_failure_quiet() -> Result<FailureQuietEvidence, String> {
     // let a stream mute its own diagnostics by malforming them.
     let mut probe = Probe::new();
     let commit = probe.feed(&rejected("9"))?;
-    let unreadable = plan_pty_replies(&commit, true);
+    let unreadable = plan_pty_replies(&commit, true, ImageCommitVerdict::Committed(&[]));
     if unreadable.len() != 1 {
         return Err(format!(
             "an unreadable quiet level planned {} replies, expected 1",
@@ -391,7 +394,9 @@ fn verify_kill_switch(fixtures: &Path) -> Result<KillSwitchEvidence, String> {
 
     let mut sharing = SessionImageSharing::new(true);
     sharing.latch(TerminalImageCapabilities::V1);
-    if plan_pty_replies(&commit, sharing.images_enabled()).len() != 1 {
+    if plan_pty_replies(&commit, sharing.images_enabled(), ImageCommitVerdict::Committed(&[])).len()
+        != 1
+    {
         return Err("an enabled session did not owe its Kitty reply".to_owned());
     }
     let enabled_da = augment_device_attributes(&device_attributes, sharing.images_enabled());
@@ -405,7 +410,9 @@ fn verify_kill_switch(fixtures: &Path) -> Result<KillSwitchEvidence, String> {
     let mut transitions = Vec::new();
     transitions.push(transition_name(sharing.set_master_enabled(false)));
     let cleared_latch_once = !sharing.is_latched();
-    if !plan_pty_replies(&commit, sharing.images_enabled()).is_empty() {
+    if !plan_pty_replies(&commit, sharing.images_enabled(), ImageCommitVerdict::Committed(&[]))
+        .is_empty()
+    {
         return Err("a disabled session still owed a Kitty reply".to_owned());
     }
     let disabled_da = augment_device_attributes(&device_attributes, sharing.images_enabled());

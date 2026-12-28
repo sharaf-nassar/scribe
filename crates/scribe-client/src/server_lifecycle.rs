@@ -10,9 +10,11 @@
 //!   that flags a connected server whose on-disk binary drifted (different
 //!   path, or rebuilt after the running process started) so the caller can
 //!   request a refresh.
-//! - **Cold-restart recovery:** platform-specific fallbacks force-stop surviving
-//!   processes, clear stale socket files, and start a fresh server when a wedged
-//!   server holds the lock but its accept loop is dead.
+//! - **Cold-restart recovery:** [`cold_restart`] stops the service, stops
+//!   surviving server processes, clears stale socket files only once none is
+//!   left, and starts a fresh server when a wedged server holds the lock but
+//!   its accept loop is dead. Each platform supplies the steps through a
+//!   [`ColdRestartHost`]; the order and the survivor rule exist once.
 //!
 //! The IPC protocol and server binary are frozen; this module only spawns and
 //! signals the existing server.
@@ -39,6 +41,12 @@ use scribe_common::macos_launchd::TrackedClient;
 const SERVER_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Poll interval while waiting for the server socket to become connectable.
 pub const SERVER_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+/// How long a client gets to exit after SIGTERM before an update gives up on
+/// it. SIGTERM makes every window flush its restore state first, so this is
+/// that flush's budget. Debian `postinst` gives a client the same time before
+/// it escalates (`CLIENT_STOP_WAIT_ATTEMPTS` polls of 200 ms).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CLIENT_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Snapshot of a connected server process, used by [`stale_server_reason`].
 #[derive(Debug, Clone)]
@@ -179,8 +187,8 @@ pub fn socket_failure_reason(socket_path: &Path, error: &std::io::Error) -> Stri
 ///
 /// A failed first connect is diagnosed through [`socket_failure_reason`] before
 /// the autostart is attempted, and that diagnosis is carried into the returned
-/// error when the autostart itself fails — so a wedged socket is named on the
-/// status bar rather than surfacing as a bare `systemctl` exit code.
+/// error when the autostart itself fails — so a wedged socket is named in the
+/// window-status log rather than surfacing as a bare `systemctl` exit code.
 ///
 /// # Errors
 /// Returns an error when the server cannot be started or does not become
@@ -815,13 +823,24 @@ fn listed_process_pids(process_name: &str) -> Result<Vec<u32>, String> {
         .collect())
 }
 
+/// Send `signal` to `pid`, or only probe it when `signal` is `None`.
+///
+/// PID 0 addresses the caller's whole process group, so it is refused: every
+/// caller here means exactly one process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn signal_process(
+    pid: u32,
+    signal: Option<nix::sys::signal::Signal>,
+) -> Result<(), nix::errno::Errno> {
+    let raw = i32::try_from(pid).ok().filter(|raw| *raw > 0).ok_or(nix::errno::Errno::ESRCH)?;
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), signal)
+}
+
+/// Whether `pid` is a live process this user may signal. A process owned by
+/// someone else reads as not alive, exactly as `kill -0` reported it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn process_is_alive(pid: u32) -> bool {
-    let signalable = std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .is_ok_and(|status| status.success());
-    signalable && !process_is_zombie(pid)
+    signal_process(pid, None).is_ok() && !process_is_zombie(pid)
 }
 
 fn process_state_is_zombie(state: &str) -> bool {
@@ -971,17 +990,15 @@ fn stop_tracked_clients(process_name: &str, client_pids: &[u32]) -> Result<(), S
     let remote_windows = remote_window_envs(&survivors);
 
     for pid in &survivors {
-        let status = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status()
-            .map_err(|error| format!("failed to signal client pid {pid}: {error}"))?;
-        if !status.success() && process_is_alive(*pid) {
-            return Err(format!("kill -TERM {pid} exited with {status}"));
+        if let Err(error) = signal_process(*pid, Some(nix::sys::signal::Signal::SIGTERM))
+            && process_is_alive(*pid)
+        {
+            return Err(format!("SIGTERM to client pid {pid} failed: {error}"));
         }
     }
 
     for pid in survivors {
-        if !wait_for_process_exit(pid, Duration::from_secs(10)) {
+        if !wait_for_process_exit(pid, CLIENT_EXIT_TIMEOUT) {
             return Err(format!(
                 "client pid {pid} did not exit after SIGTERM; refusing to kill it or relaunch beside it"
             ));
@@ -1094,29 +1111,29 @@ pub fn finish_update_restart() -> Result<(), String> {
     Err(String::from("deferred update restart is only supported on macOS and Linux"))
 }
 
-#[cfg(target_os = "macos")]
+/// Stop one process: SIGTERM, five seconds to exit, then SIGKILL and one more.
+///
+/// # Errors
+/// Returns an error when a signal cannot be delivered to a process that is
+/// still alive, or when the process outlives SIGKILL.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn terminate_pid(pid: u32, label: &str) -> Result<(), String> {
-    let pid_text = pid.to_string();
-    let status = std::process::Command::new("kill")
-        .arg(&pid_text)
-        .status()
-        .map_err(|error| format!("failed to signal {label} pid {pid}: {error}"))?;
-    if !status.success() && !process_is_alive(pid) {
-        return Ok(());
-    }
-    if !status.success() {
-        return Err(format!("kill {pid} for {label} exited with {status}"));
+    use nix::sys::signal::Signal;
+
+    if let Err(error) = signal_process(pid, Some(Signal::SIGTERM)) {
+        if !process_is_alive(pid) {
+            return Ok(());
+        }
+        return Err(format!("SIGTERM to {label} pid {pid} failed: {error}"));
     }
     if wait_for_process_exit(pid, Duration::from_secs(5)) {
         return Ok(());
     }
 
-    let force_status = std::process::Command::new("kill")
-        .args(["-9", &pid_text])
-        .status()
-        .map_err(|error| format!("failed to force-kill {label} pid {pid}: {error}"))?;
-    if !force_status.success() {
-        return Err(format!("kill -9 {pid} for {label} exited with {force_status}"));
+    if let Err(error) = signal_process(pid, Some(Signal::SIGKILL))
+        && process_is_alive(pid)
+    {
+        return Err(format!("SIGKILL to {label} pid {pid} failed: {error}"));
     }
     if wait_for_process_exit(pid, Duration::from_secs(1)) {
         Ok(())
@@ -1125,7 +1142,7 @@ fn terminate_pid(pid: u32, label: &str) -> Result<(), String> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn remove_file_if_present(path: &Path, description: &str) -> Result<(), String> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -1134,114 +1151,215 @@ fn remove_file_if_present(path: &Path, description: &str) -> Result<(), String> 
     }
 }
 
-/// Last-resort macOS recovery after a handoff or accept-loop failure.
-#[cfg(target_os = "macos")]
-fn perform_macos_cold_restart() -> Result<(), String> {
-    let identity = current_identity();
-    macos_launchd::unregister_all_slots(identity)?;
-    let current_pid = std::process::id();
-    let server_pids = listed_process_pids(identity.server_binary_name())?
-        .into_iter()
-        .filter(|pid| *pid != current_pid)
-        .collect::<Vec<_>>();
+/// What a cold restart asks of the platform's service manager.
+///
+/// macOS and Linux each carried a hand-written sequence, and the two had
+/// drifted apart on the rule that matters: whether the sockets may be removed
+/// while a server process is still alive. [`cold_restart`] owns the order and
+/// that rule; a host only says how each step is done on its platform.
+trait ColdRestartHost {
+    /// Stop the service manager's server job, so that it does not restart
+    /// what the following steps stop.
+    fn stop_service(&mut self) -> Result<(), String>;
+    /// Server processes that are alive right now.
+    fn server_pids(&mut self) -> Result<Vec<u32>, String>;
+    /// Stop one server process, escalating to SIGKILL.
+    fn terminate(&mut self, pid: u32) -> Result<(), String>;
+    /// Remove the sockets and markers a dead server left behind.
+    fn clear_runtime_files(&mut self) -> Result<(), String>;
+    /// Start a fresh server through the service manager.
+    fn start_service(&mut self) -> Result<(), String>;
+    /// Wait until the fresh server accepts connections.
+    fn wait_ready(&mut self) -> Result<(), String>;
+}
 
-    for pid in server_pids {
-        terminate_pid(pid, "scribe-server")?;
+/// Replace whatever server is running with a fresh one.
+///
+/// The sockets are removed only once no server process is left. A survivor
+/// still holds the singleton lock and its sessions, so clearing its socket
+/// would strand them behind a path no second server can serve either.
+///
+/// # Errors
+/// Returns the first failing step's error; nothing after that step runs.
+fn cold_restart(host: &mut impl ColdRestartHost) -> Result<(), String> {
+    host.stop_service()?;
+    for pid in host.server_pids()? {
+        host.terminate(pid)?;
     }
 
-    let survivors = listed_process_pids(identity.server_binary_name())?
-        .into_iter()
-        .filter(|pid| *pid != current_pid)
-        .collect::<Vec<_>>();
+    let survivors = host.server_pids()?;
     if !survivors.is_empty() {
         return Err(format!(
             "refusing to clear server sockets while scribe-server processes {survivors:?} remain alive"
         ));
     }
 
-    remove_file_if_present(&server_socket_path(), "server socket")?;
-    remove_file_if_present(&handoff_socket_path(), "handoff socket")?;
-    if let Some(path) = macos_launchd::active_slot_path(identity) {
-        remove_file_if_present(&path, "active-slot marker")?;
-    }
-
-    let server_exe = installed_server_exe()?;
-    if !server_exe.is_file() {
-        return Err(format!("server binary not found at {}", server_exe.display()));
-    }
-    macos_launchd::activate_initial_slot(identity, LaunchdSlot::Primary)?;
-    wait_for_server_ready(SERVER_STARTUP_TIMEOUT)
+    host.clear_runtime_files()?;
+    host.start_service()?;
+    host.wait_ready()
 }
 
-/// Whether any server process owned by `uid` matching `server_exe` is alive.
+/// launchd's two server slots as a [`ColdRestartHost`].
+#[cfg(target_os = "macos")]
+struct LaunchdHost {
+    identity: scribe_common::app::AppIdentity,
+}
+
+#[cfg(target_os = "macos")]
+impl ColdRestartHost for LaunchdHost {
+    fn stop_service(&mut self) -> Result<(), String> {
+        macos_launchd::unregister_all_slots(self.identity)
+    }
+
+    fn server_pids(&mut self) -> Result<Vec<u32>, String> {
+        let current_pid = std::process::id();
+        Ok(listed_process_pids(self.identity.server_binary_name())?
+            .into_iter()
+            .filter(|pid| *pid != current_pid)
+            .collect())
+    }
+
+    fn terminate(&mut self, pid: u32) -> Result<(), String> {
+        terminate_pid(pid, "scribe-server")
+    }
+
+    fn clear_runtime_files(&mut self) -> Result<(), String> {
+        remove_file_if_present(&server_socket_path(), "server socket")?;
+        remove_file_if_present(&handoff_socket_path(), "handoff socket")?;
+        if let Some(path) = macos_launchd::active_slot_path(self.identity) {
+            remove_file_if_present(&path, "active-slot marker")?;
+        }
+        Ok(())
+    }
+
+    fn start_service(&mut self) -> Result<(), String> {
+        let server_exe = installed_server_exe()?;
+        if !server_exe.is_file() {
+            return Err(format!("server binary not found at {}", server_exe.display()));
+        }
+        macos_launchd::activate_initial_slot(self.identity, LaunchdSlot::Primary)
+    }
+
+    fn wait_ready(&mut self) -> Result<(), String> {
+        wait_for_server_ready(SERVER_STARTUP_TIMEOUT)
+    }
+}
+
+/// Last-resort macOS recovery after a handoff or accept-loop failure.
+#[cfg(target_os = "macos")]
+fn perform_macos_cold_restart() -> Result<(), String> {
+    cold_restart(&mut LaunchdHost { identity: current_identity() })
+}
+
+/// Whether `link`, read from `/proc/<pid>/exe`, names `exe`. The kernel
+/// appends ` (deleted)` once a package upgrade has replaced the file a
+/// running process was started from.
+#[cfg(any(target_os = "linux", test))]
+fn exe_link_names(link: &Path, exe: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let link = link.as_os_str().as_bytes();
+    let exe = exe.as_os_str().as_bytes();
+    link == exe || link.strip_suffix(b" (deleted)") == Some(exe)
+}
+
+/// This user's processes that are running `server_exe`.
+///
+/// Read from `/proc/<pid>/exe` rather than matched on the command line: the
+/// cold restart signals these PIDs and refuses to go on while one survives,
+/// and a command-line match also names an editor or a debugger that merely
+/// has the server binary as an argument.
 ///
 /// # Errors
-/// Returns an error if `pgrep` cannot be run.
+/// Returns an error when `/proc` cannot be listed.
 #[cfg(target_os = "linux")]
-pub fn linux_server_processes_running(uid: &str, server_exe: &str) -> Result<bool, String> {
-    let status = std::process::Command::new("pgrep")
-        .args(["-u", uid, "-f", server_exe])
-        .status()
-        .map_err(|e| format!("failed to run pgrep for server processes: {e}"))?;
-    Ok(status.success())
+fn linux_server_pids(server_exe: &Path) -> Result<Vec<u32>, String> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let uid = scribe_common::socket::current_uid();
+    let entries =
+        std::fs::read_dir("/proc").map_err(|error| format!("cannot list /proc: {error}"))?;
+    Ok(entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            (entry.metadata().ok()?.uid() == uid).then_some(pid)
+        })
+        .filter(|pid| {
+            std::fs::read_link(format!("/proc/{pid}/exe"))
+                .is_ok_and(|link| exe_link_names(&link, server_exe))
+        })
+        .collect())
+}
+
+/// The systemd user unit as a [`ColdRestartHost`].
+#[cfg(target_os = "linux")]
+struct SystemdHost {
+    service_name: &'static str,
+    server_exe: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl ColdRestartHost for SystemdHost {
+    fn stop_service(&mut self) -> Result<(), String> {
+        sync_linux_service_environment();
+        // Best-effort: a unit that is missing or already stopped is no reason
+        // to leave a wedged server running. Whatever survives is found below.
+        drop(std::process::Command::new("systemctl").args(["--user", "daemon-reload"]).status());
+        drop(
+            std::process::Command::new("systemctl")
+                .args(["--user", "stop", self.service_name])
+                .status(),
+        );
+        Ok(())
+    }
+
+    fn server_pids(&mut self) -> Result<Vec<u32>, String> {
+        linux_server_pids(&self.server_exe)
+    }
+
+    fn terminate(&mut self, pid: u32) -> Result<(), String> {
+        terminate_pid(pid, "scribe-server")
+    }
+
+    fn clear_runtime_files(&mut self) -> Result<(), String> {
+        remove_file_if_present(&server_socket_path(), "server socket")?;
+        remove_file_if_present(&handoff_socket_path(), "handoff socket")
+    }
+
+    fn start_service(&mut self) -> Result<(), String> {
+        drop(
+            std::process::Command::new("systemctl")
+                .args(["--user", "reset-failed", self.service_name])
+                .status(),
+        );
+        platform_start_server().map_err(|error| error.reason)
+    }
+
+    fn wait_ready(&mut self) -> Result<(), String> {
+        wait_for_server_ready(SERVER_STARTUP_TIMEOUT)
+    }
 }
 
 /// Force a cold restart of the local server.
 ///
-/// Reloads and stops the systemd unit, kills any surviving server process
-/// (escalating to SIGKILL), removes the stale IPC and handoff sockets, resets
-/// the failed unit, then starts a fresh server and waits for it to accept. This
-/// is the recovery path for a wedged server that still holds the lock but whose
-/// accept loop has died. `client_exe` locates the sibling server binary.
+/// Stops the systemd unit, stops every surviving server process (SIGTERM,
+/// then SIGKILL), removes the stale IPC and handoff sockets once none is left,
+/// then starts a fresh server and waits for it to accept. This is the recovery
+/// path for a wedged server that still holds the lock but whose accept loop
+/// has died. `client_exe` locates the sibling server binary.
 ///
 /// # Errors
-/// Returns an error if the fresh server cannot be started or does not become
-/// ready within [`SERVER_STARTUP_TIMEOUT`].
+/// Returns an error if a server process survives, a socket cannot be removed,
+/// or the fresh server cannot be started or does not become ready within
+/// [`SERVER_STARTUP_TIMEOUT`].
 #[cfg(target_os = "linux")]
 pub fn perform_linux_cold_restart(client_exe: &Path) -> Result<(), String> {
     let identity = current_identity();
-    let service_name = identity.systemd_service_name();
-    let server_exe = client_exe.with_file_name(identity.server_binary_name());
-    let server_exe_str = server_exe.to_string_lossy().into_owned();
-    let uid = scribe_common::socket::current_uid().to_string();
-
-    sync_linux_service_environment();
-
-    drop(std::process::Command::new("systemctl").args(["--user", "daemon-reload"]).status());
-    drop(std::process::Command::new("systemctl").args(["--user", "stop", service_name]).status());
-
-    drop(
-        std::process::Command::new("pkill")
-            .args(["-u", uid.as_str(), "-f", server_exe_str.as_str()])
-            .status(),
-    );
-
-    for _ in 0..10 {
-        if !linux_server_processes_running(uid.as_str(), server_exe_str.as_str())? {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    if linux_server_processes_running(uid.as_str(), server_exe_str.as_str())? {
-        drop(
-            std::process::Command::new("pkill")
-                .args(["-9", "-u", uid.as_str(), "-f", server_exe_str.as_str()])
-                .status(),
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
-
-    drop(std::fs::remove_file(server_socket_path()));
-    drop(std::fs::remove_file(handoff_socket_path()));
-
-    drop(
-        std::process::Command::new("systemctl")
-            .args(["--user", "reset-failed", service_name])
-            .status(),
-    );
-
-    platform_start_server().map_err(|error| error.reason)?;
-    wait_for_server_ready(SERVER_STARTUP_TIMEOUT)
+    cold_restart(&mut SystemdHost {
+        service_name: identity.systemd_service_name(),
+        server_exe: client_exe.with_file_name(identity.server_binary_name()),
+    })
 }
 
 #[cfg(test)]
@@ -1539,6 +1657,184 @@ mod tests {
                 .map(|env| env.iter().find(|(key, _)| key == crate::remote_dial::LAN_DIAL_ENV))
                 .collect::<Vec<_>>(),
             vec![Some(&(crate::remote_dial::LAN_DIAL_ENV.to_owned(), "peer:46062".to_owned()))]
+        );
+    }
+
+    /// Records each step and plays back a scripted process table.
+    #[derive(Default)]
+    struct FakeHost {
+        steps: Vec<String>,
+        /// What `server_pids` answers on each successive call.
+        pids: std::collections::VecDeque<Vec<u32>>,
+        fail_at: Option<&'static str>,
+    }
+
+    impl FakeHost {
+        fn with_pids(pids: &[&[u32]]) -> Self {
+            Self { pids: pids.iter().map(|call| call.to_vec()).collect(), ..Self::default() }
+        }
+
+        fn step(&mut self, name: &str) -> Result<(), String> {
+            self.steps.push(name.to_owned());
+            if self.fail_at == Some(name) { Err(format!("{name} failed")) } else { Ok(()) }
+        }
+    }
+
+    impl ColdRestartHost for FakeHost {
+        fn stop_service(&mut self) -> Result<(), String> {
+            self.step("stop_service")
+        }
+
+        fn server_pids(&mut self) -> Result<Vec<u32>, String> {
+            self.step("server_pids")?;
+            Ok(self.pids.pop_front().unwrap_or_default())
+        }
+
+        fn terminate(&mut self, pid: u32) -> Result<(), String> {
+            self.step(&format!("terminate {pid}"))
+        }
+
+        fn clear_runtime_files(&mut self) -> Result<(), String> {
+            self.step("clear_runtime_files")
+        }
+
+        fn start_service(&mut self) -> Result<(), String> {
+            self.step("start_service")
+        }
+
+        fn wait_ready(&mut self) -> Result<(), String> {
+            self.step("wait_ready")
+        }
+    }
+
+    // @lat: [[test#Test Harness#Server lifecycle#Cold restart runs its steps in one order]]
+    #[test]
+    fn cold_restart_runs_its_steps_in_one_order() {
+        let mut host = FakeHost::with_pids(&[&[7, 9], &[]]);
+
+        assert_eq!(cold_restart(&mut host), Ok(()));
+        assert_eq!(
+            host.steps,
+            [
+                "stop_service",
+                "server_pids",
+                "terminate 7",
+                "terminate 9",
+                "server_pids",
+                "clear_runtime_files",
+                "start_service",
+                "wait_ready",
+            ]
+        );
+    }
+
+    // @lat: [[test#Test Harness#Server lifecycle#Cold restart keeps the sockets of a surviving server]]
+    #[test]
+    fn cold_restart_keeps_the_sockets_of_a_surviving_server() {
+        let mut host = FakeHost::with_pids(&[&[7], &[7]]);
+
+        let error = cold_restart(&mut host).expect_err("a survivor stops the restart");
+
+        assert!(error.contains("[7]"), "the survivor is named: {error}");
+        assert_eq!(
+            host.steps,
+            ["stop_service", "server_pids", "terminate 7", "server_pids"],
+            "neither the sockets nor the service are touched while a server is alive"
+        );
+    }
+
+    // @lat: [[test#Test Harness#Server lifecycle#Cold restart stops at the first failed step]]
+    #[test]
+    fn cold_restart_stops_at_the_first_failed_step() {
+        for (fail_at, last_step) in [
+            ("stop_service", "stop_service"),
+            ("terminate 7", "terminate 7"),
+            ("clear_runtime_files", "clear_runtime_files"),
+            ("start_service", "start_service"),
+        ] {
+            let mut host = FakeHost::with_pids(&[&[7], &[]]);
+            host.fail_at = Some(fail_at);
+
+            assert_eq!(cold_restart(&mut host), Err(format!("{fail_at} failed")));
+            assert_eq!(host.steps.last().map(String::as_str), Some(last_step));
+        }
+    }
+
+    // @lat: [[test#Test Harness#Server lifecycle#A signal names exactly one process]]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_signal_names_exactly_one_process() {
+        assert_eq!(
+            signal_process(0, None),
+            Err(nix::errno::Errno::ESRCH),
+            "PID 0 would address this whole process group"
+        );
+        assert!(process_is_alive(std::process::id()));
+    }
+
+    // @lat: [[test#Test Harness#Server lifecycle#Terminating a process ends it with SIGTERM]]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn terminating_a_process_ends_it_with_sigterm() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let mut child =
+            std::process::Command::new("sleep").arg("30").spawn().expect("stand-in starts");
+
+        let result = terminate_pid(child.id(), "stand-in");
+        let status = child.wait().expect("stand-in is reaped");
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(status.signal(), Some(nix::sys::signal::Signal::SIGTERM as i32));
+        assert_eq!(terminate_pid(child.id(), "stand-in"), Ok(()), "a process that is gone is done");
+    }
+
+    // @lat: [[test#Test Harness#Server lifecycle#Servers are found by their executable]]
+    #[test]
+    fn servers_are_found_by_their_executable() {
+        let server = Path::new("/usr/bin/scribe-dev-server");
+
+        assert!(exe_link_names(Path::new("/usr/bin/scribe-dev-server"), server));
+        assert!(
+            exe_link_names(Path::new("/usr/bin/scribe-dev-server (deleted)"), server),
+            "an upgraded package's old server is still a server"
+        );
+        assert!(!exe_link_names(Path::new("/usr/bin/scribe-dev"), server));
+        assert!(!exe_link_names(Path::new("/usr/bin/scribe-dev-server-old"), server));
+    }
+
+    // @lat: [[test#Test Harness#Server lifecycle#Servers are found by their executable]]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_running_process_is_found_by_its_executable_only() {
+        let mut child =
+            std::process::Command::new("sleep").arg("30").spawn().expect("stand-in starts");
+        let exe = std::fs::read_link(format!("/proc/{}/exe", child.id())).expect("stand-in exe");
+
+        let found = linux_server_pids(&exe);
+        let elsewhere = linux_server_pids(Path::new("/nonexistent/scribe-server"));
+
+        drop(child.kill());
+        drop(child.wait());
+        assert!(found.is_ok_and(|pids| pids.contains(&child.id())));
+        assert_eq!(elsewhere, Ok(Vec::new()));
+    }
+
+    // @lat: [[test#Test Harness#Server lifecycle#Postinst gives a client the same time to exit]]
+    #[test]
+    fn postinst_gives_a_client_the_same_time_to_exit() {
+        let postinst = include_str!("../../../dist/debian/postinst");
+        let attempts: u32 = postinst
+            .lines()
+            .find_map(|line| line.strip_prefix("CLIENT_STOP_WAIT_ATTEMPTS="))
+            .expect("postinst names its client stop window")
+            .parse()
+            .expect("the window is a number of polls");
+
+        assert_eq!(
+            Duration::from_millis(200) * attempts,
+            CLIENT_EXIT_TIMEOUT,
+            "postinst polls every 0.2 s; both stoppers must give the restore-state flush the same time"
         );
     }
 

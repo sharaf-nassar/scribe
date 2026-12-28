@@ -12,9 +12,10 @@
 //! It also hosts the ported pane/workspace split trees and their GPUI entity
 //! wrappers. The pure split-tree logic lives in [`layout`] and
 //! [`workspace_layout`]; the [`pane_tree`] and [`workspace_tree`] modules wrap
-//! that logic in `gpui::Entity` models that emit change events (the workspace
-//! model emits the `ReportWorkspaceTree` payload) on every mutation so the
-//! chrome and IPC layers can react.
+//! that logic in `gpui::Entity` models that call `notify()` on every mutation,
+//! which repaints the window drawing them. They emit no events: the
+//! `ReportWorkspaceTree` payload is built by the binary's
+//! `PaneShell::wire_tree` and sent after each layout change.
 //!
 //! Alongside those it hosts the ported terminal-interaction pieces: [`preedit`]
 //! (IME composition state, overlay geometry, and a `gpui::EntityInputHandler`),
@@ -52,9 +53,7 @@
 //! folds into (peers, environment, the displaced freeze, and the queued
 //! automation actions), [`remote_dial`] is where a dialed process reads its
 //! target and route from, and [`lost_control`] renders the frozen displaced
-//! banner. The remaining consumers
-//! (pane splits, scrollback navigation, zoom) land in later beads of the
-//! `gpui-client-rebuild` epic.
+//! banner.
 
 pub mod ai_indicator;
 pub mod animation;
@@ -62,12 +61,14 @@ pub mod app_shortcuts;
 pub mod beads_board;
 pub mod beads_board_a2;
 pub mod beads_flow;
+pub mod beads_focus;
 pub mod beads_panel;
 pub mod bell;
 pub mod box_drawing;
 pub mod button;
 pub mod chrome_metadata;
 pub mod ci_bar;
+pub mod client_mode;
 pub mod clipboard;
 pub mod clipboard_cleanup;
 pub mod color;
@@ -127,6 +128,7 @@ pub mod titlebar;
 pub mod update;
 pub mod url_detect;
 pub mod vi_mode;
+pub mod viewport;
 pub mod window_chrome;
 pub mod window_lifecycle;
 pub mod window_manager;

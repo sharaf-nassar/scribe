@@ -379,6 +379,23 @@ pub struct GraphicsFailure {
     /// far enough to have one. Such a failure still replies: silence must be
     /// requested, never inferred from a stream we could not read.
     pub quiet: u8,
+    /// The `i=` the failing Kitty command spelled, when it was readable.
+    ///
+    /// A Kitty reply answers a command that named its image and echoes that
+    /// identifier back, so a failure without one owes the application nothing.
+    pub image_id: Option<u32>,
+    /// The `p=` the failing Kitty command spelled, echoed beside `image_id`.
+    pub placement_id: Option<u32>,
+    /// Only a terminated APC with a readable control header can identify a chunk.
+    pub kitty_chunk: Option<KittyChunkHint>,
+}
+
+/// Transfer context that survives rejection of a Kitty payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KittyChunkHint {
+    /// A continuation spells only `m` and optionally `q`.
+    pub continuation: bool,
+    pub more: bool,
 }
 
 impl GraphicsFailure {
@@ -387,7 +404,40 @@ impl GraphicsFailure {
         protocol: GraphicsProtocol,
         category: GraphicsFailureCategory,
     ) -> Self {
-        Self { range, protocol, category, limit: None, quiet: 0 }
+        Self {
+            range,
+            protocol,
+            category,
+            limit: None,
+            quiet: 0,
+            image_id: None,
+            placement_id: None,
+            kitty_chunk: None,
+        }
+    }
+
+    /// Recover readable operands independently of the control that failed.
+    fn with_kitty_controls(mut self, body: &[u8]) -> Self {
+        let controls = body.split(|byte| *byte == b';').next().unwrap_or_default();
+        let operand = |key: &[u8]| {
+            controls
+                .split(|byte| *byte == b',')
+                .filter_map(|pair| split_at_byte(pair, b'='))
+                .find(|(spelled, _)| *spelled == key)
+                .map(|(_, value)| value)
+        };
+        self.quiet = operand(b"q").and_then(|value| parse_quiet(value).ok()).unwrap_or(0);
+        self.image_id = operand(b"i").and_then(|value| parse_nonzero_u32(value).ok());
+        self.placement_id = operand(b"p").and_then(|value| parse_nonzero_u32(value).ok());
+        let more = operand(b"m");
+        self.kitty_chunk = Some(KittyChunkHint {
+            continuation: more.is_some()
+                && controls
+                    .split(|byte| *byte == b',')
+                    .all(|pair| pair.starts_with(b"m=") || pair.starts_with(b"q=")),
+            more: more == Some(b"1"),
+        });
+        self
     }
 }
 
@@ -539,6 +589,13 @@ impl KittyCommand {
         self.control_mask.get(word).is_some_and(|mask| mask & (1_u64 << bit) != 0)
     }
 
+    /// Kitty continuation chunks carry `m` and optionally repeat `q`.
+    #[must_use]
+    pub fn is_bare_chunk(&self) -> bool {
+        let keys = self.control_mask.iter().map(|word| word.count_ones()).sum::<u32>();
+        self.control_present(b'm') && keys == 1 + u32::from(self.control_present(b'q'))
+    }
+
     /// Payload-free record of which controls this command carried explicitly.
     #[must_use]
     pub fn control_presence(&self) -> KittyControlPresence {
@@ -554,26 +611,50 @@ impl KittyCommand {
         controls: KittyCommandControls,
         presence: KittyControlPresence,
     ) {
-        self.action = controls.action;
-        self.format = controls.format;
-        self.image_id = controls.image_id;
-        self.placement_id = controls.placement_id;
-        self.width = controls.width;
-        self.height = controls.height;
-        self.source_x = controls.source_x;
-        self.source_y = controls.source_y;
-        self.source_width = controls.source_width;
-        self.source_height = controls.source_height;
-        self.columns = controls.columns;
-        self.rows = controls.rows;
-        self.pixel_x = controls.pixel_x;
-        self.pixel_y = controls.pixel_y;
-        self.z_index = controls.z_index;
-        self.move_cursor = controls.move_cursor;
-        self.placement_mode = controls.placement_mode;
-        self.quiet = controls.quiet;
-        self.compression = controls.compression;
-        self.delete = controls.delete;
+        // Destructured without `..` so a control added to the struct does not
+        // compile until it is adopted here; an unused binding fails the lints.
+        let KittyCommandControls {
+            action,
+            format,
+            image_id,
+            placement_id,
+            width,
+            height,
+            source_x,
+            source_y,
+            source_width,
+            source_height,
+            columns,
+            rows,
+            pixel_x,
+            pixel_y,
+            z_index,
+            move_cursor,
+            placement_mode,
+            quiet,
+            compression,
+            delete,
+        } = controls;
+        self.action = action;
+        self.format = format;
+        self.image_id = image_id;
+        self.placement_id = placement_id;
+        self.width = width;
+        self.height = height;
+        self.source_x = source_x;
+        self.source_y = source_y;
+        self.source_width = source_width;
+        self.source_height = source_height;
+        self.columns = columns;
+        self.rows = rows;
+        self.pixel_x = pixel_x;
+        self.pixel_y = pixel_y;
+        self.z_index = z_index;
+        self.move_cursor = move_cursor;
+        self.placement_mode = placement_mode;
+        self.quiet = quiet;
+        self.compression = compression;
+        self.delete = delete;
         self.control_mask = presence.0;
     }
 }
@@ -586,26 +667,50 @@ impl KittyCommandControls {
     /// Validate every explicitly repeated continuation control against chunk one.
     #[must_use]
     pub fn accepts_continuation(self, command: &KittyCommand) -> bool {
-        (!command.control_present(b'a') || command.action == self.action)
-            && (!command.control_present(b'f') || command.format == self.format)
-            && (!command.control_present(b'i') || command.image_id == self.image_id)
-            && (!command.control_present(b'p') || command.placement_id == self.placement_id)
-            && (!command.control_present(b's') || command.width == self.width)
-            && (!command.control_present(b'v') || command.height == self.height)
-            && (!command.control_present(b'x') || command.source_x == self.source_x)
-            && (!command.control_present(b'y') || command.source_y == self.source_y)
-            && (!command.control_present(b'w') || command.source_width == self.source_width)
-            && (!command.control_present(b'h') || command.source_height == self.source_height)
-            && (!command.control_present(b'c') || command.columns == self.columns)
-            && (!command.control_present(b'r') || command.rows == self.rows)
-            && (!command.control_present(b'X') || command.pixel_x == self.pixel_x)
-            && (!command.control_present(b'Y') || command.pixel_y == self.pixel_y)
-            && (!command.control_present(b'z') || command.z_index == self.z_index)
-            && (!command.control_present(b'C') || command.move_cursor == self.move_cursor)
-            && (!command.control_present(b'U') || command.placement_mode == self.placement_mode)
-            && (!command.control_present(b'q') || command.quiet == self.quiet)
-            && (!command.control_present(b'o') || command.compression == self.compression)
-            && (!command.control_present(b'd') || command.delete == self.delete)
+        // Destructured without `..` so a control added to the struct does not
+        // compile until it is compared here; an unused binding fails the lints.
+        let Self {
+            action,
+            format,
+            image_id,
+            placement_id,
+            width,
+            height,
+            source_x,
+            source_y,
+            source_width,
+            source_height,
+            columns,
+            rows,
+            pixel_x,
+            pixel_y,
+            z_index,
+            move_cursor,
+            placement_mode,
+            quiet,
+            compression,
+            delete,
+        } = self;
+        (!command.control_present(b'a') || command.action == action)
+            && (!command.control_present(b'f') || command.format == format)
+            && (!command.control_present(b'i') || command.image_id == image_id)
+            && (!command.control_present(b'p') || command.placement_id == placement_id)
+            && (!command.control_present(b's') || command.width == width)
+            && (!command.control_present(b'v') || command.height == height)
+            && (!command.control_present(b'x') || command.source_x == source_x)
+            && (!command.control_present(b'y') || command.source_y == source_y)
+            && (!command.control_present(b'w') || command.source_width == source_width)
+            && (!command.control_present(b'h') || command.source_height == source_height)
+            && (!command.control_present(b'c') || command.columns == columns)
+            && (!command.control_present(b'r') || command.rows == rows)
+            && (!command.control_present(b'X') || command.pixel_x == pixel_x)
+            && (!command.control_present(b'Y') || command.pixel_y == pixel_y)
+            && (!command.control_present(b'z') || command.z_index == z_index)
+            && (!command.control_present(b'C') || command.move_cursor == move_cursor)
+            && (!command.control_present(b'U') || command.placement_mode == placement_mode)
+            && (!command.control_present(b'q') || command.quiet == quiet)
+            && (!command.control_present(b'o') || command.compression == compression)
+            && (!command.control_present(b'd') || command.delete == delete)
     }
 }
 
@@ -977,6 +1082,8 @@ enum FramerStateSnapshot {
 pub struct PartialFramingState {
     offset: u64,
     state: PartialFramerState,
+    #[serde(default)]
+    utf8_remaining: u8,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -1012,6 +1119,58 @@ impl PartialFramingState {
         !matches!(self.state, PartialFramerState::Ground)
     }
 
+    /// Bytes retained for the open string, which the handoff payload carries.
+    #[must_use]
+    pub fn retained(&self) -> &[u8] {
+        match &self.state {
+            PartialFramerState::Ground => &[],
+            PartialFramerState::Candidate { bytes, .. } => bytes,
+            PartialFramerState::Active { body, .. } => body,
+        }
+    }
+
+    /// Replace the held bytes with the state the framer enters when a string
+    /// outgrows its limit, so whoever restores this swallows the rest of the
+    /// string up to its terminator and shows none of it. A Sixel header still
+    /// being read becomes that skip as well, as it does at the framer's limit.
+    pub fn discard_held_bytes(&mut self) {
+        let over_limit =
+            (GraphicsFailureCategory::QuotaExceeded, Some(GraphicsLimit::ControlString));
+        match &mut self.state {
+            PartialFramerState::Active {
+                body,
+                failure,
+                kitty_payload_started,
+                kitty_payload_bytes,
+                ..
+            } => {
+                body.clear();
+                failure.get_or_insert(over_limit);
+                // With the header gone, a reply would go to some other image.
+                *kitty_payload_started = false;
+                *kitty_payload_bytes = 0;
+            }
+            PartialFramerState::Candidate {
+                start,
+                kind: CandidateKind::DcsHeader { form, scanner },
+                bytes,
+            } => {
+                let introducer_len = if *form == StringForm::SevenBit { 2 } else { 1 };
+                self.state = PartialFramerState::Active {
+                    start: *start,
+                    kind: ActiveKind::Sixel { form: *form, parameters: scanner.finish() },
+                    body: Vec::new(),
+                    control_bytes: bytes.len().saturating_sub(introducer_len),
+                    pending_escape: false,
+                    kitty_payload_started: false,
+                    kitty_payload_bytes: 0,
+                    failure: Some(over_limit),
+                };
+            }
+            PartialFramerState::Ground | PartialFramerState::Candidate { .. } => {}
+        }
+    }
+
     /// Stream bytes the open string has consumed, for payload-free evidence.
     ///
     /// Measured from the string's start offset rather than by adding retained
@@ -1039,6 +1198,7 @@ impl PartialFramingState {
 
 struct FramerTransaction {
     offset: u64,
+    utf8_remaining: u8,
     snapshot: FramerStateSnapshot,
     owned_original: Option<FramerState>,
 }
@@ -1064,6 +1224,8 @@ fn rollback_state_buffer(
 pub struct GraphicsFramer {
     state: FramerState,
     offset: u64,
+    /// Bytes the UTF-8 character open in ground state still lacks.
+    utf8_remaining: u8,
     max_control_string_bytes: usize,
     storage_budget: Arc<GraphicsStorageBudget>,
     transaction: Option<FramerTransaction>,
@@ -1099,6 +1261,7 @@ impl GraphicsFramer {
         Self {
             state: FramerState::Ground,
             offset: 0,
+            utf8_remaining: 0,
             max_control_string_bytes,
             storage_budget,
             transaction: None,
@@ -1128,6 +1291,7 @@ impl GraphicsFramer {
         Ok(Self {
             state,
             offset: self.offset,
+            utf8_remaining: self.utf8_remaining,
             max_control_string_bytes: self.max_control_string_bytes,
             storage_budget: Arc::clone(&self.storage_budget),
             transaction: None,
@@ -1194,6 +1358,7 @@ impl GraphicsFramer {
     pub fn rollback_staged(&mut self) -> Result<(), GraphicsStorageRejection> {
         let Some(mut transaction) = self.transaction.take() else { return Ok(()) };
         self.offset = transaction.offset;
+        self.utf8_remaining = transaction.utf8_remaining;
         if let Some(mut original) = transaction.owned_original.take() {
             rollback_state_buffer(&mut original, &transaction.snapshot)?;
             self.state = original;
@@ -1262,8 +1427,12 @@ impl GraphicsFramer {
                 }
             }
         };
-        self.transaction =
-            Some(FramerTransaction { offset: self.offset, snapshot, owned_original: None });
+        self.transaction = Some(FramerTransaction {
+            offset: self.offset,
+            utf8_remaining: self.utf8_remaining,
+            snapshot,
+            owned_original: None,
+        });
         Ok(())
     }
 
@@ -1343,7 +1512,7 @@ impl GraphicsFramer {
                 failure: active.failure,
             },
         };
-        PartialFramingState { offset: self.offset, state }
+        PartialFramingState { offset: self.offset, state, utf8_remaining: self.utf8_remaining }
     }
 
     /// Reinstate an exported cursor and held control string on a fresh framer.
@@ -1397,6 +1566,7 @@ impl GraphicsFramer {
             }),
         };
         self.offset = state.offset;
+        self.utf8_remaining = state.utf8_remaining;
         Ok(())
     }
 
@@ -1409,6 +1579,7 @@ impl GraphicsFramer {
     pub fn discard(&mut self) {
         self.transaction = None;
         self.state = FramerState::Ground;
+        self.utf8_remaining = 0;
     }
 
     /// End the stream, rejecting an incomplete image string without payload.
@@ -1528,12 +1699,23 @@ impl GraphicsFramer {
     }
 
     fn process_ground(
-        &self,
+        &mut self,
         position: u64,
         byte: u8,
         output: &mut EventOutput,
     ) -> Result<FramerState, GraphicsStorageRejection> {
+        // UTF-8 continuation bytes share the C1 values, and the terminal
+        // decodes UTF-8 first, so inside a character they are text.
+        let continues = self.utf8_remaining > 0 && (0x80..=0xbf).contains(&byte);
+        self.utf8_remaining = match byte {
+            _ if continues => self.utf8_remaining.saturating_sub(1),
+            0xc2..=0xdf => 1,
+            0xe0..=0xef => 2,
+            0xf0..=0xf4 => 3,
+            _ => 0,
+        };
         let (kind, special) = match byte {
+            _ if continues => (CandidateKind::Escape, false),
             ESC => (CandidateKind::Escape, true),
             C1_DCS => (
                 CandidateKind::DcsHeader {
@@ -1787,6 +1969,9 @@ impl GraphicsFramer {
             if active.failure.is_none() {
                 active.failure = Some((GraphicsFailureCategory::MalformedFraming, None));
             }
+            // The terminator that follows belongs to whatever interrupted this
+            // string, so its header must not be read back for a reply.
+            active.kitty_payload_started = false;
             if byte == ESC {
                 active.pending_escape = true;
                 return Ok(FramerState::Active(active));
@@ -1863,11 +2048,16 @@ impl GraphicsFramer {
         let range = RawByteRange::new(active.start, end);
         let protocol = active.kind.protocol();
         if active.failure.is_some() {
-            output.event(GraphicsEvent::Failure(Self::active_failure(
-                &active,
-                end,
-                GraphicsFailureCategory::MalformedFraming,
-            )))?;
+            let mut failure =
+                Self::active_failure(&active, end, GraphicsFailureCategory::MalformedFraming);
+            // Discarding excess payload leaves the complete header in the bounded prefix.
+            if failure.limit == Some(GraphicsLimit::KittyChunkPayload)
+                && terminator_form == StringForm::SevenBit
+                && active.kitty_payload_started
+            {
+                failure = failure.with_kitty_controls(active.body.as_slice());
+            }
+            output.event(GraphicsEvent::Failure(failure))?;
             return Ok(FramerState::Ground);
         }
         if active.kind.form() != terminator_form {
@@ -1881,32 +2071,28 @@ impl GraphicsFramer {
 
         match active.kind {
             ActiveKind::Kitty => {
-                // Read the quiet level before the parse consumes the body: a
-                // control that fails to parse must not cost the command the
-                // `q=` operand it did spell correctly.
-                let quiet = kitty_quiet_hint(active.body.as_slice());
-                let body = active.body.into_payload();
-                match parse_kitty(body) {
-                    Ok(command) => output.event(GraphicsEvent::Kitty { range, command })?,
+                let mut body = active.body.into_payload();
+                match parse_kitty(&mut body) {
+                    Ok(mut command) => {
+                        command.payload = Some(body);
+                        output.event(GraphicsEvent::Kitty { range, command })?;
+                    }
                     Err((category, limit)) => {
-                        output.event(GraphicsEvent::Failure(GraphicsFailure {
-                            range,
-                            protocol,
-                            category,
-                            limit,
-                            quiet,
-                        }))?;
+                        let mut failure = GraphicsFailure::new(range, protocol, category)
+                            .with_kitty_controls(body.as_slice());
+                        failure.limit = limit;
+                        output.event(GraphicsEvent::Failure(failure))?;
                     }
                 }
             }
             ActiveKind::UnsupportedKittyC1 => {
-                output.event(GraphicsEvent::Failure(GraphicsFailure {
+                let failure = GraphicsFailure::new(
                     range,
                     protocol,
-                    category: GraphicsFailureCategory::UnsupportedProtocol,
-                    limit: None,
-                    quiet: kitty_quiet_hint(active.body.as_slice()),
-                }))?;
+                    GraphicsFailureCategory::UnsupportedProtocol,
+                )
+                .with_kitty_controls(active.body.as_slice());
+                output.event(GraphicsEvent::Failure(failure))?;
             }
             ActiveKind::Sixel { parameters, .. } => match parameters {
                 Err(category) => output.event(GraphicsEvent::Failure(GraphicsFailure::new(
@@ -1940,29 +2126,12 @@ impl GraphicsFramer {
             protocol: active.kind.protocol(),
             category,
             limit,
-            // This string broke while it was still being framed, so its body is
-            // not a control string we ever read; it gets the loud default.
             quiet: 0,
+            image_id: None,
+            placement_id: None,
+            kitty_chunk: None,
         }
     }
-}
-
-/// Best-effort `q=` level from a Kitty body that framed all the way to its
-/// terminator.
-///
-/// Returns `0` unless the controls carry one well-formed `q=` operand, which is
-/// what keeps a stream from silencing its own errors by never spelling a quiet
-/// level it could be held to. Scanning independently of the control loop also
-/// means a `q=2` is honored whether it precedes or follows the control that
-/// actually failed.
-fn kitty_quiet_hint(body: &[u8]) -> u8 {
-    let controls = body.split(|byte| *byte == b';').next().unwrap_or_default();
-    controls
-        .split(|byte| *byte == b',')
-        .filter_map(|pair| split_at_byte(pair, b'='))
-        .find(|(key, _)| *key == b"q")
-        .and_then(|(_, value)| parse_quiet(value).ok())
-        .unwrap_or(0)
 }
 
 fn charge_kitty_payload(active: &mut ActiveString, byte: u8) -> bool {
@@ -2042,8 +2211,9 @@ fn is_sixel_mode_prefix(bytes: &[u8]) -> bool {
         .any(|candidate| candidate.starts_with(bytes))
 }
 
+/// Whether ground must read `byte` itself: an introducer or part of a character.
 fn is_ground_control(byte: u8) -> bool {
-    matches!(byte, ESC | C1_DCS | C1_CSI | C1_APC)
+    byte == ESC || byte >= 0x80
 }
 
 fn parse_sixel_mode_bytes(bytes: &[u8]) -> Option<(SixelMode, bool)> {
@@ -2057,7 +2227,7 @@ fn parse_sixel_mode_bytes(bytes: &[u8]) -> Option<(SixelMode, bool)> {
 }
 
 fn parse_kitty(
-    mut payload_owner: GraphicsPayload,
+    payload_owner: &mut GraphicsPayload,
 ) -> Result<KittyCommand, (GraphicsFailureCategory, Option<GraphicsLimit>)> {
     let bytes = payload_owner.as_slice();
     let separator = bytes.iter().position(|byte| *byte == b';');
@@ -2130,16 +2300,11 @@ fn parse_kitty(
         apply_kitty_control(&mut command, key, value)?;
     }
 
-    if payload_start > 0 && payload_start <= payload_owner.bytes.len() {
-        payload_owner.bytes.drain(..payload_start);
-    } else {
-        payload_owner.bytes.clear();
-    }
-    command.payload = Some(payload_owner);
-
-    if command.chunk_state == KittyChunkState::More && !command.payload().len().is_multiple_of(4) {
+    if command.chunk_state == KittyChunkState::More && !payload.len().is_multiple_of(4) {
         return Err((GraphicsFailureCategory::MalformedPayload, None));
     }
+    // Leave the header intact on error for the reply and transfer hints.
+    payload_owner.bytes.drain(..payload_start);
     Ok(command)
 }
 
@@ -2450,5 +2615,123 @@ mod tests {
                 if failure.category == GraphicsFailureCategory::MalformedControl
                     && failure.limit.is_none()
         ));
+    }
+
+    #[test]
+    fn kitty_payload_overflow_keeps_only_the_bounded_prefix_until_st() {
+        let budget = GraphicsStorageBudget::new(
+            StorageProcess::new(u64::MAX),
+            u64::MAX,
+            0,
+            StorageValidation::default(),
+        );
+        let mut framer =
+            GraphicsFramer::with_storage_budget(MAX_CONTROL_STRING_BYTES, Arc::clone(&budget));
+        let header = b"i=7,p=4,q=1,m=1;";
+        assert!(framer.push(b"\x1b_G").unwrap().is_empty());
+        assert!(framer.push(header).unwrap().is_empty());
+        assert!(framer.push(&[b'A'; MAX_KITTY_CHUNK_PAYLOAD_BYTES + 1]).unwrap().is_empty());
+        assert!(framer.push(&[b'B'; 512]).unwrap().is_empty());
+        let FramerState::Active(active) = &framer.state else { panic!("expected discard") };
+        assert_eq!(active.body.len(), header.len() + MAX_KITTY_CHUNK_PAYLOAD_BYTES);
+        // An upgrade can land inside the discarded payload.
+        let mut successor = GraphicsFramer::with_storage_budget(MAX_CONTROL_STRING_BYTES, budget);
+        successor.restore_partial(&framer.export_partial()).unwrap();
+        for mut candidate in [framer, successor] {
+            let events = candidate.push(b"\x1b\\").unwrap();
+            let [GraphicsEvent::Failure(failure)] = events.as_slice() else {
+                panic!("expected overflow")
+            };
+            let address = (failure.image_id, failure.placement_id, failure.quiet);
+            assert_eq!(address, (Some(7), Some(4), 1));
+            assert_eq!(failure.limit, Some(GraphicsLimit::KittyChunkPayload));
+            let chunk = KittyChunkHint { continuation: false, more: true };
+            assert_eq!(failure.kitty_chunk, Some(chunk));
+        }
+    }
+
+    fn test_framer() -> GraphicsFramer {
+        let budget = GraphicsStorageBudget::new(
+            StorageProcess::new(u64::MAX),
+            u64::MAX,
+            0,
+            StorageValidation::default(),
+        );
+        GraphicsFramer::with_storage_budget(MAX_CONTROL_STRING_BYTES, budget)
+    }
+
+    /// Continuation bytes 0x90, 0x9B and 0x9F are text, wherever a read or an
+    /// upgrade cuts the character they belong to.
+    // @lat: [[terminal-images#Terminal Images#Bounded Framing and Parsing]]
+    #[test]
+    fn utf8_text_never_opens_an_image_string() {
+        for text in ["\u{539f}G", "gro\u{df}G", "\u{1f610}q", "\u{6db}?80h", "\x1b[\u{539f}G"] {
+            let stream = format!("{text}\x1b_Ga=T,f=24,s=1,v=1,i=7;AQID\x1b\\");
+            for cut in 0..=stream.len() {
+                let (head, tail) = stream.as_bytes().split_at(cut);
+                let mut sender = test_framer();
+                let mut events: Vec<_> = sender.push(head).unwrap().into_iter().collect();
+                let mut successor = test_framer();
+                successor.restore_partial(&sender.export_partial()).unwrap();
+                events.extend(successor.push(tail).unwrap());
+                let shown: Vec<u8> = events
+                    .iter()
+                    .filter_map(GraphicsEvent::terminal_bytes)
+                    .flatten()
+                    .copied()
+                    .collect();
+                assert_eq!(shown, text.as_bytes(), "{text:?} cut at {cut}");
+                let images: Vec<_> =
+                    events.iter().filter(|event| !matches!(event, GraphicsEvent::Raw(_))).collect();
+                assert!(
+                    matches!(images.as_slice(), [GraphicsEvent::Kitty { .. }]),
+                    "{text:?} cut at {cut}: {images:?}"
+                );
+            }
+        }
+    }
+
+    /// Text before a real C1 introducer, complete or cut off, does not hide it.
+    // @lat: [[terminal-images#Terminal Images#Bounded Framing and Parsing]]
+    #[test]
+    fn a_c1_introducer_after_a_finished_or_broken_character_still_opens_a_string() {
+        for text in [b"\xc3\xa9".as_slice(), b"\xe5a", b"\xe5\x8e\x1b[m", b"\xf0\xc3\xa9"] {
+            let mut framer = test_framer();
+            let events = framer.push(&[text, b"\x90q~\x9c"].concat()).unwrap();
+            assert!(
+                matches!(events.as_slice().last(), Some(GraphicsEvent::Sixel { .. })),
+                "{text:x?}: {events:?}"
+            );
+        }
+    }
+
+    /// The reply addressing of one Kitty command the parser rejected.
+    fn rejected_kitty(controls: &str) -> (Option<u32>, Option<u32>, u8) {
+        let budget = GraphicsStorageBudget::new(
+            StorageProcess::new(u64::MAX),
+            u64::MAX,
+            0,
+            StorageValidation::default(),
+        );
+        let mut framer = GraphicsFramer::with_storage_budget(4096, budget);
+        let events = framer
+            .push(format!("\x1b_G{controls};\x1b\\").as_bytes())
+            .expect("event output allocation");
+        let [GraphicsEvent::Failure(failure)] = events.as_slice() else {
+            panic!("{controls} was not rejected: {:?}", events.as_slice());
+        };
+        (failure.image_id, failure.placement_id, failure.quiet)
+    }
+
+    /// A command that fails to parse keeps the `i=`, `p=` and `q=` it spelled
+    /// correctly, wherever they sit relative to the control that failed, so
+    /// its error can be addressed the way a success would have been.
+    #[test]
+    fn a_rejected_kitty_command_keeps_its_readable_reply_addressing() {
+        assert_eq!(rejected_kitty("a=T,t=f,i=5,p=2,q=1"), (Some(5), Some(2), 1));
+        assert_eq!(rejected_kitty("i=5,a=T,t=f"), (Some(5), None, 0));
+        assert_eq!(rejected_kitty("a=T,t=f"), (None, None, 0));
+        // Zero is "no identifier" and a non-number names nothing.
+        assert_eq!(rejected_kitty("a=T,t=f,i=0,p=x"), (None, None, 0));
     }
 }

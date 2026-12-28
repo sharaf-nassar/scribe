@@ -34,18 +34,21 @@ struct Target {
     ai_state_revision: Option<u64>,
 }
 
-async fn target(server: &IpcServerState, session: SessionId) -> Result<Target, Refusal> {
-    let sessions = server.live_sessions.read().await;
+async fn target(
+    live_sessions: &super::LiveSessionRegistry,
+    session: SessionId,
+) -> Result<Target, Refusal> {
+    let sessions = live_sessions.read().await;
     let live = sessions.get(&session).ok_or(Refusal::SessionNotFound)?;
     Ok(Target {
-        writer: Arc::clone(&live.pty_write),
-        handoff: Arc::clone(&live.input_handoff),
-        authority: Arc::clone(&live.input_authority),
-        term: Arc::clone(&live.term),
-        exit: Arc::clone(&live.exit_gate),
-        desktop_focus: Arc::clone(&live.has_focus),
-        sinks: Arc::clone(&live.client_writer),
-        ai_state_revision: live.ai_state.as_ref().map(|_| live.ai_state_revision),
+        writer: Arc::clone(&live.handles.pty_write),
+        handoff: Arc::clone(&live.handles.input_handoff),
+        authority: Arc::clone(&live.handles.input_authority),
+        term: Arc::clone(&live.handles.term),
+        exit: Arc::clone(&live.handles.exit_gate),
+        desktop_focus: Arc::clone(&live.handles.has_focus),
+        sinks: Arc::clone(&live.handles.client_writer),
+        ai_state_revision: live.meta.ai_state.as_ref().map(|_| live.ai_state_revision),
     })
 }
 
@@ -86,7 +89,7 @@ pub(super) async fn status(
     renew: bool,
 ) -> ControlStatus {
     expire(access, attachment).await;
-    let Ok(target) = target(access.server, attachment.session).await else {
+    let Ok(target) = target(&access.server.live_sessions, attachment.session).await else {
         return ControlStatus::default();
     };
     let permission = eligible(access.server, attachment.session, &target.sinks).await;
@@ -159,8 +162,11 @@ pub(super) async fn sharing_changed(server: &IpcServerState) {
         sessions
             .iter()
             .filter_map(|(id, live)| {
-                let mut authority =
-                    live.input_authority.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut authority = live
+                    .handles
+                    .input_authority
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let active = authority.holder(now).is_some() || authority.pending(now).is_some();
                 active.then(|| authority.revoke()).map(|()| *id)
             })
@@ -173,7 +179,7 @@ pub(super) async fn sharing_changed(server: &IpcServerState) {
 }
 
 pub(super) async fn deadline(access: Access<'_>, attachment: &Attachment) -> Option<Instant> {
-    let target = target(access.server, attachment.session).await.ok()?;
+    let target = target(&access.server.live_sessions, attachment.session).await.ok()?;
     target
         .authority
         .lock()
@@ -182,7 +188,7 @@ pub(super) async fn deadline(access: Access<'_>, attachment: &Attachment) -> Opt
 }
 
 pub(super) async fn expire(access: Access<'_>, attachment: &mut Attachment) {
-    let Ok(target) = target(access.server, attachment.session).await else {
+    let Ok(target) = target(&access.server.live_sessions, attachment.session).await else {
         attachment.held = None;
         return;
     };
@@ -201,7 +207,7 @@ pub(super) async fn disconnect(access: Access<'_>, attachment: &mut Attachment) 
     let had_lease = held.is_some();
     let old = held.and_then(|held| held.window);
     let mut owned = false;
-    if let Ok(target) = target(access.server, attachment.session).await {
+    if let Ok(target) = target(&access.server.live_sessions, attachment.session).await {
         // The connection's write future has finished or was cancelled before
         // cleanup. Invalidate only this connection, never a later holder.
         let mut authority =
@@ -224,6 +230,10 @@ pub(super) async fn disconnect(access: Access<'_>, attachment: &mut Attachment) 
     });
 }
 
+/// A desktop's exclusive `Hello` took the window. Every session's authority is
+/// revoked, claimed or not: this is the only fence between the new connection
+/// and a claim checked, or input admitted, before it. Its own attach does not
+/// repeat it.
 pub(super) async fn desktop_attached(server: &IpcServerState, window: WindowId) {
     let ids = server.workspace_manager.read().await.sessions_for_window(window);
     let changed: Vec<_> = {
@@ -232,6 +242,7 @@ pub(super) async fn desktop_attached(server: &IpcServerState, window: WindowId) 
             .filter(|id| {
                 let Some(session) = sessions.get(id) else { return false };
                 let mut authority = session
+                    .handles
                     .input_authority
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -249,27 +260,66 @@ pub(super) async fn desktop_attached(server: &IpcServerState, window: WindowId) 
 
 /// Every control transition ends here: focus reporting follows the effective
 /// controller, and a geometry override ends with the desktop size restored.
+///
+/// An `AttachSessions` that ends a claim is the exception, because it brings
+/// a size of its own. It does both parts itself, as it attaches
+/// (`attach_flow`), and leaves no override behind for a later call here.
 pub(super) async fn after_control_change(server: &IpcServerState, session: SessionId) {
-    refresh_focus(server, session).await;
-    let restore = {
-        let sessions = server.live_sessions.read().await;
-        sessions.get(&session).and_then(|live| {
-            live.input_authority
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take_geometry_restore(Instant::now())
-        })
-    };
-    if let Some(size) = restore
-        && super::apply_session_resize(session, size, &server.live_sessions).await
-    {
-        super::note_unpaced_resize_apply(session, &server.live_sessions).await;
+    refresh_focus(&server.live_sessions, session).await;
+    if restore_desktop_size(&server.live_sessions, session).await {
         super::broadcast_post_resize_snapshot(session, &server.live_sessions).await;
     }
 }
 
-async fn refresh_focus(server: &IpcServerState, session: SessionId) {
-    let Ok(target) = target(server, session).await else { return };
+/// Take the desktop size an ended override owes and apply it. Returns whether
+/// the grid moved.
+///
+/// Both happen under the session's replay order, which an attach holds from
+/// before it installs its sink until its replay is out. Taken without it, an
+/// old size could be applied after the attach's own. It is let go before the
+/// caller's repaint, which takes it again.
+///
+/// The order is not taken when nothing is owed, which is nearly always. A
+/// workspace move ends here for every session it moved and must not wait for
+/// an attach over that. Nothing can come to be owed in between: only a phone
+/// in control records a size, and the end of its control ends here again.
+async fn restore_desktop_size(
+    live_sessions: &super::LiveSessionRegistry,
+    session: SessionId,
+) -> bool {
+    let Ok(target) = target(live_sessions, session).await else { return false };
+    let owed = target
+        .authority
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .owes_geometry_restore(Instant::now());
+    if !owed {
+        return false;
+    }
+    let order = Arc::clone(&super::lock_sinks(&target.sinks).replay_order);
+    let _order = order.lock().await;
+    let restore = target
+        .authority
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_geometry_restore(Instant::now());
+    let Some(size) = restore else { return false };
+    let moved = super::apply_session_resize(session, size, live_sessions).await;
+    if moved {
+        super::note_unpaced_resize_apply(session, live_sessions).await;
+    }
+    moved
+}
+
+/// [`refresh_focus`] on a task of its own, for an attach: a program that is
+/// not reading its input must not hold the attach's replay back.
+pub fn refresh_focus_soon(live_sessions: &super::LiveSessionRegistry, session: SessionId) {
+    let live_sessions = Arc::clone(live_sessions);
+    tokio::spawn(async move { refresh_focus(&live_sessions, session).await });
+}
+
+async fn refresh_focus(live_sessions: &super::LiveSessionRegistry, session: SessionId) {
+    let Ok(target) = target(live_sessions, session).await else { return };
     let update = async {
         let _handoff = target.handoff.lock().await;
         let mut writer = target.writer.lock().await;
@@ -364,7 +414,7 @@ async fn claim(access: Access<'_>, attachment: &mut Attachment) -> Result<(), Re
     if !attachment.ready || access.server.remote_control.shares_input() {
         return Err(Refusal::NotReady);
     }
-    let target = target(access.server, attachment.session).await?;
+    let target = target(&access.server.live_sessions, attachment.session).await?;
     let operation = async {
         let _handoff = target.handoff.lock().await;
         let _writer = target.writer.lock().await;
@@ -425,7 +475,7 @@ pub(super) async fn decide_desktop(
     if !super::session_access::desktop_may_control(context, session_id).await {
         return;
     }
-    let Ok(target) = target(context.server, session_id).await else { return };
+    let Ok(target) = target(&context.server.live_sessions, session_id).await else { return };
     let decision = async {
         let _handoff = target.handoff.lock().await;
         let _writer = target.writer.lock().await;
@@ -470,27 +520,30 @@ async fn resize(
         let live = sessions.get(&attachment.session).ok_or(Refusal::SessionNotFound)?;
         (
             live.grid_target(attachment.session),
-            Arc::clone(&live.resize_fd),
-            Arc::clone(&live.input_authority),
-            (live.cell_width, live.cell_height),
+            Arc::clone(&live.handles.resize_fd),
+            Arc::clone(&live.handles.input_authority),
+            (live.meta.cell_width, live.meta.cell_height),
         )
     };
-    let current = {
+    {
         use alacritty_terminal::grid::Dimensions as _;
+        // The override is recorded with the Term held, as an attach asks for
+        // one with the Term held: a desktop size lands either before the grid
+        // is read here or as the size to restore, never between the two.
         let term = target.term.lock().await;
-        TerminalSize {
+        let current = TerminalSize {
             cols: u16::try_from(term.columns()).map_err(|_| Refusal::InternalError)?,
             rows: u16::try_from(term.screen_lines()).map_err(|_| Refusal::InternalError)?,
             cell_width,
             cell_height,
-        }
-    };
-    authority
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .begin_geometry_override(access.identity.connection, epoch, current, Instant::now())
-        .map_err(lease_error)?;
-    let size = TerminalSize { cols: columns, rows, ..current };
+        };
+        authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_geometry_override(access.identity.connection, epoch, current, Instant::now())
+            .map_err(lease_error)?;
+    }
+    let size = TerminalSize { cols: columns, rows, cell_width, cell_height };
     let reflowed = super::resize_term(&target, size).await;
     if let Err(error) = super::set_pty_winsize(resize_fd.as_ref(), size) {
         tracing::warn!(session = %attachment.session, %error, "mobile TIOCSWINSZ failed");
@@ -572,7 +625,7 @@ async fn input(
     };
     let session = attachment.session;
     let shared_sequence = &mut attachment.shared_sequence;
-    let target = target(access.server, session).await?;
+    let target = target(&access.server.live_sessions, session).await?;
     let mut admitted = false;
     let operation = async {
         let _handoff = target.handoff.lock().await;

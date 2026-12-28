@@ -1,5 +1,8 @@
 #!/bin/bash
 [ "${SCRIBE_E2E_SANDBOX:-0}" = "1" ] || { echo "FATAL: this script only runs inside the scribe e2e container (use just e2e-func / e2e-visual)." >&2; exit 99; }
+# e2e-timeout: 240
+# e2e-env: SCRIBE_SHARE_TAP=1
+# e2e-config: window-lifecycle-config.toml
 # Scripted E2E: the GPUI client's window lifecycle, asserted on the real wire.
 #
 # Seven protocol messages make up a window's own lifecycle and none of them can
@@ -46,6 +49,8 @@
 # Requires: visual container with SCRIBE_SHARE_TAP=1 and SCRIBE_EXTRA_CONFIG
 # seeding `[remote] enabled = true`; xdotool, scrot, python3.
 set -e
+
+. /tests/visual/lib.bash
 
 RECORD="${SHARE_WIRE_RECORD:-/output/share-wire.jsonl}"
 CLIENT_LOG="${SCRIBE_CLIENT_LOG:-/output/client.log}"
@@ -197,13 +202,6 @@ print(total)
 PY
 }
 
-find_window() {
-    local wid
-    wid=$(xdotool search --class '[Ss]cribe' 2>/dev/null | tail -1)
-    [ -z "$wid" ] && wid=$(xdotool search --name '[Ss]cribe' 2>/dev/null | tail -1)
-    printf '%s' "$wid"
-}
-
 # Every mapped Scribe window, one X11 id per line and sorted, so two captures
 # can be compared as sets. One client process hosts them all, which is exactly
 # what the kill-one-window phase has to prove.
@@ -267,23 +265,6 @@ sys.exit(wanted not in output)
 PY
 }
 
-focus() {
-    local wid
-    wid=$(find_window)
-    [ -n "$wid" ] || fail "no Scribe window found"
-    xdotool windowactivate --sync "$wid" 2>/dev/null \
-        || xdotool windowfocus --sync "$wid" 2>/dev/null || true
-    # Past the X11 focus guard's 300 ms reactivation debounce, so a keystroke
-    # sent right after a re-activation is not swallowed by the guard.
-    sleep 0.8
-}
-
-shot() {
-    sleep 0.3
-    scrot -o "$1"
-    echo "captured $1"
-}
-
 WIN_X=0
 WIN_Y=0
 WIN_W=0
@@ -308,33 +289,9 @@ crop_body() {
     convert "$1" -crop "${WIN_W}x$(( WIN_H - 60 ))+${WIN_X}+${WIN_Y}" +repage "$2"
 }
 
-send_keys() {
-    xdotool key --clearmodifiers "$@"
-    sleep 0.5
-}
-
 type_text() {
     xdotool type --clearmodifiers --delay 40 "$1"
     sleep 0.3
-}
-
-# Wait for every scribe-client process to be gone.
-wait_for_client_exit() {
-    local timeout_secs="$1" started
-    started=$(date +%s)
-    while pgrep -f 'scribe-client' >/dev/null 2>&1; do
-        if [ $(( "$(date +%s)" - started )) -ge "$timeout_secs" ]; then
-            return 1
-        fi
-        sleep 0.3
-    done
-    return 0
-}
-
-launch_client() {
-    scribe-client >>"$CLIENT_LOG" 2>&1 &
-    xdotool search --sync --name "Scribe" >/dev/null 2>&1 || true
-    sleep 2
 }
 
 # Write the bounded raw-PTY stand-in used for Claude Code 2.1.228's focus-mode

@@ -7,14 +7,13 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `cancellation`, `clock_ahead`, `connect`, `display_control`, `display_frame`, `display_placement`, `failure`, `fetch_image`, `image_key`, `indexed_color`, `input`, `io_words`, `key`, `lane_views`, `over`, `parse_accent`, `parse_pin`, `project_view`, `request`, `resolve_color`, `run_link`, `scene`, `window_view`
+// These functions are ignored because they are not marked as `pub`: `cancellation`, `classify`, `clock_ahead`, `connect`, `display_control`, `display_frame`, `display_placement`, `failure`, `fetch_image`, `image_key`, `indexed_color`, `input`, `io_words`, `key`, `lane_views`, `newly_shown`, `over`, `parse_accent`, `parse_pin`, `project_view`, `refusal_code`, `refusal_sentence`, `request`, `resolve_color`, `run_link`, `scene`, `tls_words`, `window_view`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `PixelCache`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `from`, `from`, `from`, `from`, `from`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
 
-/// Whether a failure means the link to the computer is gone, so that the
-/// request may be tried again on a new one.
+/// Whether a failure means the link was lost and can be redialled.
 bool linkLost({required FailureCode code}) =>
     RustLib.instance.api.crateApiSimpleLinkLost(code: code);
 
@@ -586,10 +585,22 @@ class Failure implements FrbException {
   final String message;
   final String? fingerprint;
 
-  const Failure({required this.code, required this.message, this.fingerprint});
+  /// Input may have reached the session, regardless of what happened to the link.
+  final bool inputUncertain;
+
+  const Failure({
+    required this.code,
+    required this.message,
+    this.fingerprint,
+    this.inputUncertain = false,
+  });
 
   @override
-  int get hashCode => code.hashCode ^ message.hashCode ^ fingerprint.hashCode;
+  int get hashCode =>
+      code.hashCode ^
+      message.hashCode ^
+      fingerprint.hashCode ^
+      inputUncertain.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -598,7 +609,8 @@ class Failure implements FrbException {
           runtimeType == other.runtimeType &&
           code == other.code &&
           message == other.message &&
-          fingerprint == other.fingerprint;
+          fingerprint == other.fingerprint &&
+          inputUncertain == other.inputUncertain;
 }
 
 /// Why a request failed, for the app to decide what to do about it. The
@@ -611,7 +623,13 @@ enum FailureCode {
   timeout,
   closed,
   staleScene,
+
+  /// The computer said no, for the reason the message gives.
   refused,
+
+  /// The open session is gone and the link to its computer is not, so
+  /// the app returns to that computer's sessions on the same link.
+  sessionEnded,
   authentication,
   credential,
   connection,
@@ -620,9 +638,16 @@ enum FailureCode {
   invalidText,
   invalidSize,
 
-  /// Input may or may not have reached the session.
+  /// The computer answered that it could not confirm input.
   inputUncertain,
   image,
+
+  /// The host removed, disabled or denied this device's access. Only the
+  /// user may initiate another connection.
+  accessDenied,
+
+  /// The current attachment can be read again, but input is no longer ready.
+  notReady,
 }
 
 /// The modifier keys held with a key.

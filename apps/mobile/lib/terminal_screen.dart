@@ -240,6 +240,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
     if (!online) {
       title = _link.busy || _link.retrying ? 'Reconnecting' : 'Disconnected';
       detail = 'The screen above is the last one received.';
+    } else if (_link.waitingForFrame) {
+      title = 'Waiting for a screen';
+      detail = 'Typing is off until the screen updates.';
     } else if (pending) {
       title = 'Waiting for approval';
       detail = 'Approve the request on the computer.';
@@ -483,7 +486,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
                         ),
                 ),
                 // A stale screen is never passed off as a live one.
-                if (!_link.online && _link.frame != null)
+                if ((!_link.online || _link.waitingForFrame) &&
+                    _link.frame != null)
                   const IgnorePointer(
                     child: ColoredBox(color: Color(0x990c0d0f)),
                   ),

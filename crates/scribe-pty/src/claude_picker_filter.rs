@@ -110,6 +110,17 @@ impl ClaudePickerTruncationFilter {
         diverged
     }
 
+    /// Whether bytes are being withheld in a partial match.
+    ///
+    /// The signature is five complete sequences long, so this can be true
+    /// while the stream itself is between sequences: after the `❯`, after
+    /// either control sequence, and after the `…`. Those bytes are in neither
+    /// the terminal nor the kernel, only here.
+    #[must_use]
+    pub const fn is_holding(&self) -> bool {
+        self.state > 0
+    }
+
     /// Flush any bytes withheld in a partial match. Call at end-of-stream.
     pub fn flush(&mut self) -> Option<Vec<u8>> {
         if self.state == 0 {

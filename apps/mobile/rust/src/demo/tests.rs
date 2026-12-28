@@ -138,7 +138,7 @@ async fn a_phone_takes_control_types_fits_the_session_and_gives_it_back() {
     assert!(text(&watched).contains("demo computer"));
     assert!(phone.control().can_claim && !phone.control().can_type());
     assert!(phone.claim().await.unwrap().yours());
-    phone.input(line("echo it works")).await.unwrap();
+    phone.input(line("echo it works"), &mut false).await.unwrap();
     let typed = phone.frame(0, true).await.unwrap();
     assert!(text(&typed).contains("% echo it works\nit works\n"));
     assert!(typed.cursor.visible);
@@ -164,7 +164,7 @@ async fn a_phone_that_leaves_gives_back_what_it_held_and_finds_its_work_on_retur
     phone.frame(0, true).await.unwrap();
     phone.claim().await.unwrap();
     phone.resize(30, 12).await.unwrap();
-    phone.input(line("echo still here")).await.unwrap();
+    phone.input(line("echo still here"), &mut false).await.unwrap();
     drop(phone);
     // The computer notices the closed pipe on its own task.
     while locked(&computer).sessions[0].holder.is_some() {

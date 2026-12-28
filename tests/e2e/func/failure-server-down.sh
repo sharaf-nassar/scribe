@@ -35,11 +35,11 @@ scribe-test wait-output "$RECOVERED" "recovered-after-server-down"
 echo "PHASE 3 PASS: client recovered and created a working session"
 
 # --- Phase 4: Adoption failure — attaching a nonexistent session errors ---
-# Restart the client so no prior SessionCreated is cached, then attempt to
-# adopt a session id that was never created. The server denies the adoption,
-# so the attach returns non-zero (error) without crashing the client.
-scribe-test daemon stop
-scribe-test daemon start
+# Attempt to adopt a session id that was never created, from the same client
+# that just created `$RECOVERED`. The server answers with no SessionCreated for
+# it, so the attach returns non-zero (error) without crashing the client. The
+# client is deliberately not restarted first: an attach is confirmed only by
+# its own session's SessionCreated, never by one the client heard earlier.
 BOGUS="00000000-0000-4000-8000-000000000000"
 if scribe-test session attach "$BOGUS" 2>/dev/null; then
     echo "PHASE 4 FAIL: adopting a nonexistent session unexpectedly succeeded"

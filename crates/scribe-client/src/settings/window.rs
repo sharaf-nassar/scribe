@@ -30,8 +30,10 @@
 //! and `Remote` renders the feature-014 LAN
 //! trust surface (`GetLanEnv`, `ListTrustedNetworks`, `ListTrustedDevices`) with
 //! `AddCurrentNetworkTrusted` / `RemoveTrustedNetwork` / `RevokeTrustedDevice`
-//! mutations, plus the feature-013 tailnet summary (`GetRemoteEnv`). Every one
-//! of those calls is reached from [`SettingsWindow::run_action`].
+//! mutations, plus the feature-013 tailnet summary (`GetRemoteEnv`). Each of
+//! those calls is a blocking socket exchange, so none runs on the GPUI thread:
+//! [`SettingsWindow::run_server_action`] hands it to a worker and applies the
+//! result when it comes back, one action of a kind at a time.
 //!
 //! THESIS: Settings reads like impeccably typeset technical documentation —
 //! the man-page tradition of the audience's own world — refusing the boxed
@@ -64,9 +66,7 @@ use gpui::{
     canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 use scribe_common::config::{ScribeConfig, SmartSelectionActionKind, load_config};
-use scribe_common::protocol::{
-    PreflightError, TrustedDeviceInfo, TrustedNetworkInfo, UpdateCheckResultState,
-};
+use scribe_common::protocol::{PreflightError, UpdateCheckResultState};
 use scribe_common::settings_window::{SettingsWindowAnchor, centered_settings_position};
 use scribe_common::theme::{Theme, all_preset_names, resolve_preset};
 use serde_json::{Value, json};
@@ -91,7 +91,7 @@ use crate::settings::release_notes::{
     ReleaseNoteBlockKind, ReleasePanelItem, ReleasePanelState, adjacent_release_index,
     release_date, release_title,
 };
-use crate::settings::server_action::{self, EnvPreflightOutcome, LanEnvOutcome, RemoteEnvOutcome};
+use crate::settings::server_action::{self, EnvPreflightOutcome};
 use crate::settings::smart_selection_editor::{
     ACTION_KIND_OPTIONS, ACTIVATION_OPTIONS, PARAMETER_MODE_OPTIONS, PRECISION_OPTIONS,
     PREVIEW_CURSOR_KEY, PREVIEW_KEY, SmartActionTarget, action_kind_key, action_kind_label,
@@ -99,25 +99,49 @@ use crate::settings::smart_selection_editor::{
     apply_action as apply_smart_action, apply_control_value as apply_smart_control_value,
     control_value as smart_control_value, inline_placeholder as smart_inline_placeholder,
     is_smart_control_key, matches_query as smart_selection_matches_query, precision_label,
-    preview_match, rule_enabled_key, rule_name_key, rule_precision_key, rule_regex_key,
-    rule_validation_error, selected_rule_index,
+    preview_match, rule_enabled_key, rule_index_for_control, rule_name_key, rule_precision_key,
+    rule_regex_key, rule_validation_error, selected_rule_index,
     validate_inline_value as validate_smart_inline_value,
 };
 use crate::settings::values::{current_value, keybinding_combos};
 use crate::tab_bar::srgba;
 
-/// One-shot server-action timeout. Short so a click never hangs if the server is down.
-const SERVER_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
+mod choice_menu;
+mod input_field;
+mod server_actions;
+
+use choice_menu::ChoiceMenu;
+use input_field::InputField;
+use server_actions::{
+    ActionsInFlight, CHECK_FOR_UPDATES_ACTION, KEYSTORE_PENDING, SERVER_ACTION_TIMEOUT,
+    ServerAction, ServerActionKind, TrustMutation, TrustState, UPDATE_CHECK_TIMEOUT, busy_line,
+    completion_owns_status, fetch_trust, mutate_trust,
+};
 
 /// Fixed viewport for the nested release document; the page itself remains scrollable.
 const RELEASE_NOTES_HEIGHT: Pixels = px(360.0);
 const RELEASE_SCROLLBAR_INSET: f32 = 8.0;
 const RELEASE_SCROLLBAR_MIN_HEIGHT: f32 = 32.0;
 
-/// How long [`SettingsWindow::after_paint`] yields before starting a blocking
-/// server action — two frames at 60 Hz, enough for the pending status line to
-/// be drawn and presented.
+/// How long [`SettingsWindow::after_paint`] yields before running its closure:
+/// two frames at 60 Hz, enough for the frame the caller just asked for to be
+/// drawn and presented.
 const PENDING_PAINT_DELAY: Duration = Duration::from_millis(34);
+
+/// The status line a window opens with when `config.toml` exists but cannot be
+/// read or parsed.
+const UNREADABLE_CONFIG_STATUS: &str = "config.toml could not be read, so safe settings are in \
+     use and shown here. Edits cannot be saved until the file is fixed.";
+
+/// The status line once a window that was showing the fallback has read the
+/// user's file.
+const FALLBACK_ENDED_STATUS: &str = "config.toml loads again. This page now shows your settings.";
+
+/// The status line when an edit arrives while the window still shows the
+/// fallback and the file turns out to load: the edit was made against values
+/// that were never the user's, so it is not written.
+const EDIT_AGAINST_FALLBACK_STATUS: &str = "config.toml loads again, and this page now shows \
+     your settings. That edit was made against the safe settings and was not saved: make it again.";
 
 /// Idle window that folds repeated closed theme-preset steps into one write.
 const THEME_PRESET_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -169,30 +193,6 @@ const SECTION_TRAIL: f32 = 4.0;
 /// user is configuring.
 const UI_FONT: &str = "IBM Plex Sans";
 const DATA_FONT: &str = "JetBrains Mono";
-
-/// The feature-014 LAN trust state the Remote page renders, refreshed from the
-/// local server by [`SettingsWindow::refresh_trust`].
-///
-/// `loaded` distinguishes "never queried" from "queried and genuinely empty" so
-/// the page can say which; every field otherwise carries the fail-closed default
-/// the transport helpers produce when the server is unreachable.
-#[derive(Default)]
-struct TrustState {
-    /// Whether a refresh has completed at least once in this window.
-    loaded: bool,
-    /// This machine's own LAN identity plus whether the current network is
-    /// addable, from `GetLanEnv`.
-    lan: LanEnvOutcome,
-    /// Whether Tailscale was
-    /// detected at all, from `GetRemoteEnv` (feature 013, UX-003 / FR-015).
-    remote: RemoteEnvOutcome,
-    /// Trusted networks from `ListTrustedNetworks`.
-    networks: Vec<TrustedNetworkInfo>,
-    /// Whether the network this machine is on right now is trusted (UX-004).
-    current_trusted: bool,
-    /// Approved LAN devices from `ListTrustedDevices`.
-    devices: Vec<TrustedDeviceInfo>,
-}
 
 /// One mutable trusted-network / approved-device row, bundled so the renderer
 /// keeps a small signature.
@@ -340,11 +340,6 @@ pub struct SettingsWindow {
     config: ScribeConfig,
     theme: Theme,
     theme_presets: Vec<PresetEntry>,
-    /// The theme under the pointer in the preset menu. While it is set the
-    /// palette grid and the terminal preview render *it* rather than the saved
-    /// theme, so a preset is judged before it is committed. Cleared when the
-    /// pointer leaves the row or the menu closes; it never touches config.
-    preview_theme: Option<Theme>,
     /// Where this window was computed to open, re-asserted once from the first
     /// frame. A window manager may ignore a move issued before the window is
     /// mapped, so the anchor is applied again once it exists.
@@ -367,30 +362,38 @@ pub struct SettingsWindow {
     smart_rule_scroll: ScrollHandle,
     /// LAN trust state rendered by the Remote page.
     trust: TrustState,
+    /// The server round trips running on a worker right now, by kind. A click
+    /// that would start a second one of a kind is refused until the first has
+    /// delivered its result.
+    actions: ActionsInFlight,
+    /// The env-persistence toggle's key, when it was flipped on while a
+    /// keystore probe was already running. That probe's answer decides it.
+    env_enable_waiting: Option<String>,
     focus_handle: FocusHandle,
     search_handle: FocusHandle,
     search_query: String,
-    choice_filter_handle: FocusHandle,
-    choice_filter: String,
-    choice_filter_marked_range: Option<Range<usize>>,
-    workspace_root_handle: FocusHandle,
-    workspace_root_input: String,
-    workspace_root_marked_range: Option<Range<usize>>,
-    workspace_root_error: Option<String>,
+    /// The one choice dropdown that can be open, with its filter, highlight,
+    /// scroll position and hovered preview.
+    choice_menu: ChoiceMenu,
+    /// The Workspaces page's path field.
+    workspace_root: InputField,
     /// The one inline text editor, shared by text, color, and numeric controls:
     /// at most one row is in edit at a time, so the field, its opening value
     /// (the Escape target), and its rejection ink are single-slot state.
-    edit_handle: FocusHandle,
+    edit: InputField,
     /// Numeric exact-entry commits when its native input loses focus.
     _edit_blur: Subscription,
-    edit_input: String,
+    /// Re-reads the config when the window comes back to the front.
+    _activation: Subscription,
+    /// Whether `config` is what the user's file says. While it is the
+    /// fallback, nothing built from `config` may be written: see
+    /// [`Self::refuse_edit_against_fallback`].
+    config_copy: ConfigCopy,
     edit_original: String,
     /// The control the open edit belongs to. The whole control rather than its
     /// key, because the commit path needs its kind: a color canonicalizes
     /// before it is written, general free text does not.
     edit_control: Option<Control>,
-    edit_marked_range: Option<Range<usize>>,
-    edit_error: Option<String>,
     /// The keybinding action whose row is listening for a keystroke, and the
     /// reason the last capture was refused. Single-slot for the same reason the
     /// inline editor is: one row records at a time.
@@ -400,7 +403,10 @@ pub struct SettingsWindow {
     input_selection: NativeInputSelection,
     /// Keyboard traversal is deliberately window-local: Settings claims only
     /// keys while its own window is focused, never terminal-window shortcuts.
-    focus_index: usize,
+    ///
+    /// The target itself rather than its place in the list, which shifts under
+    /// it whenever rows come and go. `None` rests on the first entry.
+    focused: Option<SettingsFocusTarget>,
     keyboard_navigation: bool,
     /// Resize edge the pointer currently sits over, tracked only so a change of
     /// edge forces the repaint that lets the cursor overlay swap glyphs.
@@ -414,22 +420,12 @@ pub struct SettingsWindow {
     /// frames so the scroller can report how far its content overflows and so a
     /// page switch can rewind it to the top.
     scroll_handle: ScrollHandle,
-    /// Config key of the choice control whose dropdown is currently open, or
-    /// `None` when no menu is showing. At most one menu is open at a time.
-    open_choice: Option<String>,
-    /// Token of the open menu row moved by Up/Down. This stays separate from
-    /// the applied value so keyboard browsing never previews or commits early.
-    choice_highlight: Option<String>,
     /// Closed `theme.preset` cycling paints this value before it reaches disk.
     pending_theme_preset: Option<String>,
     /// Bumped by every step, flush, or discard so a stale timer cannot apply.
     theme_preset_generation: u64,
     /// Dropping a superseded task cancels its timer, matching the find overlay.
     theme_preset_task: Option<gpui::Task<()>>,
-    /// Scroll position of that dropdown. Shared because only one is ever open,
-    /// and rewound on open so the live value is on screen even in the ~190-entry
-    /// theme preset list.
-    choice_scroll: ScrollHandle,
     /// Config key of the color selector whose anchored palette is open.
     open_color: Option<String>,
     /// Hue shown by the custom saturation/brightness palette.
@@ -442,6 +438,16 @@ pub struct SettingsWindow {
     /// A change is what pulses the thumb — the scroller applies the wheel
     /// itself, so there is no scroll event to hang the pulse off.
     content_scrolled: usize,
+}
+
+/// Where the window's copy of the config came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfigCopy {
+    /// Read from the user's `config.toml` (or the defaults, with no file).
+    File,
+    /// [`crate::config::fail_closed_config`], because the file did not load
+    /// when this window last read it.
+    Fallback,
 }
 
 struct PresetEntry {
@@ -659,7 +665,12 @@ fn focus_targets_match(a: &SettingsFocusTarget, b: &SettingsFocusTarget) -> bool
             SettingsFocusTarget::PromptBarColorReset(b),
         )
         | (SettingsFocusTarget::Action(a), SettingsFocusTarget::Action(b))
-        | (SettingsFocusTarget::ReleaseSource(a), SettingsFocusTarget::ReleaseSource(b)) => a == b,
+        | (SettingsFocusTarget::ReleaseSource(a), SettingsFocusTarget::ReleaseSource(b))
+        // A path is listed once, and other roots can move it to another row.
+        | (
+            SettingsFocusTarget::WorkspaceRootRemove { root: a, .. },
+            SettingsFocusTarget::WorkspaceRootRemove { root: b, .. },
+        ) => a == b,
         (SettingsFocusTarget::ReleaseNewer, SettingsFocusTarget::ReleaseNewer)
         | (SettingsFocusTarget::ReleaseOlder, SettingsFocusTarget::ReleaseOlder)
         | (SettingsFocusTarget::ReleaseRefresh, SettingsFocusTarget::ReleaseRefresh)
@@ -672,10 +683,6 @@ fn focus_targets_match(a: &SettingsFocusTarget, b: &SettingsFocusTarget) -> bool
             SettingsFocusTarget::ReleaseLink { index: b, target: b_target },
         ) => a == b && a_target == b_target,
         (SettingsFocusTarget::SmartAction(a), SettingsFocusTarget::SmartAction(b)) => a == b,
-        (
-            SettingsFocusTarget::WorkspaceRootRemove { index: a, root: a_root },
-            SettingsFocusTarget::WorkspaceRootRemove { index: b, root: b_root },
-        ) => a == b && a_root == b_root,
         _ => false,
     }
 }
@@ -857,6 +864,20 @@ fn stepper_number(value: f64) -> Value {
     }
 }
 
+/// Where one −/+ press takes a stepper from `current`.
+///
+/// Inside the range this is a plain clamped step. The value can also start
+/// outside it: a settings range is narrower than what a file may hold for the
+/// keys the runtime honours as given, and an unset prompt-bar size reads the
+/// terminal font size. From there a press still never moves against its own
+/// direction: `+` on a value already above the range leaves it where it is
+/// rather than pulling it down to the maximum, and `−` steps it down, where
+/// the write path then holds it to the range.
+fn stepped_value(current: f64, delta: f64, (min, max): (f64, f64)) -> f64 {
+    let next = current + delta;
+    if delta > 0.0 { next.min(max).max(current) } else { next.max(min).min(current) }
+}
+
 /// A keystroke that names only a modifier: a recording row waits through it
 /// rather than reading Ctrl-on-its-own as the shortcut.
 fn is_modifier_key(key: &str) -> bool {
@@ -983,9 +1004,17 @@ fn revert_inline_input(
 }
 
 impl SettingsWindow {
-    /// Build the view, loading the current config (or defaults on failure).
+    /// Build the view, loading the current config.
+    ///
+    /// A `config.toml` that is there but cannot be read does not show the
+    /// defaults as if they were the user's: the window shows the fail-closed
+    /// settings the client is actually running on, and says so in the status
+    /// line, since no edit can be saved until the file loads.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let config = load_config().unwrap_or_default();
+        let loaded = load_config();
+        let config_copy = if loaded.is_ok() { ConfigCopy::File } else { ConfigCopy::Fallback };
+        let status = loaded.is_err().then(|| UNREADABLE_CONFIG_STATUS.to_owned());
+        let config = loaded.unwrap_or_else(|_| crate::config::fail_closed_config());
         let theme = scribe_common::config::resolve_theme(&config);
         let theme_presets = build_theme_preset_cache();
         let colors = SettingsColors::resolve(&config);
@@ -997,15 +1026,23 @@ impl SettingsWindow {
         let edit_blur = cx.on_blur(&edit_handle, window, |this, _window, cx| {
             this.save_stepper_edit_on_blur(cx);
         });
+        // The window keeps its own copy of the config and used to refresh it
+        // only after its own commits. Coming back to the front is when the
+        // file is most likely to have changed under it (the user was in an
+        // editor), so that is when it reads the file again.
+        let activation = cx.observe_window_activation(window, |this, activated, cx| {
+            if activated.is_window_active() {
+                this.refresh_from_disk(activated, cx);
+            }
+        });
         let mut settings = Self {
             config,
             theme,
             theme_presets,
-            preview_theme: None,
             pending_position: None,
             colors,
             page: SettingsPage::Appearance,
-            status: None,
+            status,
             releases: ReleasePanelState::default(),
             release_index: 0,
             release_scroll: ScrollHandle::new(),
@@ -1014,38 +1051,31 @@ impl SettingsWindow {
             smart_sample_cursor: 10,
             smart_rule_scroll: ScrollHandle::new(),
             trust: TrustState::default(),
+            actions: ActionsInFlight::default(),
+            env_enable_waiting: None,
             focus_handle: cx.focus_handle(),
             search_handle: cx.focus_handle().tab_index(0),
             search_query: String::new(),
-            choice_filter_handle: cx.focus_handle(),
-            choice_filter: String::new(),
-            choice_filter_marked_range: None,
-            workspace_root_handle: cx.focus_handle().tab_index(0),
-            workspace_root_input: String::new(),
-            workspace_root_marked_range: None,
-            workspace_root_error: None,
-            edit_handle,
+            choice_menu: ChoiceMenu::new(cx.focus_handle()),
+            workspace_root: InputField::new(cx.focus_handle().tab_index(0)),
+            edit: InputField::new(edit_handle),
             _edit_blur: edit_blur,
-            edit_input: String::new(),
+            _activation: activation,
+            config_copy,
             edit_original: String::new(),
             edit_control: None,
-            edit_marked_range: None,
-            edit_error: None,
             capture_action: None,
             capture_error: None,
             active_input: None,
             input_selection: NativeInputSelection::Caret,
-            focus_index: 0,
+            focused: None,
             keyboard_navigation: false,
             resize_edge: None,
             should_move: false,
             scroll_handle: ScrollHandle::new(),
-            open_choice: None,
-            choice_highlight: None,
             pending_theme_preset: None,
             theme_preset_generation: 0,
             theme_preset_task: None,
-            choice_scroll: ScrollHandle::new(),
             open_color: None,
             color_hue: 0.0,
             content_scrollbar: ScrollbarState::new(),
@@ -1215,20 +1245,120 @@ impl SettingsWindow {
         self.scroll_handle.set_offset(point(self.scroll_handle.offset().x, offset));
     }
 
-    /// Reload the config from disk after an edit so the UI reflects the saved
-    /// state (including any clamping the apply path performed).
-    fn reload(&mut self) {
-        if let Ok(config) = load_config() {
-            self.colors = SettingsColors::resolve(&config);
-            self.theme = scribe_common::config::resolve_theme(&config);
-            self.config = config;
-            self.smart_rule_index = selected_rule_index(
-                self.smart_rule_index,
-                self.config.terminal.smart_selection.rules.len(),
-            )
-            .unwrap_or(0);
-            self.theme_presets = build_theme_preset_cache();
+    /// Adopt a fresh read of the file. An indexed editor or menu cannot stay open
+    /// over a different rule, even one with the same regex or action parameter.
+    /// An open field the user has not changed follows the file; a draft stays, and
+    /// Escape then returns to what the file says now.
+    fn adopt_config(&mut self, config: ScribeConfig, saved_smart_selection: Option<&Value>) {
+        let rule_changed = |key: &str| {
+            rule_index_for_control(key).is_some_and(|index| {
+                self.config.terminal.smart_selection.rules.get(index)
+                    != config.terminal.smart_selection.rules.get(index)
+            })
+        };
+        let stale_edit = self.edit_key().is_some_and(rule_changed);
+        let stale_menu = self.choice_menu.open_key().is_some_and(rule_changed);
+        // A local save can intentionally change the open rule: disabling it, for
+        // example, keeps its invalid regex in the editor so it can be repaired.
+        if (stale_edit || stale_menu)
+            && !saved_smart_selection
+                .is_some_and(|saved| *saved == json!(config.terminal.smart_selection))
+        {
+            if stale_edit {
+                self.clear_inline_edit();
+            }
+            if stale_menu {
+                self.clear_choice_menu_state();
+            }
+            self.focused = None;
+            self.status = Some(
+                "Smart Selection rule changed on disk. Reopen the rule to edit it; your pending \
+                 edit was not saved."
+                    .to_owned(),
+            );
         }
+        self.colors = SettingsColors::resolve(&config);
+        self.theme = scribe_common::config::resolve_theme(&config);
+        self.config = config;
+        self.smart_rule_index = selected_rule_index(
+            self.smart_rule_index,
+            self.config.terminal.smart_selection.rules.len(),
+        )
+        .unwrap_or(0);
+        self.theme_presets = build_theme_preset_cache();
+        self.config_copy = ConfigCopy::File;
+        if let Some(control) = self.edit_control.clone() {
+            let stored = self.inline_edit_value(&control);
+            if self.edit.text() == self.edit_original {
+                self.edit.replace(&stored);
+            }
+            self.edit_original = stored;
+        }
+    }
+
+    /// Whether the window's copy is the fail-closed settings and not the
+    /// user's file.
+    fn showing_fallback(&self) -> bool {
+        self.config_copy == ConfigCopy::Fallback
+    }
+
+    /// Read the file again because the window came back to the front. A file
+    /// that still does not load leaves the copy, and the fallback, as it is.
+    fn refresh_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(config) = load_config() {
+            if self.showing_fallback() {
+                self.status = Some(FALLBACK_ENDED_STATUS.to_owned());
+            }
+            let edit_was_focused = self.edit.is_focused(window);
+            let on_root_remove = |settings: &Self| {
+                matches!(
+                    settings.focused_target(),
+                    Some(SettingsFocusTarget::WorkspaceRootRemove { .. })
+                )
+            };
+            let remove_was_focused = on_root_remove(self);
+            self.adopt_config(config, None);
+            // Keys stop arriving if the focused element is no longer drawn.
+            if (edit_was_focused && self.edit_key().is_none())
+                || (remove_was_focused && !on_root_remove(self))
+            {
+                window.focus(&self.focus_handle, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Stop an edit that was made while the window shows the fallback.
+    ///
+    /// `config` is then the fail-closed settings, not the user's. Most edits
+    /// are harmless to compute from it, but Smart Selection is written as a
+    /// whole table built from the window's copy: an edit there would replace
+    /// the user's rules with the fallback's stripped defaults plus one change.
+    /// The file may also have been repaired since the window last looked, in
+    /// which case a write would now succeed. So while the flag is set no edit
+    /// is written at all. `loaded` is a fresh read of the file: if it loads,
+    /// the window adopts it and asks for the edit again, now against the real
+    /// values; if it does not, the edit is refused with the reason.
+    ///
+    /// Returns the status line to show, or `None` when the window is not
+    /// showing the fallback and the edit may proceed.
+    fn refuse_edit_against_fallback(
+        &mut self,
+        loaded: impl FnOnce() -> Result<ScribeConfig, scribe_common::error::ScribeError>,
+    ) -> Option<String> {
+        if !self.showing_fallback() {
+            return None;
+        }
+        Some(match loaded() {
+            Ok(config) => {
+                self.adopt_config(config, None);
+                EDIT_AGAINST_FALLBACK_STATUS.to_owned()
+            }
+            Err(error) => format!(
+                "Not saved: config.toml still cannot be read ({}).",
+                crate::config::failure_summary(&error)
+            ),
+        })
     }
 
     fn control_value(&self, key: &str) -> Value {
@@ -1294,20 +1424,41 @@ impl SettingsWindow {
         }
         let mut smart_selection = self.config.terminal.smart_selection.clone();
         let before = smart_selection.clone();
-        self.smart_rule_index =
-            apply_smart_action(&mut smart_selection, self.smart_rule_index, action);
+        let selected = apply_smart_action(&mut smart_selection, self.smart_rule_index, action);
         if smart_selection == before {
             cx.notify();
             return;
         }
         match serde_json::to_value(smart_selection) {
             Ok(value) => {
-                self.commit("terminal.smart_selection", value, cx);
+                if self.commit("terminal.smart_selection", value, cx) {
+                    self.smart_rule_index = selected;
+                    self.follow_moved_action(action);
+                }
             }
             Err(error) => {
                 self.status = Some(format!("Smart Selection was not saved — {error}"));
                 cx.notify();
             }
+        }
+    }
+
+    /// Focus follows a moved action as it follows a moved rule, so Enter again
+    /// moves the same action on instead of moving its neighbour back.
+    fn follow_moved_action(&mut self, action: SmartActionTarget) {
+        let moved = match action {
+            SmartActionTarget::MoveActionUp(index) => {
+                SmartActionTarget::MoveActionUp(index.saturating_sub(1))
+            }
+            SmartActionTarget::MoveActionDown(index) => {
+                SmartActionTarget::MoveActionDown(index + 1)
+            }
+            _ => return,
+        };
+        if let Some(SettingsFocusTarget::SmartAction(focused)) = &mut self.focused
+            && *focused == action
+        {
+            *focused = moved;
         }
     }
 
@@ -1366,6 +1517,11 @@ impl SettingsWindow {
     /// line, which made a saved edit and a rejected one look identical; it now
     /// confirms in the same place a rejection reports.
     fn commit(&mut self, key: &str, value: Value, cx: &mut Context<Self>) -> bool {
+        if let Some(refusal) = self.refuse_edit_against_fallback(load_config) {
+            self.status = Some(refusal);
+            cx.notify();
+            return false;
+        }
         // A false-to-true `pi_integration` edit retries the same best-effort
         // extension setup the packaged startup repair uses (spec 025); a
         // setup failure (e.g. an unmarked collision at the install target)
@@ -1375,11 +1531,14 @@ impl SettingsWindow {
         let mut obj = serde_json::Map::new();
         obj.insert("key".to_owned(), Value::String(key.to_owned()));
         obj.insert("value".to_owned(), value);
-        let payload = Value::Object(obj).to_string();
-        let applied = match crate::settings::apply::apply_settings_change(&payload) {
+        let change = Value::Object(obj);
+        let applied = match crate::settings::apply::apply_settings_change(&change.to_string()) {
             Ok(()) => {
-                self.reload();
                 self.status = Some(self.commit_status(key));
+                if let Ok(config) = load_config() {
+                    let saved = change.get("value").filter(|_| key == "terminal.smart_selection");
+                    self.adopt_config(config, saved);
+                }
                 if enabling_pi_integration {
                     self.status = Some(pi_integration_enable_status(
                         crate::hook_setup::repair_pi_extension_if_enabled(),
@@ -1396,22 +1555,38 @@ impl SettingsWindow {
         applied
     }
 
-    fn select_page(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_theme_preset(cx);
-        if page != self.page {
-            if (self.edit_key().is_some_and(is_smart_control_key) || self.is_active_stepper_edit())
-                && !self.save_inline_edit(cx)
-            {
-                return;
-            }
-            let edit_was_focused = self.edit_handle.is_focused(window);
-            let edit_was_active = self.clear_inline_edit();
-            if (edit_was_focused || edit_was_active) && !self.search_handle.is_focused(window) {
-                window.focus(&self.focus_handle, cx);
-            }
+    /// Save an open Smart Selection or exact-entry edit before its row leaves
+    /// the screen. Returns `false` when the text is still invalid, with the
+    /// rejection left on the row.
+    fn save_edit_before_leaving(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.edit_key().is_some_and(is_smart_control_key) || self.is_active_stepper_edit() {
+            return self.save_inline_edit(cx);
         }
+        true
+    }
+
+    /// Put `page` on screen with nothing of the previous page's transient UI
+    /// left over it. Keyboard focus rests on the page's own entry, so Enter can
+    /// never act on a control the user has not reached.
+    ///
+    /// This is the one list of what a page change clears, shared by every way
+    /// a page can change: a click or key in the contents list
+    /// ([`Self::select_page`]) and a search that no longer matches the page it
+    /// was typed on ([`Self::align_page_to_search`]). The inline editor is the
+    /// caller's to close, because only a deliberate navigation can refuse to
+    /// leave an invalid edit behind. What a page loads when it is first shown
+    /// also stays with the caller: a search keystroke must not start the
+    /// Remote page's trust refresh.
+    fn show_page(&mut self, page: SettingsPage) {
         self.page = page;
-        self.status = None;
+        self.focused = Some(SettingsFocusTarget::Page(page));
+        // The status line is cleared with the page, unless it is the pending
+        // line of a server action still running: that result is on its way,
+        // and clearing the line that announces it would make it appear out of
+        // nowhere on whichever page is showing when it lands.
+        if !self.status.as_deref().is_some_and(|line| self.actions.is_waiting_line(line)) {
+            self.status = None;
+        }
         // A dropdown belongs to one control on one page; leaving the page must
         // not leave its menu floating over the next one, and a row that was
         // listening for a shortcut is not on screen to say so any more.
@@ -1425,10 +1600,21 @@ impl SettingsWindow {
         self.scroll_handle.set_offset(Point::default());
         self.content_scrolled = 0;
         self.pulse_content_scrollbar();
-        if self.keyboard_navigation {
-            self.focus_index =
-                settings_nav_pages().iter().position(|candidate| *candidate == page).unwrap_or(0);
+    }
+
+    fn select_page(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_theme_preset(cx);
+        if page != self.page {
+            if !self.save_edit_before_leaving(cx) {
+                return;
+            }
+            let edit_was_focused = self.edit.is_focused(window);
+            let edit_was_active = self.clear_inline_edit();
+            if (edit_was_focused || edit_was_active) && !self.search_handle.is_focused(window) {
+                window.focus(&self.focus_handle, cx);
+            }
         }
+        self.show_page(page);
         // Opening the Remote page pulls the LAN trust surface in the same way the
         // old webview's `inject_lan_state` did on load, so the lists are populated
         // before the user reaches for Remove/Revoke. Only the first visit auto-
@@ -1566,18 +1752,9 @@ impl SettingsWindow {
             targets.push(SettingsFocusTarget::Action(COPY_ANDROID_LINK_ACTION.to_owned()));
         }
         if self.page == SettingsPage::Workspaces && self.workspace_roots_match_search() {
-            targets.extend(
-                self.config
-                    .workspaces
-                    .roots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, root)| self.workspace_root_matches_search(root))
-                    .map(|(index, root)| SettingsFocusTarget::WorkspaceRootRemove {
-                        index,
-                        root: root.clone(),
-                    }),
-            );
+            targets.extend(self.visible_workspace_roots().map(|(index, root)| {
+                SettingsFocusTarget::WorkspaceRootRemove { index, root: root.clone() }
+            }));
             if self.workspace_root_controls_match_search() {
                 targets.push(SettingsFocusTarget::WorkspaceRootInput);
                 targets.push(SettingsFocusTarget::WorkspaceRootBrowse);
@@ -1651,7 +1828,32 @@ impl SettingsWindow {
 
     fn focused_target(&self) -> Option<SettingsFocusTarget> {
         let targets = self.focus_targets();
-        targets.get(self.focus_index % targets.len().max(1)).cloned()
+        targets.get(self.focus_position(&targets)).cloned()
+    }
+
+    /// Where the focused target sits in `targets` now. One that has left the
+    /// page hands over to a control that is safe to activate, never to whatever
+    /// moved into its place.
+    fn focus_position(&self, targets: &[SettingsFocusTarget]) -> usize {
+        let Some(focused) = &self.focused else { return 0 };
+        let stand_in = match focused {
+            SettingsFocusTarget::WorkspaceRootRemove { .. } => {
+                SettingsFocusTarget::WorkspaceRootInput
+            }
+            SettingsFocusTarget::Action(_) => {
+                SettingsFocusTarget::Action(REFRESH_TRUST_ACTION.to_owned())
+            }
+            SettingsFocusTarget::SmartAction(_) => SettingsFocusTarget::SmartAction(
+                SmartActionTarget::SelectRule(self.smart_rule_index),
+            ),
+            _ => SettingsFocusTarget::Page(self.page),
+        };
+        [focused, &stand_in, &SettingsFocusTarget::Page(self.page)]
+            .into_iter()
+            .find_map(|wanted| {
+                targets.iter().position(|target| focus_targets_match(target, wanted))
+            })
+            .unwrap_or(0)
     }
 
     fn target_is_focused(&self, target: &SettingsFocusTarget) -> bool {
@@ -1662,22 +1864,18 @@ impl SettingsWindow {
     /// Pointer use hides keyboard-only focus styling and records the exact
     /// clicked target so the next Tab/arrow move resumes from a truthful place.
     fn begin_pointer_interaction(&mut self, target: &SettingsFocusTarget) {
-        self.focus_index = self
-            .focus_targets()
-            .iter()
-            .position(|candidate| focus_targets_match(candidate, target))
-            .unwrap_or(0);
+        self.focused = Some(target.clone());
         self.keyboard_navigation = false;
     }
 
     /// A pointer press outside a registered focus target must still clear any
-    /// stale keyboard seam. Registered click handlers replace this index with
-    /// their precise target before applying an action.
+    /// stale keyboard seam. Registered click handlers then record their precise
+    /// target before applying an action.
     fn clear_keyboard_navigation(&mut self, cx: &mut Context<Self>) {
         self.flush_theme_preset(cx);
         let had_visible_focus = self.keyboard_navigation;
         self.keyboard_navigation = false;
-        self.focus_index = 0;
+        self.focused = None;
         // A press anywhere ends a recording: the row that was listening is not
         // where the user is looking any more. The keybinding row's own click
         // handler runs on release, so it still starts its own recording.
@@ -1692,13 +1890,12 @@ impl SettingsWindow {
         if !self.save_stepper_edit_on_blur(cx) {
             return;
         }
-        let count = self.focus_targets().len();
+        let targets = self.focus_targets();
+        let count = targets.len();
         if count > 0 {
-            self.focus_index = if direction.is_negative() {
-                (self.focus_index + count - 1) % count
-            } else {
-                (self.focus_index + 1) % count
-            };
+            let step = if direction.is_negative() { count - 1 } else { 1 };
+            let next = (self.focus_position(&targets) + step) % count;
+            self.focused = targets.into_iter().nth(next);
             self.keyboard_navigation = true;
             self.sync_focus_handle(window, cx);
             cx.notify();
@@ -1710,7 +1907,7 @@ impl SettingsWindow {
             Some(SettingsFocusTarget::WorkspaceRootInput) => {
                 self.active_input = Some(NativeInputTarget::WorkspaceRoot);
                 self.input_selection = NativeInputSelection::Caret;
-                window.focus(&self.workspace_root_handle, cx);
+                window.focus(self.workspace_root.handle(), cx);
             }
             Some(SettingsFocusTarget::SmartAction(SmartActionTarget::SelectRule(index))) => {
                 let row = f32::from(u16::try_from(index).unwrap_or(u16::MAX)) * 52.0;
@@ -1723,7 +1920,7 @@ impl SettingsWindow {
                 if matches!(control.kind, ControlKind::Text) =>
             {
                 self.begin_inline_edit(&control);
-                window.focus(&self.edit_handle, cx);
+                window.focus(self.edit.handle(), cx);
             }
             _ => {
                 self.active_input = None;
@@ -1754,21 +1951,12 @@ impl SettingsWindow {
     /// Open the shared inline editor on a color, free-text, or numeric control,
     /// seeding it with the saved value that Escape later restores.
     fn begin_inline_edit(&mut self, control: &Control) {
-        let target = SettingsFocusTarget::Control(control.clone());
-        if let Some(index) = self
-            .focus_targets()
-            .iter()
-            .position(|candidate| focus_targets_match(candidate, &target))
-        {
-            self.focus_index = index;
-        }
+        self.focused = Some(SettingsFocusTarget::Control(control.clone()));
         if self.edit_key() != Some(control.key.as_str()) {
             let value = self.inline_edit_value(control);
-            self.edit_input.clone_from(&value);
+            self.edit.replace(&value);
             self.edit_original = value;
             self.edit_control = Some(control.clone());
-            self.edit_marked_range = None;
-            self.edit_error = None;
         }
         self.active_input = Some(NativeInputTarget::Inline);
         // Exact entry on a stepper replaces rather than appends: the field opens
@@ -1806,7 +1994,7 @@ impl SettingsWindow {
         if !self.switch_inline_edit(control, cx) {
             return;
         }
-        window.focus(&self.edit_handle, cx);
+        window.focus(self.edit.handle(), cx);
         cx.notify();
     }
 
@@ -1883,10 +2071,8 @@ impl SettingsWindow {
     fn clear_inline_edit(&mut self) -> bool {
         let was_active = release_inline_input(&mut self.active_input, &mut self.input_selection);
         self.edit_control = None;
-        self.edit_input.clear();
+        self.edit.clear();
         self.edit_original.clear();
-        self.edit_marked_range = None;
-        self.edit_error = None;
         was_active
     }
 
@@ -1897,8 +2083,9 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         let targets = self.focus_targets();
-        self.focus_index = workspace_root_focus_index(&targets, intended)
-            .unwrap_or_else(|| self.focus_index.min(targets.len().saturating_sub(1)));
+        if let Some(index) = workspace_root_focus_index(&targets, intended) {
+            self.focused = targets.into_iter().nth(index);
+        }
         self.sync_focus_handle(window, cx);
     }
 
@@ -1908,6 +2095,9 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Pinned, so a row that comes back does not retake focus from the
+        // stand-in the user just activated.
+        self.focused = Some(target.clone());
         match target {
             SettingsFocusTarget::Page(page) => self.select_page(page, window, cx),
             SettingsFocusTarget::PromptBarColorReset(key) => {
@@ -1924,7 +2114,7 @@ impl SettingsWindow {
                 }
                 ControlKind::Stepper { .. } | ControlKind::Text => {
                     self.begin_inline_edit(&control);
-                    window.focus(&self.edit_handle, cx);
+                    window.focus(self.edit.handle(), cx);
                     cx.notify();
                 }
                 ControlKind::Action => self.run_action(&control.key, window, cx),
@@ -1944,7 +2134,7 @@ impl SettingsWindow {
             SettingsFocusTarget::WorkspaceRootInput => {
                 self.active_input = Some(NativeInputTarget::WorkspaceRoot);
                 self.input_selection = NativeInputSelection::Caret;
-                window.focus(&self.workspace_root_handle, cx);
+                window.focus(self.workspace_root.handle(), cx);
                 cx.notify();
             }
             SettingsFocusTarget::WorkspaceRootBrowse => {
@@ -2036,27 +2226,35 @@ impl SettingsWindow {
         workspace_root_controls_match_query(&self.search_query.trim().to_lowercase())
     }
 
-    fn workspace_root_matches_search(&self, root: &str) -> bool {
-        workspace_root_matches_query(&self.search_query.trim().to_lowercase(), root)
+    fn visible_workspace_roots(&self) -> impl Iterator<Item = (usize, &String)> {
+        // An edited file can repeat a path. Remove acts on all copies, so it
+        // must have only one focus target and one accessibility id.
+        let query = self.search_query.trim().to_lowercase();
+        let mut seen = std::collections::HashSet::new();
+        self.config.workspaces.roots.iter().enumerate().filter(move |(_, root)| {
+            seen.insert(root.as_str()) && workspace_root_matches_query(&query, root)
+        })
     }
 
+    /// Move to the first page the search still matches, when the current one
+    /// no longer does.
+    ///
+    /// The query has already changed, so unlike a click in the contents list
+    /// this cannot refuse to leave: an open edit that is valid is saved, as it
+    /// is on every other way off its row, and one that is not is dropped with
+    /// the row. The page reset itself is [`Self::show_page`], the same one a
+    /// click runs. The Remote page's first-visit trust refresh is deliberately
+    /// not started from here; this runs on every search keystroke, and the
+    /// page says "use Refresh" until its own action or a direct visit loads it.
     fn align_page_to_search(&mut self, cx: &mut Context<Self>) {
         if !self.page_matches_search(self.page)
             && let Some(page) =
                 settings_nav_pages().into_iter().find(|page| self.page_matches_search(*page))
         {
+            self.flush_theme_preset(cx);
+            self.save_edit_before_leaving(cx);
             self.clear_inline_edit();
-            self.capture_action = None;
-            self.capture_error = None;
-            self.open_color = None;
-            self.clear_choice_menu_state();
-            self.page = page;
-            self.status = None;
-            // Jumping to a different page for a match must rewind the shared
-            // scroller too, or the match lands above the retained offset.
-            self.scroll_handle.set_offset(Point::default());
-            self.content_scrolled = 0;
-            self.pulse_content_scrollbar();
+            self.show_page(page);
             if page == SettingsPage::Updates {
                 self.ensure_releases_loaded(cx);
             }
@@ -2103,44 +2301,39 @@ impl SettingsWindow {
         cx.stop_propagation();
     }
 
-    fn active_input_text(&self) -> &str {
-        match self.active_input {
-            Some(NativeInputTarget::WorkspaceRoot) => &self.workspace_root_input,
-            Some(NativeInputTarget::Inline) => &self.edit_input,
-            Some(NativeInputTarget::ChoiceFilter) => &self.choice_filter,
-            None => "",
+    /// The input a native-input target names.
+    fn input(&self, target: NativeInputTarget) -> &InputField {
+        match target {
+            NativeInputTarget::WorkspaceRoot => &self.workspace_root,
+            NativeInputTarget::Inline => &self.edit,
+            NativeInputTarget::ChoiceFilter => self.choice_menu.filter(),
         }
+    }
+
+    fn input_mut(&mut self, target: NativeInputTarget) -> &mut InputField {
+        match target {
+            NativeInputTarget::WorkspaceRoot => &mut self.workspace_root,
+            NativeInputTarget::Inline => &mut self.edit,
+            NativeInputTarget::ChoiceFilter => self.choice_menu.filter_mut(),
+        }
+    }
+
+    fn active_input_text(&self) -> &str {
+        self.active_input.map_or("", |target| self.input(target).text())
     }
 
     fn active_input_marked_range(&self) -> Option<&Range<usize>> {
-        match self.active_input {
-            Some(NativeInputTarget::WorkspaceRoot) => self.workspace_root_marked_range.as_ref(),
-            Some(NativeInputTarget::Inline) => self.edit_marked_range.as_ref(),
-            Some(NativeInputTarget::ChoiceFilter) => self.choice_filter_marked_range.as_ref(),
-            None => None,
-        }
+        self.active_input.and_then(|target| self.input(target).marked_range())
     }
 
     fn active_input_state_mut(&mut self) -> Option<(&mut String, &mut Option<Range<usize>>)> {
-        match self.active_input {
-            Some(NativeInputTarget::WorkspaceRoot) => {
-                Some((&mut self.workspace_root_input, &mut self.workspace_root_marked_range))
-            }
-            Some(NativeInputTarget::Inline) => {
-                Some((&mut self.edit_input, &mut self.edit_marked_range))
-            }
-            Some(NativeInputTarget::ChoiceFilter) => {
-                Some((&mut self.choice_filter, &mut self.choice_filter_marked_range))
-            }
-            None => None,
-        }
+        let target = self.active_input?;
+        Some(self.input_mut(target).editing())
     }
 
     fn clear_active_input_error(&mut self) {
-        match self.active_input {
-            Some(NativeInputTarget::WorkspaceRoot) => self.workspace_root_error = None,
-            Some(NativeInputTarget::Inline) => self.edit_error = None,
-            Some(NativeInputTarget::ChoiceFilter) | None => {}
+        if let Some(target) = self.active_input {
+            self.input_mut(target).clear_error();
         }
     }
 
@@ -2181,7 +2374,7 @@ impl SettingsWindow {
 
     fn cancel_native_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_input == Some(NativeInputTarget::ChoiceFilter) {
-            let closed = self.choice_filter.is_empty();
+            let closed = self.choice_menu.filter().text().is_empty();
             self.dismiss_transient_state(cx);
             if closed {
                 window.focus(&self.focus_handle, cx);
@@ -2205,12 +2398,7 @@ impl SettingsWindow {
         // hands the row back to −/+ and Left/Right on the saved value. A text
         // row rests open and only reverts.
         let closes_exact_entry = self.is_active_stepper_edit();
-        revert_inline_input(
-            &mut self.edit_input,
-            &self.edit_original,
-            &mut self.edit_marked_range,
-            &mut self.edit_error,
-        );
+        self.edit.revert_to(&self.edit_original);
         self.input_selection = NativeInputSelection::Caret;
         if closes_color_picker || closes_exact_entry {
             self.open_color = None;
@@ -2371,6 +2559,8 @@ impl SettingsWindow {
         {
             self.flush_theme_preset(cx);
             window.focus(&self.search_handle, cx);
+            // The ring goes away, so what it marked must not stay armed.
+            self.focused = Some(SettingsFocusTarget::Page(self.page));
             self.keyboard_navigation = false;
             cx.notify();
             cx.stop_propagation();
@@ -2383,18 +2573,18 @@ impl SettingsWindow {
         // An open choice owns navigation before either its filter input or the
         // page traversal can see it. Printable filter text still propagates to
         // GPUI's native input path.
-        if self.open_choice.is_some() {
+        if self.choice_menu.is_open() {
             let handled = self.handle_open_choice_key(event, window, cx)
-                || (self.choice_filter_handle.is_focused(window)
+                || (self.choice_menu.filter().is_focused(window)
                     && self.handle_native_input_key(event, window, cx));
             if handled {
                 cx.stop_propagation();
             }
             return;
         }
-        if (self.workspace_root_handle.is_focused(window)
-            || self.edit_handle.is_focused(window)
-            || self.choice_filter_handle.is_focused(window))
+        if (self.workspace_root.is_focused(window)
+            || self.edit.is_focused(window)
+            || self.choice_menu.filter().is_focused(window))
             && self.handle_native_input_key(event, window, cx)
         {
             cx.stop_propagation();
@@ -2420,7 +2610,7 @@ impl SettingsWindow {
                 };
                 if let Some(control) = control {
                     self.begin_inline_edit(&control);
-                    window.focus(&self.edit_handle, cx);
+                    window.focus(self.edit.handle(), cx);
                     cx.notify();
                     true
                 } else {
@@ -2458,21 +2648,12 @@ impl SettingsWindow {
         if self.close_color_picker(cx) {
             return true;
         }
-        match dismiss_choice_or_search(
-            &mut self.choice_filter,
-            &mut self.open_choice,
-            &mut self.search_query,
-        ) {
-            Some(DismissedTransient::ChoiceFilter) => {
-                self.choice_filter_marked_range = None;
-                self.align_choice_highlight();
-            }
+        match self.choice_menu.dismiss(&mut self.search_query) {
+            Some(DismissedTransient::ChoiceFilter) => self.align_choice_highlight(),
+            // The menu has closed whole. What is left is the window's side of
+            // the close: the filter is no longer the active input.
             Some(DismissedTransient::ChoiceMenu) => {
-                self.choice_filter_marked_range = None;
-                if self.active_input == Some(NativeInputTarget::ChoiceFilter) {
-                    self.active_input = None;
-                    self.input_selection = NativeInputSelection::Caret;
-                }
+                self.clear_choice_menu_state();
             }
             Some(DismissedTransient::PageSearch) => self.align_page_to_search(cx),
             None => return false,
@@ -2531,13 +2712,19 @@ impl SettingsWindow {
         let Some(control) = self.edit_control.clone() else {
             return false;
         };
+        // Nothing was edited: writing the text back would pin an inherited
+        // value, or undo another writer's change made while the field was open.
+        if self.edit.text() == self.edit_original {
+            self.input_selection = NativeInputSelection::Caret;
+            return true;
+        }
         let key = control.key.clone();
         let value = match &control.kind {
             ControlKind::Stepper { min, max, decimals, .. } => {
-                match numeric_inline_value(&self.edit_input, *min, *max, *decimals) {
+                match numeric_inline_value(self.edit.text(), *min, *max, *decimals) {
                     Ok(value) => value,
                     Err(error) => {
-                        self.edit_error = Some(error);
+                        self.edit.set_error(error);
                         cx.notify();
                         return false;
                     }
@@ -2548,21 +2735,21 @@ impl SettingsWindow {
                     && let Err(error) = validate_smart_inline_value(
                         &self.config.terminal.smart_selection,
                         &key,
-                        &self.edit_input,
+                        self.edit.text(),
                     )
                 {
-                    self.edit_error = Some(error);
+                    self.edit.set_error(error);
                     cx.notify();
                     return false;
                 }
                 match inline_commit_value(
                     matches!(&control.kind, ControlKind::Color),
                     &key,
-                    &self.edit_input,
+                    self.edit.text(),
                 ) {
                     Ok(stored) => Value::String(stored),
                     Err(error) => {
-                        self.edit_error = Some(error);
+                        self.edit.set_error(error);
                         cx.notify();
                         return false;
                     }
@@ -2575,17 +2762,14 @@ impl SettingsWindow {
         };
         if self.commit_control_value(&key, value, cx) {
             let stored = self.inline_edit_value(&control);
-            self.edit_input.clone_from(&stored);
+            self.edit.replace(&stored);
             self.edit_original = stored;
-            self.edit_marked_range = None;
-            self.edit_error = None;
             self.input_selection = NativeInputSelection::Caret;
             true
         } else {
-            self.edit_error = Some(format!(
-                "{} was not saved — check the status below.",
-                self.commit_label(&key)
-            ));
+            let rejection =
+                format!("{} was not saved — check the status below.", self.commit_label(&key));
+            self.edit.set_error(rejection);
             cx.notify();
             false
         }
@@ -2621,22 +2805,20 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let value = Value::String(self.workspace_root_input.clone());
+        let value = Value::String(self.workspace_root.text().to_owned());
         let root = match workspace_root_from_value(&value) {
             Ok(root) => root,
             Err(error) => {
-                self.workspace_root_error = Some(error);
+                self.workspace_root.set_error(error);
                 cx.notify();
                 return;
             }
         };
         if self.commit("workspaces.add_root", Value::String(root), cx) {
-            self.workspace_root_input.clear();
-            self.workspace_root_marked_range = None;
-            self.workspace_root_error = None;
+            self.workspace_root.clear();
             self.restore_workspace_root_focus(intended_focus, window, cx);
         } else {
-            self.workspace_root_error = Some(
+            self.workspace_root.set_error(
                 "Workspace root was not saved — check the status below and try again.".to_owned(),
             );
         }
@@ -2678,9 +2860,7 @@ impl SettingsWindow {
             settings
                 .update_in(async_cx, |settings, prompt_window, prompt_cx| match selection {
                     Ok(path) => {
-                        settings.workspace_root_input = path;
-                        settings.workspace_root_marked_range = None;
-                        settings.workspace_root_error = None;
+                        settings.workspace_root.replace(&path);
                         settings.add_workspace_root(
                             &SettingsFocusTarget::WorkspaceRootBrowse,
                             prompt_window,
@@ -2688,7 +2868,7 @@ impl SettingsWindow {
                         );
                     }
                     Err(error) => {
-                        settings.workspace_root_error = Some(error);
+                        settings.workspace_root.set_error(error);
                         prompt_cx.notify();
                     }
                 })
@@ -2711,15 +2891,14 @@ impl SettingsWindow {
         }
     }
 
-    /// Run `work` after the pending status line the caller just set has been
-    /// drawn and presented.
+    /// Run `work` once the frame the caller just asked for has been drawn and
+    /// presented.
     ///
-    /// Every server action here is a blocking round trip on the UI thread, so
-    /// running it inline paints the pending state and the result in the same
-    /// frame: the user sees a freeze and then a result, never a working-on-it
-    /// state. `Window::on_next_frame` is not enough — its callbacks run at the
-    /// top of the frame, ahead of the draw — so this yields to the event loop
-    /// for long enough that the pending frame reaches the screen first.
+    /// `Window::on_next_frame` is not enough for that: its callbacks run at the
+    /// top of the frame, ahead of the draw. This yields to the event loop for
+    /// long enough that the frame reaches the screen first. Nothing that blocks
+    /// belongs in `work`; server round trips go through
+    /// [`Self::spawn_server_work`].
     fn after_paint(
         cx: &mut Context<Self>,
         work: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
@@ -2729,6 +2908,75 @@ impl SettingsWindow {
             settings.update(app, work).ok();
         })
         .detach();
+    }
+
+    /// Run a blocking server round trip on its own thread and hand the result
+    /// back to the window.
+    ///
+    /// The transport in [`server_action`] is synchronous `std` socket I/O, and
+    /// the GPUI thread paints every window of this process, so `work` never
+    /// runs there. It takes no window state; `done` runs on the GPUI thread
+    /// with what `work` returned, or `None` if the worker died first or the OS
+    /// refused to start one. A window closed in the meantime simply drops the
+    /// result.
+    fn spawn_server_work<T: Send + 'static>(
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut Self, Option<T>, &mut Context<Self>) + 'static,
+    ) {
+        let receive = server_actions::run_on_worker(work, server_actions::spawn_worker_thread);
+        cx.spawn(async move |settings, app| {
+            let result = receive.await.ok();
+            settings.update(app, |this, ctx| done(this, result, ctx)).ok();
+        })
+        .detach();
+    }
+
+    /// Start a server-backed action on a worker, unless one of its kind is
+    /// still in flight.
+    ///
+    /// The pending line is painted at once. A refused start says which action
+    /// it is waiting behind, so a second click is answered instead of doing
+    /// nothing visible. `done` runs on the GPUI thread after the kind has been
+    /// released, so it may start a follow-up action, and returns the line that
+    /// reports the result.
+    ///
+    /// That line is written only if the status line is still this action's
+    /// own: its pending line, a refused click's "try again", or nothing. The
+    /// window has one status line and several things can finish in any order.
+    /// If something newer has spoken since (another action's result, an edit
+    /// that was or was not saved), that stays, and this result is dropped
+    /// rather than replacing a message the user has not read with an older
+    /// one.
+    fn run_server_action<T: Send + 'static>(
+        &mut self,
+        action: ServerAction,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) -> Option<String> + 'static,
+    ) {
+        if let Err(running) = self.actions.begin(&action) {
+            self.status = Some(busy_line(&running));
+            cx.notify();
+            return;
+        }
+        let ServerAction { kind, pending } = action;
+        self.status = Some(pending.clone());
+        cx.notify();
+        Self::spawn_server_work(cx, work, move |this, result, ctx| {
+            this.actions.finish(kind);
+            // Decided before `done` runs: `done` may commit an edit, and a
+            // commit reports on the status line itself.
+            let owns_status = completion_owns_status(this.status.as_deref(), &pending);
+            let report = result.map_or_else(
+                || Some("The request to Scribe did not complete. Try again.".to_owned()),
+                |outcome| done(this, outcome, ctx),
+            );
+            if owns_status && let Some(line) = report {
+                this.status = Some(line);
+            }
+            ctx.notify();
+        });
     }
 
     fn ensure_releases_loaded(&mut self, cx: &mut Context<Self>) {
@@ -2743,29 +2991,42 @@ impl SettingsWindow {
         if matches!(self.releases, ReleasePanelState::Loading) {
             return;
         }
-        self.releases = ReleasePanelState::Loading;
+        let shown = self.begin_release_load();
         cx.notify();
-        let (send, receive) = tokio::sync::oneshot::channel();
-        drop(std::thread::spawn(move || {
-            let state = server_action::request_release_list(SERVER_ACTION_TIMEOUT);
-            drop(send.send(ReleasePanelState::from_wire(state)));
-        }));
-        cx.spawn(async move |settings, app| {
-            let state = receive.await.unwrap_or_else(|_| {
-                ReleasePanelState::Failed(
-                    "release worker stopped before returning a result".to_owned(),
-                )
-            });
-            settings.update(app, |settings, ctx| settings.finish_release_load(state, ctx)).ok();
-        })
-        .detach();
+        Self::spawn_server_work(
+            cx,
+            || {
+                ReleasePanelState::from_wire(server_action::request_release_list(
+                    SERVER_ACTION_TIMEOUT,
+                ))
+            },
+            move |settings, state, ctx| {
+                let state = state.unwrap_or_else(|| {
+                    ReleasePanelState::Failed(
+                        "release worker stopped before returning a result".to_owned(),
+                    )
+                });
+                settings.finish_release_load(state, shown, ctx);
+            },
+        );
     }
 
-    fn finish_release_load(&mut self, state: ReleasePanelState, cx: &mut Context<Self>) {
-        let selected_version =
+    /// Clear the list for a load, returning the version it was showing.
+    fn begin_release_load(&mut self) -> Option<String> {
+        let shown =
             self.releases.selected(self.release_index).map(|item| item.release.version.clone());
+        self.releases = ReleasePanelState::Loading;
+        shown
+    }
+
+    fn finish_release_load(
+        &mut self,
+        state: ReleasePanelState,
+        shown: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.releases = state;
-        self.release_index = selected_version
+        self.release_index = shown
             .and_then(|version| match &self.releases {
                 ReleasePanelState::Ready { releases, .. } => {
                     releases.iter().position(|item| item.release.version == version)
@@ -2794,38 +3055,73 @@ impl SettingsWindow {
     /// The gated ON transition of [`ENV_PERSISTENCE_KEY`]: probe the server's OS
     /// keystore first and commit only if it answers `ok`. A failing probe leaves
     /// the config untouched and reports the actionable reason.
+    ///
+    /// The probe runs on a worker. Flipping the toggle again while it is in
+    /// flight is refused by the in-flight guard rather than starting a second
+    /// probe whose answer would race the first.
     fn enable_env_persistence(&mut self, key: &str, cx: &mut Context<Self>) {
-        self.status = Some(KEYSTORE_PENDING.to_owned());
-        cx.notify();
+        if self.actions.is_running(ServerActionKind::Keystore) {
+            // A probe is already in flight, and its answer is the one this
+            // click needs. Rather than swallow the click, hand it to that
+            // probe: when it returns, it decides this toggle.
+            self.env_enable_waiting = Some(key.to_owned());
+            self.status = Some(KEYSTORE_PENDING.to_owned());
+            cx.notify();
+            return;
+        }
         let key = key.to_owned();
-        Self::after_paint(cx, move |this, ctx| {
-            let outcome = server_action::request_env_preflight(SERVER_ACTION_TIMEOUT);
-            this.finish_env_preflight(&key, outcome, ctx);
-        });
+        self.run_server_action(
+            ServerAction::keystore_probe(),
+            cx,
+            || server_action::request_env_preflight(SERVER_ACTION_TIMEOUT),
+            move |this, outcome, ctx| this.finish_keystore_probe(Some(key), &outcome, ctx),
+        );
+    }
+
+    /// Apply a keystore probe's answer, returning the line that reports it.
+    ///
+    /// `enabling` is the toggle's key when the gated toggle started the probe.
+    /// A toggle flipped on while some other probe was running waits in
+    /// `env_enable_waiting` and is answered here too, so the manual check's
+    /// "can be enabled" is never shown to someone who just asked to enable it.
+    fn finish_keystore_probe(
+        &mut self,
+        enabling: Option<String>,
+        outcome: &EnvPreflightOutcome,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let waiting = self.env_enable_waiting.take();
+        enabling.or(waiting).map_or_else(
+            || Some(env_preflight_summary(outcome)),
+            |key| self.finish_env_preflight(&key, outcome, cx),
+        )
     }
 
     /// Apply the gated toggle's probe result: commit and confirm on success,
     /// leave the config untouched and say why on failure.
+    ///
+    /// This runs some time after the click, so the click's precondition is
+    /// checked again: the edit is written only if the toggle is still off. The
+    /// window may have left the page meanwhile; the commit and its status line
+    /// are the same either way. `None` means the commit already reported.
     fn finish_env_preflight(
         &mut self,
         key: &str,
-        outcome: EnvPreflightOutcome,
+        outcome: &EnvPreflightOutcome,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<String> {
+        const PASSED: &str = "Keystore preflight passed; environment persistence is on.";
         match outcome {
-            EnvPreflightOutcome::Ok if self.commit(key, Value::Bool(true), cx) => {
-                self.status =
-                    Some("Keystore preflight passed; environment persistence is on.".to_owned());
+            EnvPreflightOutcome::Ok if self.control_value(key).as_bool() == Some(true) => {
+                Some(PASSED.to_owned())
             }
-            EnvPreflightOutcome::Ok => {}
+            EnvPreflightOutcome::Ok => {
+                self.commit(key, Value::Bool(true), cx).then(|| PASSED.to_owned())
+            }
             EnvPreflightOutcome::Err(error) => {
-                self.status = Some(format!(
-                    "Environment persistence stays off — {}",
-                    preflight_reason(&error)
-                ));
+                Some(format!("Environment persistence stays off — {}", preflight_reason(error)))
             }
         }
-        cx.notify();
     }
 
     /// The option set a choice control actually offers, which is the declared
@@ -2923,6 +3219,19 @@ impl SettingsWindow {
         true
     }
 
+    /// Write what the window still holds before it closes. Closing draws no
+    /// further frame, so neither the preset's timer nor the field's blur fires.
+    fn save_before_close(&mut self, cx: &mut Context<Self>) {
+        self.flush_theme_preset(cx);
+        self.save_stepper_edit_on_blur(cx);
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_before_close(cx);
+        save_settings_geometry(window);
+        window.remove_window();
+    }
+
     fn discard_theme_preset(&mut self, cx: &mut Context<Self>) -> bool {
         self.theme_preset_task = None;
         let discarded = take_pending_theme_preset(
@@ -2956,9 +3265,15 @@ impl SettingsWindow {
     }
 
     fn step(&mut self, key: &str, bounds: (f64, f64), delta: f64, cx: &mut Context<Self>) {
-        let (min, max) = bounds;
-        let current = self.control_value(key).as_f64().unwrap_or(min);
-        let next = (current + delta).clamp(min, max);
+        let current = self.control_value(key).as_f64().unwrap_or(bounds.0);
+        let next = stepped_value(current, delta, bounds);
+        // Nothing to write: the value is at the end the press points to, or
+        // already past it. Committing it anyway would hand an out-of-range
+        // value back to the write path, which would pull it into the range,
+        // against the press.
+        if (next - current).abs() < f64::EPSILON {
+            return;
+        }
         if !self.commit_control_value(key, stepper_number(next), cx) {
             return;
         }
@@ -2966,127 +3281,85 @@ impl SettingsWindow {
         // editor never shows a number the config no longer holds.
         if let Some(control) = self.edit_control.clone().filter(|control| control.key == key) {
             let stored = self.inline_edit_value(&control);
-            self.edit_input.clone_from(&stored);
+            // Text and rejection only: this is a re-seed of an open field, and
+            // it has never ended a composition.
+            self.edit.set_text(&stored);
             self.edit_original = stored;
-            self.edit_error = None;
+            self.edit.clear_error();
         }
     }
 
-    /// Re-read the whole Remote page's runtime surface from the local server:
-    /// the feature-014 LAN identity/addability (`GetLanEnv`), the trusted
-    /// networks plus current-network trust flag (`ListTrustedNetworks`), the
-    /// approved devices (`ListTrustedDevices`), and the feature-013 tailnet
-    /// environment (`GetRemoteEnv`). Every helper folds its own failures into a
-    /// fail-closed default. The two replies that govern the current network's
-    /// trust action remain fallible here so a refresh cannot turn a transport
-    /// failure into a false "not trusted" result.
-    fn refresh_trust(&mut self) -> Result<(), ()> {
-        let lan = server_action::try_request_lan_env(SERVER_ACTION_TIMEOUT);
-        let networks = server_action::try_request_trusted_networks(SERVER_ACTION_TIMEOUT);
-        let devices = server_action::request_trusted_devices(SERVER_ACTION_TIMEOUT);
-        let remote = server_action::request_remote_env(SERVER_ACTION_TIMEOUT);
-        let (lan, networks) = match (lan, networks) {
-            (Ok(lan), Ok(networks)) => (lan, networks),
-            (lan, networks) => {
-                if let Err(reason) = lan {
-                    tracing::warn!("LAN trust refresh failed: {reason}");
-                }
-                if let Err(reason) = networks {
-                    tracing::warn!("trusted-network refresh failed: {reason}");
-                }
-                // Stale addability must never leave an active Trust control.
-                self.trust.loaded = false;
-                return Err(());
-            }
-        };
-        self.trust = TrustState {
-            loaded: true,
-            lan,
-            remote,
-            networks: networks.networks,
-            current_trusted: networks.current_trusted,
-            devices,
-        };
-        Ok(())
+    /// Show what a worker read. A failed read removes every stale mutation row.
+    fn apply_trust(&mut self, fetched: Option<TrustState>) -> bool {
+        self.trust = fetched.unwrap_or_default();
+        self.trust.loaded
     }
 
     /// Whether fresh server state permits adding the current network.
     fn current_network_can_be_trusted(&self) -> bool {
-        self.trust.loaded && self.trust.lan.current_network_addable && !self.trust.current_trusted
+        self.trust.current_network_can_be_trusted()
     }
 
-    /// One-line summary of the trust state for the status footer.
-    fn trust_summary(&self) -> String {
-        format!(
-            "Trust state: {} trusted network(s), {} approved device(s); this network is {}.",
-            self.trust.networks.len(),
-            self.trust.devices.len(),
-            if self.trust.current_trusted { "trusted" } else { "not trusted" }
-        )
-    }
-
-    fn refresh_trust_status(&mut self) -> String {
-        if self.refresh_trust().is_ok() {
-            return self.trust_summary();
+    fn refresh_trust_status(&mut self, fetched: Option<TrustState>) -> String {
+        if self.apply_trust(fetched) {
+            return self.trust.summary();
         }
         "Could not refresh trust state. Check that Scribe is running, then try Refresh again."
             .to_owned()
     }
 
-    fn remove_trusted_network_status(&mut self, id: &str) -> String {
-        if let Err(reason) =
-            server_action::request_remove_trusted_network(id.to_owned(), SERVER_ACTION_TIMEOUT)
-        {
-            tracing::warn!("remove trusted network failed: {reason}");
-            return "Could not remove the trusted network. Check that Scribe is running, then try \
-                    again."
-                .to_owned();
+    fn remove_trusted_network_status(&mut self, id: &str, mutation: TrustMutation) -> String {
+        match mutation {
+            TrustMutation::NotSent => {
+                "Could not remove the trusted network. Check that Scribe is running, then try again."
+                    .to_owned()
+            }
+            TrustMutation::Unconfirmed => {
+                self.apply_trust(None);
+                "Remove request sent, but Scribe could not refresh trust state. Use Refresh to confirm the change."
+                    .to_owned()
+            }
+            TrustMutation::Refreshed(trust) => {
+                self.apply_trust(Some(trust));
+                format!("Removed trusted network {id}. {}", self.trust.summary())
+            }
         }
-        if self.refresh_trust().is_err() {
-            return "Remove request sent, but Scribe could not refresh trust state. Use Refresh to \
-                    confirm the change."
-                .to_owned();
-        }
-        format!("Removed trusted network {id}. {}", self.trust_summary())
     }
 
-    fn revoke_trusted_device_status(&mut self, device_id: &str) -> String {
-        if let Err(reason) = server_action::request_revoke_trusted_device(
-            device_id.to_owned(),
-            SERVER_ACTION_TIMEOUT,
-        ) {
-            tracing::warn!("revoke trusted device failed: {reason}");
-            return "Could not revoke the approved device. Check that Scribe is running, then try \
-                    again."
-                .to_owned();
+    fn revoke_trusted_device_status(&mut self, device_id: &str, mutation: TrustMutation) -> String {
+        match mutation {
+            TrustMutation::NotSent => {
+                "Could not revoke the approved device. Check that Scribe is running, then try again."
+                    .to_owned()
+            }
+            TrustMutation::Unconfirmed => {
+                self.apply_trust(None);
+                "Revoke request sent, but Scribe could not refresh trust state. Use Refresh to confirm the change."
+                    .to_owned()
+            }
+            TrustMutation::Refreshed(trust) => {
+                self.apply_trust(Some(trust));
+                format!("Revoked device {device_id}. {}", self.trust.summary())
+            }
         }
-        if self.refresh_trust().is_err() {
-            return "Revoke request sent, but Scribe could not refresh trust state. Use Refresh to \
-                    confirm the change."
-                .to_owned();
-        }
-        format!("Revoked device {device_id}. {}", self.trust_summary())
     }
 
-    fn trust_current_network_status(&mut self) -> String {
-        if !self.current_network_can_be_trusted() {
-            return "This network cannot be trusted from the current state. Use Refresh, then try \
-                    again when Trust it is available."
-                .to_owned();
-        }
-        if let Err(reason) = server_action::request_add_current_network(SERVER_ACTION_TIMEOUT) {
-            tracing::warn!("trust current network failed: {reason}");
-            return "Could not trust the current network. Check that Scribe is running, then try \
-                    again."
-                .to_owned();
-        }
-        if self.refresh_trust().is_err() {
-            return "Trust request sent, but Scribe could not confirm it. Use Refresh before trying \
-                    again."
-                .to_owned();
-        }
+    fn trust_current_network_status(&mut self, mutation: TrustMutation) -> String {
+        let trust = match mutation {
+            TrustMutation::NotSent => {
+                return "Could not trust the current network. Check that Scribe is running, then try again."
+                    .to_owned();
+            }
+            TrustMutation::Unconfirmed => {
+                self.apply_trust(None);
+                return "Trust request sent, but Scribe could not confirm it. Use Refresh before trying again."
+                    .to_owned();
+            }
+            TrustMutation::Refreshed(trust) => trust,
+        };
+        self.apply_trust(Some(trust));
         if self.trust.current_trusted {
-            return format!("Trusted the current network. {}", self.trust_summary());
+            return format!("Trusted the current network. {}", self.trust.summary());
         }
         if self.trust.lan.current_network_addable {
             return "Scribe did not confirm this network as trusted. Use Refresh, then try again."
@@ -3105,84 +3378,146 @@ impl SettingsWindow {
 
     /// Dispatch an action button.
     ///
-    /// Anything that talks to the local server paints a pending line first and
-    /// runs on the next frame; purely local actions run inline. Resetting badge
-    /// colors stays here because it also repairs the native input focus.
+    /// Anything that talks to the local server goes to a worker through
+    /// [`Self::run_server_action`], which paints the pending line and refuses a
+    /// second action of the same kind; purely local actions run inline.
+    /// Resetting badge colors stays here because it also repairs the native
+    /// input focus.
     fn run_action(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         if key == "workspaces.reset_badge_colors" {
             self.reset_badge_colors(key, window, cx);
             return;
         }
-        let Some(pending) = action_pending_message(key) else {
-            self.perform_action(key, cx);
-            return;
-        };
-        self.status = Some(pending);
-        cx.notify();
-        let key = key.to_owned();
-        Self::after_paint(cx, move |this, ctx| this.perform_action(&key, ctx));
+        match ServerAction::for_key(key) {
+            Some(action) => self.start_server_action(key, action, cx),
+            None => self.perform_local_action(key, cx),
+        }
     }
 
     fn reset_badge_colors(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let edit_was_focused = self.edit_handle.is_focused(window);
+        let edit_was_focused = self.edit.is_focused(window);
         if !self.commit(key, Value::Bool(true), cx) {
             return;
         }
         let edit_was_active = self.clear_inline_edit();
-        self.focus_index = self
-            .focus_targets()
-            .iter()
-            .position(|target| {
-                matches!(target, SettingsFocusTarget::Control(control) if control.key == key)
-            })
-            .unwrap_or(self.focus_index);
         if edit_was_focused || edit_was_active {
             window.focus(&self.focus_handle, cx);
         }
     }
 
-    fn perform_action(&mut self, key: &str, cx: &mut Context<Self>) {
-        // Per-row trust mutations carry their record key in the action id, so they
-        // are matched by prefix before the fixed action table.
+    /// Start the worker behind a server-backed action key.
+    ///
+    /// Each arm is one blocking exchange handed to the worker and one status
+    /// line built from its result on the GPUI thread. Per-row trust mutations
+    /// carry their record key in the action id, so they are matched by prefix
+    /// before the fixed keys.
+    fn start_server_action(&mut self, key: &str, action: ServerAction, cx: &mut Context<Self>) {
         if let Some(id) = key.strip_prefix(REMOVE_TRUSTED_NETWORK_PREFIX) {
-            self.status = Some(self.remove_trusted_network_status(id));
-            cx.notify();
+            self.start_trust_removal(id.to_owned(), action, cx);
             return;
         }
         if let Some(device_id) = key.strip_prefix(REVOKE_TRUSTED_DEVICE_PREFIX) {
-            self.status = Some(self.revoke_trusted_device_status(device_id));
-            cx.notify();
+            self.start_device_revocation(device_id.to_owned(), action, cx);
             return;
         }
         match key {
             REFRESH_TRUST_ACTION => {
-                self.status = Some(self.refresh_trust_status());
+                self.run_server_action(action, cx, fetch_trust, |this, fetched, _| {
+                    Some(this.refresh_trust_status(fetched))
+                });
             }
-            ADD_CURRENT_NETWORK_ACTION => {
-                self.status = Some(self.trust_current_network_status());
+            ADD_CURRENT_NETWORK_ACTION => self.start_trusting_current_network(action, cx),
+            ENV_PREFLIGHT_ACTION => self.run_server_action(
+                action,
+                cx,
+                || server_action::request_env_preflight(SERVER_ACTION_TIMEOUT),
+                |this, outcome, ctx| this.finish_keystore_probe(None, &outcome, ctx),
+            ),
+            CHECK_FOR_UPDATES_ACTION => self.run_server_action(
+                action,
+                cx,
+                || server_action::request_update_check(UPDATE_CHECK_TIMEOUT),
+                |_, state, _| Some(update_check_summary(&state)),
+            ),
+            // Unreachable: `ServerAction::for_key` names exactly the keys
+            // handled above. Kept loud rather than silent.
+            _ => {
+                self.status = Some(format!("Settings bug: no handler is wired to {key}."));
+                cx.notify();
             }
-            ENV_PREFLIGHT_ACTION => {
-                self.status =
-                    Some(match server_action::request_env_preflight(SERVER_ACTION_TIMEOUT) {
-                        EnvPreflightOutcome::Ok => {
-                            "Keystore preflight passed; environment persistence can be enabled."
-                                .to_owned()
-                        }
-                        EnvPreflightOutcome::Err(error) => {
-                            format!("Keystore preflight failed — {}", preflight_reason(&error))
-                        }
-                    });
-            }
-            "action.check_for_updates" => {
-                let state = server_action::request_update_check(SERVER_ACTION_TIMEOUT);
-                self.status = Some(update_check_summary(&state));
-            }
+        }
+    }
+
+    fn start_trust_removal(&mut self, id: String, action: ServerAction, cx: &mut Context<Self>) {
+        let request_id = id.clone();
+        self.run_server_action(
+            action,
+            cx,
+            move || {
+                mutate_trust("remove trusted network", || {
+                    server_action::request_remove_trusted_network(request_id, SERVER_ACTION_TIMEOUT)
+                })
+            },
+            move |this, mutation, _| Some(this.remove_trusted_network_status(&id, mutation)),
+        );
+    }
+
+    fn start_device_revocation(
+        &mut self,
+        device_id: String,
+        action: ServerAction,
+        cx: &mut Context<Self>,
+    ) {
+        let request_id = device_id.clone();
+        self.run_server_action(
+            action,
+            cx,
+            move || {
+                mutate_trust("revoke trusted device", || {
+                    server_action::request_revoke_trusted_device(request_id, SERVER_ACTION_TIMEOUT)
+                })
+            },
+            move |this, mutation, _| Some(this.revoke_trusted_device_status(&device_id, mutation)),
+        );
+    }
+
+    /// "Trust it": refused up front unless fresh server state says the current
+    /// network is addable and not yet trusted.
+    ///
+    /// The check and the worker's request are not separated by anything that
+    /// could change that state: every write to `self.trust` is the completion
+    /// of a trust action, and the in-flight guard admits one at a time.
+    fn start_trusting_current_network(&mut self, action: ServerAction, cx: &mut Context<Self>) {
+        if !self.current_network_can_be_trusted() {
+            self.status = Some(
+                "This network cannot be trusted from the current state. Use Refresh, then try \
+                 again when Trust it is available."
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        self.run_server_action(
+            action,
+            cx,
+            || {
+                mutate_trust("trust current network", || {
+                    server_action::request_add_current_network(SERVER_ACTION_TIMEOUT)
+                })
+            },
+            |this, mutation, _| Some(this.trust_current_network_status(mutation)),
+        );
+    }
+
+    /// An action that completes without the server.
+    fn perform_local_action(&mut self, key: &str, cx: &mut Context<Self>) {
+        match key {
             COPY_ANDROID_LINK_ACTION => {
                 cx.write_to_clipboard(ClipboardItem::new_string(ANDROID_APK_URL.to_owned()));
                 self.status = Some("Download link copied.".to_owned());
             }
-            // Unreachable from the UI: every action key the model renders has an
-            // arm above. Kept loud rather than silent so a future control wired
+            // Unreachable from the UI: every action key the model renders has a
+            // handler. Kept loud rather than silent so a future control wired
             // to a missing key reports itself instead of looking inert.
             _ => self.status = Some(format!("Settings bug: no handler is wired to {key}.")),
         }
@@ -3190,21 +3525,15 @@ impl SettingsWindow {
     }
 }
 
-/// The line shown while a server-backed action is in flight, or `None` for an
-/// action that completes locally and needs no pending state.
-fn action_pending_message(key: &str) -> Option<String> {
-    if key.starts_with(REMOVE_TRUSTED_NETWORK_PREFIX) {
-        return Some("Removing the trusted network…".to_owned());
-    }
-    if key.starts_with(REVOKE_TRUSTED_DEVICE_PREFIX) {
-        return Some("Revoking the approved device…".to_owned());
-    }
-    match key {
-        REFRESH_TRUST_ACTION => Some("Reading trust state from the server…".to_owned()),
-        ADD_CURRENT_NETWORK_ACTION => Some("Trusting the current network…".to_owned()),
-        ENV_PREFLIGHT_ACTION => Some(KEYSTORE_PENDING.to_owned()),
-        "action.check_for_updates" => Some("Checking for updates…".to_owned()),
-        _ => None,
+/// Plain-language rendering of the manual keystore probe's result.
+fn env_preflight_summary(outcome: &EnvPreflightOutcome) -> String {
+    match outcome {
+        EnvPreflightOutcome::Ok => {
+            "Keystore preflight passed; environment persistence can be enabled.".to_owned()
+        }
+        EnvPreflightOutcome::Err(error) => {
+            format!("Keystore preflight failed — {}", preflight_reason(error))
+        }
     }
 }
 
@@ -3268,8 +3597,7 @@ impl Render for SettingsWindow {
             .aria_label("Scribe settings")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &CloseWindow, action_window, ctx| {
-                this.flush_theme_preset(ctx);
-                action_window.remove_window();
+                this.close(action_window, ctx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, key_window, ctx| {
                 this.on_key_down(event, key_window, ctx);
@@ -4170,7 +4498,7 @@ impl SettingsWindow {
         // A hovered preset repaints the grid without touching config, so the
         // cell reads its colour from the previewed theme's own slot rather than
         // from the value the file still holds.
-        let previewed = self.preview_theme.as_ref().and_then(|theme| {
+        let previewed = self.choice_menu.preview().and_then(|theme| {
             ansi_slot(&control.key).and_then(|slot| theme.ansi_colors.get(slot).copied())
         });
         let swatch = previewed
@@ -4242,7 +4570,7 @@ impl SettingsWindow {
     /// The theme the colour surfaces paint from: the hovered preset while the
     /// preset menu is being browsed, the saved theme otherwise.
     fn displayed_theme(&self) -> &Theme {
-        self.preview_theme.as_ref().unwrap_or(&self.theme)
+        self.choice_menu.preview().unwrap_or(&self.theme)
     }
 
     /// A live sample of the palette being edited, so a change is judged against
@@ -5378,7 +5706,7 @@ impl SettingsWindow {
         let SmartFieldSpec { label, description, control } = spec;
         let colors = self.colors;
         let error = (self.edit_key() == Some(control.key.as_str()))
-            .then(|| self.edit_error.clone())
+            .then(|| self.edit.error().map(str::to_owned))
             .flatten();
         div()
             .w_full()
@@ -5498,7 +5826,7 @@ impl SettingsWindow {
 
     fn editor_control_text(&self, key: &str) -> String {
         if self.edit_key() == Some(key) {
-            self.edit_input.clone()
+            self.edit.text().to_owned()
         } else {
             self.control_value(key).as_str().unwrap_or("").to_owned()
         }
@@ -5510,11 +5838,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
         let roots = &self.config.workspaces.roots;
-        let matching_roots = roots
-            .iter()
-            .enumerate()
-            .filter(|(_, root)| self.workspace_root_matches_search(root))
-            .collect::<Vec<_>>();
+        let matching_roots = self.visible_workspace_roots().collect::<Vec<_>>();
         let rows = if roots.is_empty() {
             vec![
                 div()
@@ -5576,8 +5900,9 @@ impl SettingsWindow {
         let target = SettingsFocusTarget::WorkspaceRootRemove { index, root: root.to_owned() };
         let focused = self.target_is_focused(&target);
         let label = format!("Remove workspace root {root}");
+        // GPUI keeps native focus under the element ids, so these name the path.
         let button = action_button("Remove", &colors)
-            .id(("workspace-root-remove", index))
+            .id(("workspace-root-remove", key_hash(root)))
             .when(focused, |el| el.border_color(colors.accent))
             .focusable()
             .tab_stop(true)
@@ -5588,7 +5913,7 @@ impl SettingsWindow {
                 this.remove_workspace_root(&target, root_window, ctx);
             }));
         div()
-            .id(("workspace-root", index))
+            .id(("workspace-root", key_hash(root)))
             .role(Role::ListItem)
             .aria_label(root.to_owned())
             .aria_position_in_set(set_position.0 + 1)
@@ -5632,7 +5957,7 @@ impl SettingsWindow {
         let colors = self.colors;
         let field = self.render_workspace_root_field(window, cx);
         let (browse, add) = self.render_workspace_root_actions(cx);
-        let error = self.workspace_root_error.clone().map(|error| {
+        let error = self.workspace_root.error().map(str::to_owned).map(|error| {
             div()
                 .id("workspace-root-error")
                 .role(Role::Alert)
@@ -5653,7 +5978,7 @@ impl SettingsWindow {
             .role(Role::Group)
             .aria_label("Add workspace root")
             .w_full()
-            .h(px(if self.workspace_root_error.is_some() { 72.0 } else { 46.0 }))
+            .h(px(if self.workspace_root.error().is_some() { 72.0 } else { 46.0 }))
             .flex_none()
             .flex()
             .flex_col()
@@ -5672,14 +5997,14 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let colors = self.colors;
-        let focus = self.workspace_root_handle.clone();
+        let focus = self.workspace_root.handle().clone();
         let input_focus = focus.clone();
         let settings_entity = cx.entity();
-        let focused = self.workspace_root_handle.is_focused(window);
-        let value = self.workspace_root_input.clone();
+        let focused = self.workspace_root.is_focused(window);
+        let value = self.workspace_root.text().to_owned();
         let description = self
-            .workspace_root_error
-            .as_deref()
+            .workspace_root
+            .error()
             .unwrap_or("Enter an absolute path or a home-relative path starting with ~/.");
         div()
             .id("workspace-root-input")
@@ -5731,18 +6056,7 @@ impl SettingsWindow {
                 el.child(div().ml(px(2.0)).w(px(2.0)).h(px(14.0)).flex_none().bg(colors.accent))
             })
             .child(
-                canvas(
-                    |_bounds, _window, _cx| {},
-                    move |bounds, (), input_window, app| {
-                        input_window.handle_input(
-                            &input_focus,
-                            ElementInputHandler::new(bounds, settings_entity),
-                            app,
-                        );
-                    },
-                )
-                .absolute()
-                .size_full(),
+                native_input_host(input_focus, settings_entity),
             )
             .into_any_element()
     }
@@ -6194,7 +6508,7 @@ impl SettingsWindow {
             // recording row's hint or its own description occupies, so none
             // overlaps its neighbour.
             .h(px(
-                if (self.edit_key() == Some(control.key.as_str()) && self.edit_error.is_some())
+                if (self.edit_key() == Some(control.key.as_str()) && self.edit.error().is_some())
                     || self.capture_action.as_deref() == Some(control.key.as_str())
                 {
                     ROW_HEIGHT + 26.0
@@ -6369,7 +6683,7 @@ impl SettingsWindow {
         let declared = options.to_vec();
         let pointer_target = SettingsFocusTarget::Control(control.clone());
         let close_target = pointer_target.clone();
-        let open = self.open_choice.as_deref() == Some(control.key.as_str());
+        let open = self.choice_menu.is_open_for(&control.key);
         let button = div()
             .id(("choice", key_hash(&control.key)))
             .focusable()
@@ -6442,18 +6756,18 @@ impl SettingsWindow {
     /// is its own — otherwise the row being left erases the preview its
     /// neighbour has just set and the page snaps back mid-browse.
     fn hover_preview(&mut self, preset: &Theme, entered: bool, cx: &mut Context<Self>) {
-        let showing = theme_identity(self.preview_theme.as_ref());
+        let showing = theme_identity(self.choice_menu.preview());
         let mine = theme_identity(Some(preset));
         if entered {
             if showing == mine {
                 return;
             }
-            self.preview_theme = Some(preset.clone());
+            self.choice_menu.set_preview(Some(preset.clone()));
         } else {
             if showing != mine {
                 return;
             }
-            self.preview_theme = None;
+            self.choice_menu.set_preview(None);
         }
         cx.notify();
     }
@@ -6466,8 +6780,10 @@ impl SettingsWindow {
     ) -> (Vec<gpui::AnyElement>, bool) {
         let token = self.control_value(&control.key).as_str().unwrap_or("").to_owned();
         let theme_menu = control.key == "theme.preset";
-        let filtered =
-            filter_choice_options(options, if theme_menu { &self.choice_filter } else { "" });
+        let filtered = filter_choice_options(
+            options,
+            if theme_menu { self.choice_menu.filter().text() } else { "" },
+        );
         let filtered_count = filtered.len();
         let rows = filtered
             .into_iter()
@@ -6498,7 +6814,7 @@ impl SettingsWindow {
         let &ChoiceRow { control, option, label, token, index, count, theme_menu } = spec;
         let colors = self.colors;
         let selected = option == token;
-        let highlighted = self.choice_highlight.as_deref() == Some(option.as_str());
+        let highlighted = self.choice_menu.highlight() == Some(option.as_str());
         let (commit_key, commit_value) = (control.key.clone(), option.clone());
         let preview =
             theme_preset_preview(&self.config, &control.key, token, option, &self.theme_presets)
@@ -6594,7 +6910,7 @@ impl SettingsWindow {
                 this.close_choice_menu(ctx);
                 choice_window.focus(&this.focus_handle, ctx);
             }))
-            .when(theme_menu, |menu| menu.track_focus(&self.choice_filter_handle))
+            .when(theme_menu, |menu| menu.track_focus(self.choice_menu.filter().handle()))
             .w(px(if theme_menu { THEME_MENU_WIDTH } else { CHOICE_WIDTH }))
             .mt(px(34.0))
             .max_h(px(CHOICE_MENU_MAX_HEIGHT))
@@ -6612,7 +6928,7 @@ impl SettingsWindow {
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()
-                    .track_scroll(&self.choice_scroll)
+                    .track_scroll(self.choice_menu.scroll())
                     .py(px(4.0))
                     .flex()
                     .flex_col()
@@ -6621,7 +6937,10 @@ impl SettingsWindow {
             )
         } else {
             // Preserve the direct-child scroller used by compact choice menus.
-            menu.overflow_y_scroll().track_scroll(&self.choice_scroll).py(px(4.0)).children(rows)
+            menu.overflow_y_scroll()
+                .track_scroll(self.choice_menu.scroll())
+                .py(px(4.0))
+                .children(rows)
         };
         gpui::deferred(gpui::anchored().snap_to_window_with_margin(px(12.0)).child(menu))
             .with_priority(1)
@@ -6630,11 +6949,11 @@ impl SettingsWindow {
 
     fn render_choice_filter(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let colors = self.colors;
-        let focus = self.choice_filter_handle.clone();
+        let focus = self.choice_menu.filter().handle().clone();
         let input_focus = focus.clone();
         let settings_entity = cx.entity();
         let focused = focus.is_focused(window);
-        let value = self.choice_filter.clone();
+        let value = self.choice_menu.filter().text().to_owned();
         div()
             .px(px(4.0))
             .pt(px(4.0))
@@ -6683,20 +7002,7 @@ impl SettingsWindow {
                             div().ml(px(2.0)).w(px(2.0)).h(px(14.0)).flex_none().bg(colors.accent),
                         )
                     })
-                    .child(
-                        canvas(
-                            |_bounds, _window, _cx| {},
-                            move |bounds, (), input_window, app| {
-                                input_window.handle_input(
-                                    &input_focus,
-                                    ElementInputHandler::new(bounds, settings_entity),
-                                    app,
-                                );
-                            },
-                        )
-                        .absolute()
-                        .size_full(),
-                    ),
+                    .child(native_input_host(input_focus, settings_entity)),
             )
             .into_any_element()
     }
@@ -6716,18 +7022,18 @@ impl SettingsWindow {
             }
             self.clear_inline_edit();
         }
-        if self.open_choice.as_deref() == Some(key) {
+        if self.choice_menu.is_open_for(key) {
             self.clear_choice_menu_state();
             window.focus(&self.focus_handle, cx);
         } else {
             self.open_color = None;
             self.clear_choice_menu_state();
-            self.open_choice = Some(key.to_owned());
+            self.choice_menu.open(key);
             self.align_choice_scroll(key, options);
             if key == "theme.preset" {
                 self.active_input = Some(NativeInputTarget::ChoiceFilter);
                 self.input_selection = NativeInputSelection::Caret;
-                window.focus(&self.choice_filter_handle, cx);
+                window.focus(self.choice_menu.filter().handle(), cx);
             }
         }
         cx.notify();
@@ -6741,12 +7047,12 @@ impl SettingsWindow {
         let value = self.control_value(key);
         let token = value.as_str().unwrap_or("");
         let index = options.iter().position(|(candidate, _)| candidate == token).unwrap_or(0);
-        self.choice_highlight = options.get(index).map(|(candidate, _)| candidate.clone());
-        self.choice_scroll.set_offset(point(px(0.0), choice_scroll_offset(index)));
+        self.choice_menu.set_highlight(options.get(index).map(|(candidate, _)| candidate.clone()));
+        self.choice_menu.scroll_to(choice_scroll_offset(index));
     }
 
     fn open_choice_control(&self) -> Option<Control> {
-        let open_key = self.open_choice.as_deref()?;
+        let open_key = self.choice_menu.open_key()?;
         let SettingsFocusTarget::Control(control) = self.focused_target()? else {
             return None;
         };
@@ -6758,7 +7064,7 @@ impl SettingsWindow {
 
     fn align_choice_highlight(&mut self) {
         let Some(control) = self.open_choice_control() else {
-            self.choice_highlight = None;
+            self.choice_menu.set_highlight(None);
             return;
         };
         let ControlKind::Choice(declared) = &control.kind else {
@@ -6766,16 +7072,17 @@ impl SettingsWindow {
         };
         let selected = self.control_value(&control.key).as_str().unwrap_or("").to_owned();
         let options = self.choice_options(&control.key, declared);
-        let query = if control.key == "theme.preset" { &self.choice_filter } else { "" };
+        let query =
+            if control.key == "theme.preset" { self.choice_menu.filter().text() } else { "" };
         let filtered = filter_choice_options(&options, query);
-        let highlighted = self.choice_highlight.as_deref();
+        let highlighted = self.choice_menu.highlight();
         let index = highlighted
             .and_then(|token| filtered.iter().position(|(candidate, _)| candidate == token))
             .or_else(|| filtered.iter().position(|(candidate, _)| candidate == &selected))
             .or((!filtered.is_empty()).then_some(0));
-        self.choice_highlight =
-            index.and_then(|index| filtered.get(index)).map(|row| row.0.clone());
-        self.choice_scroll.set_offset(point(px(0.0), index.map_or(px(0.0), choice_scroll_offset)));
+        let next = index.and_then(|index| filtered.get(index)).map(|row| row.0.clone());
+        self.choice_menu.set_highlight(next);
+        self.choice_menu.scroll_to(index.map_or(px(0.0), choice_scroll_offset));
     }
 
     fn move_choice_menu_highlight(&mut self, direction: isize, cx: &mut Context<Self>) {
@@ -6787,22 +7094,24 @@ impl SettingsWindow {
         };
         let selected = self.control_value(&control.key).as_str().unwrap_or("").to_owned();
         let options = self.choice_options(&control.key, declared);
-        let query = if control.key == "theme.preset" { &self.choice_filter } else { "" };
+        let query =
+            if control.key == "theme.preset" { self.choice_menu.filter().text() } else { "" };
         let filtered = filter_choice_options(&options, query);
         let current = self
-            .choice_highlight
-            .as_deref()
+            .choice_menu
+            .highlight()
             .and_then(|token| filtered.iter().position(|(candidate, _)| candidate == token))
             .or_else(|| filtered.iter().position(|(candidate, _)| candidate == &selected));
         let Some(next) = move_choice_highlight(current, filtered.len(), direction) else {
-            self.choice_highlight = None;
+            self.choice_menu.set_highlight(None);
             return;
         };
         let Some((token, _)) = filtered.get(next) else {
             return;
         };
-        self.choice_highlight = Some(token.clone());
-        self.choice_scroll.set_offset(point(px(0.0), choice_scroll_offset(next)));
+        let token = token.clone();
+        self.choice_menu.set_highlight(Some(token));
+        self.choice_menu.scroll_to(choice_scroll_offset(next));
         cx.notify();
     }
 
@@ -6814,11 +7123,12 @@ impl SettingsWindow {
             return;
         };
         let options = self.choice_options(&control.key, declared);
-        let query = if control.key == "theme.preset" { &self.choice_filter } else { "" };
+        let query =
+            if control.key == "theme.preset" { self.choice_menu.filter().text() } else { "" };
         let filtered = filter_choice_options(&options, query);
         let Some(token) = self
-            .choice_highlight
-            .as_deref()
+            .choice_menu
+            .highlight()
             .filter(|token| filtered.iter().any(|(candidate, _)| candidate == token))
             .map(str::to_owned)
         else {
@@ -6830,11 +7140,7 @@ impl SettingsWindow {
     }
 
     fn clear_choice_menu_state(&mut self) -> bool {
-        let was_open = self.open_choice.take().is_some();
-        self.preview_theme = None;
-        self.choice_highlight = None;
-        self.choice_filter.clear();
-        self.choice_filter_marked_range = None;
+        let was_open = self.choice_menu.close();
         if self.active_input == Some(NativeInputTarget::ChoiceFilter) {
             self.active_input = None;
             self.input_selection = NativeInputSelection::Caret;
@@ -6891,7 +7197,7 @@ impl SettingsWindow {
         let stored = match inline_commit_value(true, key, value) {
             Ok(stored) => stored,
             Err(error) => {
-                self.edit_error = Some(error);
+                self.edit.set_error(error);
                 cx.notify();
                 return false;
             }
@@ -6900,10 +7206,8 @@ impl SettingsWindow {
             return false;
         }
         if self.edit_key() == Some(key) {
-            self.edit_input.clone_from(&stored);
+            self.edit.replace(&stored);
             self.edit_original = stored;
-            self.edit_marked_range = None;
-            self.edit_error = None;
         }
         true
     }
@@ -7057,7 +7361,7 @@ impl SettingsWindow {
         let plus = self.render_step_adjustment(control, state, StepDirection::Increase, cx);
         let value = self.render_stepper_value(control, (min, decimals), window, cx);
         let error = (self.edit_key() == Some(control.key.as_str()))
-            .then(|| self.edit_error.clone())
+            .then(|| self.edit.error().map(str::to_owned))
             .flatten()
             .map(|error| {
                 div()
@@ -7121,7 +7425,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let (min, decimals) = shape;
-        if self.edit_key() == Some(control.key.as_str()) && self.edit_handle.is_focused(window) {
+        if self.edit_key() == Some(control.key.as_str()) && self.edit.is_focused(window) {
             // Exact entry is the one place the number does not size itself: a
             // field that shrank to its text would move the caret on every
             // keystroke.
@@ -7350,7 +7654,7 @@ impl SettingsWindow {
         let palette = self.render_custom_color_palette(control, &current, cx);
 
         let error = (self.edit_key() == Some(control.key.as_str()))
-            .then(|| self.edit_error.clone())
+            .then(|| self.edit.error().map(str::to_owned))
             .flatten()
             .map(|error| {
                 div()
@@ -7550,16 +7854,15 @@ impl SettingsWindow {
     ) -> gpui::AnyElement {
         let colors = self.colors;
         let is_color = matches!(control.kind, ControlKind::Color);
-        let editing =
-            self.edit_key() == Some(control.key.as_str()) && self.edit_handle.is_focused(window);
+        let editing = self.edit_key() == Some(control.key.as_str()) && self.edit.is_focused(window);
         let saved = self.control_value(&control.key).as_str().unwrap_or("").to_owned();
-        let value = if editing { self.edit_input.clone() } else { saved.clone() };
+        let value = if editing { self.edit.text().to_owned() } else { saved.clone() };
         let swatch_color = color_swatch(&self.theme, &control.key, &value)
             .or_else(|| color_swatch(&self.theme, &control.key, &saved))
             .map_or(colors.input_bg, srgba);
         let field = self.render_inline_field(control, window, cx);
         let error = (self.edit_key() == Some(control.key.as_str()))
-            .then(|| self.edit_error.clone())
+            .then(|| self.edit.error().map(str::to_owned))
             .flatten()
             .map(|error| {
                 div()
@@ -7613,15 +7916,14 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let colors = self.colors;
-        let editing =
-            self.edit_key() == Some(control.key.as_str()) && self.edit_handle.is_focused(window);
+        let editing = self.edit_key() == Some(control.key.as_str()) && self.edit.is_focused(window);
         let saved = self.control_value(&control.key).as_str().unwrap_or("").to_owned();
-        let value = if editing { self.edit_input.clone() } else { saved };
+        let value = if editing { self.edit.text().to_owned() } else { saved };
         let is_color = matches!(control.kind, ControlKind::Color);
         let placeholder = inline_placeholder(&control.key, is_color);
         let shown =
             if value.is_empty() && !editing { placeholder.to_owned() } else { value.clone() };
-        let focus = self.edit_handle.clone();
+        let focus = self.edit.handle().clone();
         let input_focus = focus.clone();
         let settings_entity = cx.entity();
         let pointer_target = SettingsFocusTarget::Control(control.clone());
@@ -7667,18 +7969,7 @@ impl SettingsWindow {
                 el.track_focus(&input_focus)
                     .child(div().ml(px(2.0)).w(px(2.0)).h(px(14.0)).flex_none().bg(colors.accent))
                     .child(
-                        canvas(
-                            |_bounds, _window, _cx| {},
-                            move |bounds, (), input_window, app| {
-                                input_window.handle_input(
-                                    &input_focus,
-                                    ElementInputHandler::new(bounds, settings_entity),
-                                    app,
-                                );
-                            },
-                        )
-                        .absolute()
-                        .size_full(),
+                        native_input_host(input_focus, settings_entity),
                     )
             })
             .into_any_element()
@@ -7738,10 +8029,6 @@ const COLOR_HUE_STEPS: u16 = 12;
 fn color_menu_left_offset() -> f32 {
     CHOICE_WIDTH - COLOR_PICKER_WIDTH
 }
-
-/// Shared pending line for both keystore probes (the manual action and the
-/// toggle's gated ON transition), so the two surfaces say the same thing.
-const KEYSTORE_PENDING: &str = "Probing the OS keystore…";
 
 fn choice_scroll_offset(index: usize) -> Pixels {
     let rows = f32::from(u16::try_from(index).unwrap_or(u16::MAX));
@@ -8330,6 +8617,23 @@ fn read_only_value(
         .into_any_element()
 }
 
+/// The invisible layer over a text field that registers it with the platform
+/// as a text input, so typed and composed text reaches the window's
+/// [`EntityInputHandler`] while `focus` holds focus. One for all three fields.
+fn native_input_host(
+    focus: FocusHandle,
+    settings: gpui::Entity<SettingsWindow>,
+) -> impl IntoElement {
+    canvas(
+        |_bounds, _window, _cx| {},
+        move |bounds, (), input_window, app| {
+            input_window.handle_input(&focus, ElementInputHandler::new(bounds, settings), app);
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
 /// Route AccessKit text-input actions back into the settings entity.
 fn a11y_workspace_root_handler(
     weak_settings: gpui::WeakEntity<SettingsWindow>,
@@ -8341,9 +8645,7 @@ fn a11y_workspace_root_handler(
         let input = action_value.to_string();
         weak_settings
             .update(app, move |this, ctx| {
-                this.workspace_root_input = input;
-                this.workspace_root_marked_range = None;
-                this.workspace_root_error = None;
+                this.workspace_root.replace(&input);
                 this.active_input = Some(NativeInputTarget::WorkspaceRoot);
                 this.input_selection = NativeInputSelection::Caret;
                 ctx.notify();
@@ -8364,12 +8666,10 @@ fn a11y_inline_edit_handler(
         let control = set_control.clone();
         weak_settings
             .update(app, move |this, ctx| {
-                this.edit_input = input;
+                this.edit.replace(&input);
                 this.edit_original = this.inline_edit_value(&control);
                 let smart = is_smart_control_key(&control.key);
                 this.edit_control = Some(control);
-                this.edit_marked_range = None;
-                this.edit_error = None;
                 this.active_input = Some(NativeInputTarget::Inline);
                 this.input_selection =
                     if smart { NativeInputSelection::All } else { NativeInputSelection::Caret };
@@ -8483,12 +8783,12 @@ fn settings_window_control(
                 ctx.stop_propagation();
             }),
         )
-        .on_click(cx.listener(move |_, _, window, _| match kind {
+        .on_click(cx.listener(move |this, _, window, ctx| match kind {
             SettingsWindowControl::Minimize => window.minimize_window(),
             SettingsWindowControl::Maximize => window.zoom_window(),
-            SettingsWindowControl::Close => window.remove_window(),
+            SettingsWindowControl::Close => this.close(window, ctx),
         }))
-        .on_key_down(cx.listener(move |_, event: &KeyDownEvent, window, ctx| {
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, ctx| {
             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                 // Activation belongs to this button, but settings-wide keys
                 // (Ctrl+K, Escape, and navigation) must continue along the
@@ -8497,7 +8797,7 @@ fn settings_window_control(
                 match kind {
                     SettingsWindowControl::Minimize => window.minimize_window(),
                     SettingsWindowControl::Maximize => window.zoom_window(),
-                    SettingsWindowControl::Close => window.remove_window(),
+                    SettingsWindowControl::Close => this.close(window, ctx),
                 }
             }
         }))
@@ -8597,7 +8897,7 @@ fn control_section(page: SettingsPage, key: &str) -> &'static str {
         SettingsPage::Ai => ai_section(key),
         SettingsPage::Terminal => terminal_section(key),
         SettingsPage::Environment => "Environment persistence",
-        SettingsPage::Keybindings => keybinding_section(key),
+        SettingsPage::Keybindings => crate::settings::model::keybinding_section(key),
         SettingsPage::Workspaces if key.starts_with("workspaces.badge_colors.") => "Badge colors",
         SettingsPage::Workspaces => "Workspace configuration",
         SettingsPage::Updates if key.starts_with("action.") => "Release service",
@@ -8660,90 +8960,6 @@ fn terminal_section(key: &str) -> &'static str {
     } else {
         "Session"
     }
-}
-
-fn keybinding_section(key: &str) -> &'static str {
-    if key.starts_with("workspace_") {
-        "Workspaces"
-    } else if pane_keybinding(key) {
-        "Panes"
-    } else if tab_keybinding(key) {
-        "Tabs"
-    } else if matches!(key, "copy" | "paste") {
-        "Clipboard"
-    } else if terminal_editing_keybinding(key) {
-        "Terminal editing"
-    } else if navigation_keybinding(key) {
-        "Navigation"
-    } else {
-        "Application"
-    }
-}
-
-fn pane_keybinding(key: &str) -> bool {
-    matches!(
-        key,
-        "split_vertical"
-            | "split_horizontal"
-            | "close_pane"
-            | "cycle_pane"
-            | "focus_left"
-            | "focus_right"
-            | "focus_up"
-            | "focus_down"
-            | "equalize"
-    )
-}
-
-fn tab_keybinding(key: &str) -> bool {
-    matches!(
-        key,
-        "new_tab"
-            | "new_claude_tab"
-            | "new_claude_resume_tab"
-            | "new_codex_tab"
-            | "new_codex_resume_tab"
-            | "new_pi_tab"
-            | "close_tab"
-            | "next_tab"
-            | "prev_tab"
-            | "select_tab_1"
-            | "select_tab_2"
-            | "select_tab_3"
-            | "select_tab_4"
-            | "select_tab_5"
-            | "select_tab_6"
-            | "select_tab_7"
-            | "select_tab_8"
-            | "select_tab_9"
-    )
-}
-
-fn terminal_editing_keybinding(key: &str) -> bool {
-    matches!(
-        key,
-        "word_left"
-            | "word_right"
-            | "delete_word_backward"
-            | "delete_word_backward_ctrl"
-            | "delete_word_forward"
-            | "line_start"
-            | "line_end"
-    )
-}
-
-fn navigation_keybinding(key: &str) -> bool {
-    matches!(
-        key,
-        "scroll_up"
-            | "scroll_down"
-            | "scroll_top"
-            | "scroll_bottom"
-            | "find"
-            | "jump_to_failure"
-            | "prompt_jump_up"
-            | "prompt_jump_down"
-    )
 }
 
 fn notification_section(key: &str) -> &'static str {
@@ -8934,6 +9150,20 @@ fn open_settings_window_at(
                 );
             }
             let view = cx.new(|cx| SettingsWindow::new(window, cx));
+            // A close the window manager asks for (Alt+F4, a taskbar close)
+            // never reaches the in-window close control, so it does that
+            // control's work here: a preset step still waiting on its debounce
+            // and an open exact entry are written, and the geometry is saved.
+            let closing = view.downgrade();
+            window.on_window_should_close(cx, move |closing_window, closing_cx| {
+                closing
+                    .update(closing_cx, |settings, settings_cx| {
+                        settings.save_before_close(settings_cx);
+                    })
+                    .ok();
+                save_settings_geometry(closing_window);
+                true
+            });
             if anchored {
                 view.update(cx, |this, _| {
                     this.pending_position = Some((
@@ -8977,10 +9207,142 @@ fn saved_settings_bounds(
     visible: Option<Bounds<Pixels>>,
     cx: &App,
 ) -> Bounds<Pixels> {
-    visible.map_or_else(
-        || Bounds::centered(None, window_size, cx),
-        |display| clamped_settings_bounds(geometry.x, geometry.y, window_size, display),
-    )
+    match (geometry.origin(), visible) {
+        (Some((x, y)), Some(display)) => clamped_settings_bounds(x, y, window_size, display),
+        // No recorded position (the platform hid it) or no display to clamp to.
+        _ => Bounds::centered(None, window_size, cx),
+    }
+}
+
+/// The geometry record for a window of `size` at `origin`, in the whole logical
+/// pixels [`settings_open_bounds`] reads back. `origin` is `None` where the
+/// platform does not report one.
+fn settings_geometry(
+    size: Size<Pixels>,
+    origin: Option<Point<Pixels>>,
+) -> crate::settings::state::SettingsWindowGeometry {
+    let whole = |value: Pixels| crate::window_state::logical_px_to_i32(f32::from(value));
+    crate::settings::state::SettingsWindowGeometry {
+        x: origin.map(|origin| whole(origin.x)),
+        y: origin.map(|origin| whole(origin.y)),
+        width: whole(size.width),
+        height: whole(size.height),
+    }
+}
+
+/// Record the window's size and position so the next open can match them.
+///
+/// Called from every path that closes the window. A maximized or fullscreen
+/// window is skipped: its bounds are the work area rather than a size to
+/// reopen at, so the last windowed record stays on disk.
+fn save_settings_geometry(window: &Window) {
+    if window.is_maximized() || window.is_fullscreen() {
+        return;
+    }
+    let bounds = window.bounds();
+    // The cached origin can be frame-relative under a reparenting window
+    // manager; the measured one wins wherever X11 answers.
+    let origin = crate::monitor::window_origin_is_exposed(window)
+        .then(|| crate::monitor::logical_window_origin(window).unwrap_or(bounds.origin));
+    crate::settings::state::save(&crate::settings::state::SettingsState {
+        geometry: Some(settings_geometry(bounds.size, origin)),
+    });
+}
+
+/// Quit the standalone settings process on its `Quit` action (Cmd+Q, or the
+/// macOS menu item), leaving the window the way every other close does: a
+/// preset step still waiting on its debounce and an open exact entry are written
+/// and the geometry is saved. The bare `cx.quit()` this replaces did neither.
+///
+/// GPUI takes the active window out of its table while it dispatches an action
+/// through it, so the window cannot be reached from inside the handler; the
+/// work is deferred until dispatch has returned.
+pub fn quit_settings_process(window: Option<WindowHandle<SettingsWindow>>, cx: &mut App) {
+    cx.defer(move |cx| {
+        if let Some(handle) = window {
+            handle
+                .update(cx, |settings, settings_window, settings_cx| {
+                    settings.save_before_close(settings_cx);
+                    save_settings_geometry(settings_window);
+                })
+                .ok();
+        }
+        tracing::info!("settings window quitting on its quit shortcut");
+        cx.quit();
+    });
+}
+
+/// Serve the `settings.sock` singleton for the standalone `--settings` window.
+///
+/// The singleton's sending half has always been live: a second `--settings`
+/// launch writes `focus` (with its launcher rectangle) and the server writes
+/// `quit` once the last client has gone. This is the receiving half. `focus`
+/// raises the window and brings it back over the launcher that asked, exactly
+/// as the in-app entry point does for its own retained handle; `quit` flushes
+/// a pending preset, saves the geometry and exits.
+///
+/// Only the standalone process calls this. A settings window opened from a
+/// terminal window is deduplicated by that window's handle and does not own
+/// the socket.
+pub fn serve_settings_singleton(
+    listener: std::os::unix::net::UnixListener,
+    handle: Option<WindowHandle<SettingsWindow>>,
+    cx: &mut App,
+) {
+    use crate::settings::singleton::start_settings_listener;
+
+    let Some(handle) = handle else { return };
+    let mut requests = match start_settings_listener(listener) {
+        Ok(requests) => requests,
+        Err(error) => {
+            tracing::warn!(%error, "settings singleton commands will not be served");
+            return;
+        }
+    };
+    cx.spawn(async move |app| {
+        while let Some(request) = requests.recv().await {
+            if !apply_singleton_request(request, handle, app) {
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
+/// Act on one singleton request. Returns `false` once the process is quitting,
+/// so the caller stops serving.
+fn apply_singleton_request(
+    request: crate::settings::singleton::SettingsSingletonRequest,
+    handle: WindowHandle<SettingsWindow>,
+    app: &mut gpui::AsyncApp,
+) -> bool {
+    use crate::settings::singleton::SettingsSingletonRequest;
+
+    match request {
+        SettingsSingletonRequest::Focus(anchor) => {
+            let focused = handle.update(app, |_, window, cx| {
+                window.activate_window();
+                if let Some(anchor) = anchor {
+                    recenter_settings_window(window, anchor, cx);
+                }
+            });
+            if focused.is_ok() {
+                tracing::info!("focused the settings window for a second launch");
+            }
+            true
+        }
+        SettingsSingletonRequest::Quit => {
+            handle
+                .update(app, |settings, window, cx| {
+                    settings.save_before_close(cx);
+                    save_settings_geometry(window);
+                })
+                .ok();
+            tracing::info!("settings window quitting on request");
+            app.update(|cx| cx.quit());
+            false
+        }
+    }
 }
 
 fn clamped_settings_bounds(
@@ -9057,10 +9419,13 @@ mod tests {
     };
     use gpui::{Bounds, Keystroke, Modifiers, point, size};
     use scribe_common::config::{KeyComboList, ScribeConfig, ThemeConfig};
+    use scribe_common::protocol::Release;
     use scribe_common::settings_window::SettingsWindowAnchor;
     use serde_json::json;
 
     use crate::settings::model::{SettingsPage, page_controls};
+    use crate::settings::release_notes::ReleasePanelItem;
+    use crate::settings::smart_selection_editor::SmartActionTarget;
 
     fn keystroke(modifiers: Modifiers, key: &str) -> Keystroke {
         Keystroke { modifiers, key: key.to_owned(), key_char: None }
@@ -9093,6 +9458,808 @@ mod tests {
         let bounds = centered_settings_bounds(anchor, size(px(1040.0), px(720.0)), display);
 
         assert_eq!(bounds.origin, point(px(280.0), px(140.0)));
+    }
+
+    /// A settings window on GPUI's headless test platform. It reads the config
+    /// the way the real window does and the tests below never write one: they
+    /// stay off every path that commits an edit or starts a server action.
+    fn settings_window(cx: &mut gpui::TestAppContext) -> gpui::WindowHandle<super::SettingsWindow> {
+        cx.add_window(super::SettingsWindow::new)
+    }
+
+    /// Leave one of everything a page's transient UI can hold lying around.
+    fn litter_with_transients(settings: &mut super::SettingsWindow) {
+        settings.page = SettingsPage::Colors;
+        settings.status = Some("left over".to_owned());
+        settings.choice_menu.open("theme.preset");
+        settings.choice_menu.set_highlight(Some("custom".to_owned()));
+        settings.choice_menu.filter_mut().set_text("sol");
+        settings.choice_menu.set_preview(Some(scribe_common::theme::minimal_dark()));
+        settings.open_color = Some("theme.cursor".to_owned());
+        settings.capture_action = Some("copy".to_owned());
+        settings.capture_error = Some("refused".to_owned());
+        settings.content_scrolled = 40;
+    }
+
+    fn transient_state(settings: &super::SettingsWindow) -> String {
+        format!(
+            "{:?}",
+            (
+                settings.page,
+                &settings.status,
+                settings.choice_menu.open_key(),
+                settings.choice_menu.highlight(),
+                settings.choice_menu.filter().text(),
+                settings.choice_menu.preview().is_some(),
+                &settings.open_color,
+                &settings.capture_action,
+                &settings.capture_error,
+                settings.content_scrolled,
+                settings.edit_control.is_some(),
+            )
+        )
+    }
+
+    #[gpui::test]
+    fn trust_refresh_keeps_enter_on_copy_link_and_moves_a_missing_action_to_refresh(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        settings_window(cx)
+            .update(cx, |settings, window, window_cx| {
+                settings.page = SettingsPage::Remote;
+                let copy = SettingsFocusTarget::Action(super::COPY_ANDROID_LINK_ACTION.to_owned());
+                settings.begin_pointer_interaction(&copy);
+                settings.keyboard_navigation = true;
+                let mut addable = super::TrustState { loaded: true, ..Default::default() };
+                addable.lan.current_network_addable = true;
+                settings.apply_trust(Some(addable));
+                assert!(settings.target_is_focused(&copy));
+                settings.on_key_down(
+                    &gpui::KeyDownEvent {
+                        keystroke: keystroke(Modifiers::default(), "enter"),
+                        is_held: false,
+                        prefer_character_input: false,
+                    },
+                    window,
+                    window_cx,
+                );
+                assert_eq!(
+                    window_cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                    Some(super::ANDROID_APK_URL)
+                );
+
+                let trust = SettingsFocusTarget::Action(super::ADD_CURRENT_NETWORK_ACTION.into());
+                settings.begin_pointer_interaction(&trust);
+                settings.keyboard_navigation = true;
+                assert!(settings.target_is_focused(&trust));
+                settings.apply_trust(None);
+                assert!(settings.target_is_focused(&SettingsFocusTarget::Action(
+                    super::REFRESH_TRUST_ACTION.into()
+                )));
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Workspace root focus follows the path across a reload]]
+    #[gpui::test]
+    fn workspace_root_focus_follows_its_path_across_a_reload(cx: &mut gpui::TestAppContext) {
+        settings_window(cx)
+            .update(cx, |settings, _window, _window_cx| {
+                let roots = |paths: &[&str]| {
+                    let mut config = ScribeConfig::default();
+                    config.workspaces.roots = paths.iter().map(|&path| path.to_owned()).collect();
+                    config
+                };
+                settings.page = SettingsPage::Workspaces;
+                settings.config = roots(&["/a", "/b"]);
+                settings.begin_pointer_interaction(&SettingsFocusTarget::WorkspaceRootRemove {
+                    index: 0,
+                    root: "/a".to_owned(),
+                });
+                settings.keyboard_navigation = true;
+
+                settings.adopt_config(roots(&["/b", "/a", "/a"]), None);
+                assert_eq!(settings.visible_workspace_roots().count(), 2);
+                assert!(settings.target_is_focused(&SettingsFocusTarget::WorkspaceRootRemove {
+                    index: 1,
+                    root: "/a".to_owned(),
+                }));
+
+                // The root is gone: focus must not fall onto another Remove.
+                settings.adopt_config(roots(&["/b", "/c"]), None);
+                assert!(settings.target_is_focused(&SettingsFocusTarget::WorkspaceRootInput));
+
+                // Nor may an added root push a Remove under a control below the list.
+                settings.adopt_config(roots(&["/b", "/c", "/d"]), None);
+                assert!(settings.target_is_focused(&SettingsFocusTarget::WorkspaceRootInput));
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Search leaves no hidden keyboard target]]
+    #[gpui::test]
+    fn search_leaves_no_hidden_target_on_a_workspace_root(cx: &mut gpui::TestAppContext) {
+        let key = |modifiers, name: &str| gpui::KeyDownEvent {
+            keystroke: keystroke(modifiers, name),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        settings_window(cx)
+            .update(cx, |settings, window, window_cx| {
+                settings.config = ScribeConfig::default();
+                settings.config.workspaces.roots = vec!["/a".to_owned()];
+                // The first control of any page follows the page entries.
+                for _ in settings_nav_pages() {
+                    settings.move_focus(1, window, window_cx);
+                }
+                settings.search_query = "workspace root".to_owned();
+                settings.align_page_to_search(window_cx);
+                assert_eq!(settings.page, SettingsPage::Workspaces);
+                settings.search_query.clear();
+                assert!(matches!(
+                    settings.focused_target(),
+                    Some(SettingsFocusTarget::Page(SettingsPage::Workspaces))
+                ));
+
+                // A search that stays on the page hides the focus ring too.
+                settings.begin_pointer_interaction(&SettingsFocusTarget::WorkspaceRootRemove {
+                    index: 0,
+                    root: "/a".to_owned(),
+                });
+                settings.on_key_down(&key(Modifiers::control(), "k"), window, window_cx);
+                settings.on_key_down(&key(Modifiers::default(), "escape"), window, window_cx);
+                assert!(matches!(settings.focused_target(), Some(SettingsFocusTarget::Page(_))));
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Focus stays on its control when rows change]]
+    #[gpui::test]
+    fn focus_stays_on_its_control_when_smart_selection_rows_change(cx: &mut gpui::TestAppContext) {
+        settings_window(cx)
+            .update(cx, |settings, _window, _window_cx| {
+                let smart = |action| SettingsFocusTarget::SmartAction(action);
+                settings.page = SettingsPage::Terminal;
+                settings.config = ScribeConfig::default();
+                settings.smart_rule_index = 1;
+                settings.begin_pointer_interaction(&smart(SmartActionTarget::RemoveRule));
+                settings.keyboard_navigation = true;
+                let mut fewer = settings.config.clone();
+                fewer.terminal.smart_selection.rules.remove(1);
+                settings.adopt_config(fewer, None);
+                assert!(settings.target_is_focused(&smart(SmartActionTarget::RemoveRule)));
+
+                // At the top "Move up" is gone, and its rule's own row takes over.
+                settings.begin_pointer_interaction(&smart(SmartActionTarget::MoveRuleUp));
+                settings.keyboard_navigation = true;
+                settings.smart_rule_index = 0;
+                assert!(settings.target_is_focused(&smart(SmartActionTarget::SelectRule(0))));
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#A refused rule action keeps the selected rule]]
+    #[gpui::test]
+    fn a_refused_rule_action_keeps_the_selected_rule(cx: &mut gpui::TestAppContext) {
+        settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                settings.config = crate::config::fail_closed_config();
+                settings.config_copy = super::ConfigCopy::Fallback;
+                settings.run_smart_action(SmartActionTarget::MoveRuleDown, window_cx);
+                assert_eq!(settings.smart_rule_index, 0);
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#An open field follows the file until it is edited]]
+    #[gpui::test]
+    fn an_open_field_follows_the_file_until_it_is_edited(cx: &mut gpui::TestAppContext) {
+        settings_window(cx)
+            .update(cx, |settings, _window, _window_cx| {
+                let font = |family: &str| {
+                    let mut config = ScribeConfig::default();
+                    family.clone_into(&mut config.appearance.font);
+                    config
+                };
+                settings.config = font("Old Mono");
+                let field = page_controls(SettingsPage::Appearance)
+                    .into_iter()
+                    .find(|control| control.key == "appearance.font_family")
+                    .expect("font family row");
+                settings.begin_inline_edit(&field);
+                settings.adopt_config(font("Disk Mono"), None);
+                assert_eq!(settings.edit.text(), "Disk Mono");
+
+                settings.edit.replace("Typed Mo");
+                settings.adopt_config(font("Newer Mono"), None);
+                assert_eq!(settings.edit.text(), "Typed Mo", "a draft is never replaced");
+                assert_eq!(settings.edit_original, "Newer Mono", "Escape returns to the file");
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Refreshing keeps the release on screen]]
+    #[gpui::test]
+    fn refreshing_stale_releases_keeps_the_release_on_screen(cx: &mut gpui::TestAppContext) {
+        settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                let listed = |versions: &[&str]| super::ReleasePanelState::Ready {
+                    releases: versions
+                        .iter()
+                        .map(|&version| {
+                            ReleasePanelItem::from(Release {
+                                version: version.to_owned(),
+                                name: None,
+                                published_at: String::new(),
+                                body_html: String::new(),
+                                prerelease: false,
+                                html_url: String::new(),
+                            })
+                        })
+                        .collect(),
+                    stale_reason: Some("offline".to_owned()),
+                };
+                settings.releases = listed(&["3.0.0", "2.0.0", "1.0.0"]);
+                settings.release_index = 2;
+                let shown = settings.begin_release_load();
+                let fresh = listed(&["4.0.0", "3.0.0", "2.0.0", "1.0.0"]);
+                settings.finish_release_load(fresh, shown, window_cx);
+                assert_eq!(settings.release_index, 3);
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Closing the window saves a typed number]]
+    #[gpui::test]
+    fn closing_the_window_saves_a_typed_number(cx: &mut gpui::TestAppContext) {
+        settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                // The fallback refuses the write, so reaching the refusal is the
+                // proof that closing tried to save.
+                settings.config_copy = super::ConfigCopy::Fallback;
+                settings.status = None;
+                let size = page_controls(SettingsPage::Appearance)
+                    .into_iter()
+                    .find(|control| control.key == "appearance.font_size")
+                    .expect("font size row");
+                settings.begin_inline_edit(&size);
+                settings.edit.set_text("23");
+                settings.save_before_close(window_cx);
+                assert!(settings.status.is_some(), "the typed number was dropped");
+            })
+            .expect("settings window");
+    }
+
+    /// Run `test`, an ignored test below that commits edits, in a child process
+    /// whose config directory is a fresh temporary one.
+    fn run_on_own_config(test: &str) {
+        let home = std::env::temp_dir()
+            .join(format!("scribe-settings-{}", scribe_common::ids::SessionId::new()));
+        std::fs::create_dir(&home).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", &format!("settings::window::tests::{test}")])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        assert!(status.success(), "{test} failed");
+    }
+
+    /// Refuse to write a config that is not a temporary one.
+    fn own_config(config: &ScribeConfig) {
+        let dir = scribe_common::app::current_config_dir().unwrap();
+        assert!(dir.starts_with(std::env::temp_dir()), "not a temporary config: {dir:?}");
+        scribe_common::config::save_config(config).unwrap();
+    }
+
+    // @lat: [[test#GPUI Settings Window#Closing writes back nothing untouched]]
+    #[test]
+    fn closing_the_window_writes_back_nothing_untouched() {
+        run_on_own_config("close_with_untouched_fields_open");
+    }
+
+    #[gpui::test]
+    #[ignore = "spawned by closing_the_window_writes_back_nothing_untouched"]
+    fn close_with_untouched_fields_open(cx: &mut gpui::TestAppContext) {
+        let mut config = ScribeConfig::default();
+        config.appearance.font_size = 14.0;
+        own_config(&config);
+        let stepper = |page, key: &str| {
+            page_controls(page).into_iter().find(|control| control.key == key).unwrap()
+        };
+        settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                // Opened on the size it inherits from the terminal font.
+                settings
+                    .begin_inline_edit(&stepper(SettingsPage::Ai, "terminal.prompt_bar_font_size"));
+                settings.save_before_close(window_cx);
+                // Another writer changes the size while its field is open.
+                settings
+                    .begin_inline_edit(&stepper(SettingsPage::Appearance, "appearance.font_size"));
+                let mut newer = scribe_common::config::load_config().unwrap();
+                newer.appearance.font_size = 18.0;
+                own_config(&newer);
+                settings.save_before_close(window_cx);
+            })
+            .expect("settings window");
+        let saved = scribe_common::config::load_config().unwrap();
+        assert_eq!(saved.terminal.prompt_bar.font_size, None, "an inherited size was pinned");
+        assert!((saved.appearance.font_size - 18.0).abs() < 0.5, "the newer size was overwritten");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Focus follows a moved action]]
+    #[test]
+    fn focus_follows_a_moved_smart_selection_action() {
+        run_on_own_config("move_an_action_twice_with_enter");
+    }
+
+    #[gpui::test]
+    #[ignore = "spawned by focus_follows_a_moved_smart_selection_action"]
+    fn move_an_action_twice_with_enter(cx: &mut gpui::TestAppContext) {
+        let named = |parameter: &str| scribe_common::config::SmartSelectionAction {
+            parameter: parameter.to_owned(),
+            ..Default::default()
+        };
+        let mut config = ScribeConfig::default();
+        config.terminal.smart_selection.rules[0].actions = vec![named("a"), named("b"), named("c")];
+        own_config(&config);
+        settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                let smart = SettingsFocusTarget::SmartAction;
+                let parameters = |window: &super::SettingsWindow| {
+                    window.config.terminal.smart_selection.rules[0]
+                        .actions
+                        .iter()
+                        .map(|action| action.parameter.clone())
+                        .collect::<Vec<_>>()
+                };
+                settings.page = SettingsPage::Terminal;
+                settings.begin_pointer_interaction(&smart(SmartActionTarget::MoveActionDown(0)));
+                settings.keyboard_navigation = true;
+                for moved in [["b", "a", "c"], ["b", "c", "a"]] {
+                    let Some(SettingsFocusTarget::SmartAction(focused)) = settings.focused_target()
+                    else {
+                        panic!("focus left the actions");
+                    };
+                    settings.run_smart_action(focused, window_cx);
+                    assert_eq!(parameters(settings), moved, "Enter moved another action");
+                }
+                // At the bottom "Move down" is gone, and its rule's own row takes over.
+                assert!(settings.target_is_focused(&smart(SmartActionTarget::SelectRule(0))));
+            })
+            .expect("settings window");
+    }
+
+    #[gpui::test]
+    fn smart_draft_cannot_save_into_a_rule_moved_to_its_index(cx: &mut gpui::TestAppContext) {
+        settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                settings.page = SettingsPage::Terminal;
+                settings.config = ScribeConfig::default();
+                let regex = super::smart_text_control(super::rule_regex_key(0), "Regex");
+                settings.begin_inline_edit(&regex);
+                settings.edit.replace("unsaved");
+                let mut external = settings.config.clone();
+                external.terminal.smart_selection.rules[1]
+                    .regex
+                    .clone_from(&settings.edit_original);
+                settings.adopt_config(external.clone(), None);
+                assert_eq!(settings.edit.text(), "unsaved", "another rule changed");
+
+                // Now the index has the same saved regex but belongs to a different rule.
+                external.terminal.smart_selection.rules.swap(0, 1);
+                settings.adopt_config(external.clone(), None);
+                assert!(settings.edit_key().is_none());
+                assert!(!settings.save_inline_edit(window_cx));
+                assert_eq!(
+                    settings.config.terminal.smart_selection,
+                    external.terminal.smart_selection
+                );
+                assert!(settings.status.as_deref().unwrap_or_default().contains("changed on disk"));
+            })
+            .expect("settings window");
+    }
+
+    #[gpui::test]
+    fn smart_rule_edit_survives_its_own_save_but_not_an_external_change_in_place(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        settings_window(cx)
+            .update(cx, |settings, _window, _window_cx| {
+                settings.page = SettingsPage::Terminal;
+                settings.config = ScribeConfig::default();
+                let regex = super::smart_text_control(super::rule_regex_key(0), "Regex");
+                settings.begin_inline_edit(&regex);
+                settings.edit.replace("[");
+                let mut updated = settings.config.clone();
+                updated.terminal.smart_selection.rules[0].enabled = false;
+                let saved = json!(updated.terminal.smart_selection);
+                settings.adopt_config(updated.clone(), Some(&saved));
+                assert_eq!(settings.edit.text(), "[", "disable keeps the pending regex");
+                assert_eq!(settings.edit_key(), Some(regex.key.as_str()));
+
+                updated.terminal.smart_selection.rules[0].regex = "new on disk".into();
+                settings.adopt_config(updated.clone(), None);
+                assert!(settings.edit_key().is_none());
+                assert!(settings.edit.text().is_empty());
+
+                settings.choice_menu.open(&super::rule_precision_key(0));
+                updated.terminal.smart_selection.rules.clear();
+                settings.adopt_config(updated, None);
+                assert!(!settings.choice_menu.is_open());
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#An edit against the fallback is never written]]
+    #[gpui::test]
+    fn an_edit_made_while_the_window_shows_the_fallback_is_not_written(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        settings_window(cx)
+            .update(cx, |settings, _window, _window_cx| {
+                // The window opened while config.toml did not load: its copy is
+                // the fail-closed settings, Smart Selection actions stripped.
+                settings.config = crate::config::fail_closed_config();
+                settings.config_copy = super::ConfigCopy::Fallback;
+                let shown = &settings.config.terminal.smart_selection.rules;
+                assert!(shown.iter().all(|rule| rule.actions.is_empty()));
+
+                // The file is still broken: the edit is refused, with one line
+                // of the error and nothing the file quoted.
+                let still_broken = scribe_common::error::ScribeError::ConfigError {
+                    reason: "config parse error: TOML parse error at line 3, column 22\n  |\n3 | \
+                             token = \"s3cr3t\n"
+                        .to_owned(),
+                };
+                let refusal = settings
+                    .refuse_edit_against_fallback(|| Err(still_broken))
+                    .expect("an edit against the fallback is stopped");
+                assert_eq!(
+                    refusal,
+                    "Not saved: config.toml still cannot be read (config parse error: TOML parse \
+                     error at line 3, column 22)."
+                );
+                assert!(settings.showing_fallback());
+
+                // The user repaired the file in an editor; it holds their own
+                // two rules. The edit is still not written: the window takes
+                // their table and asks for the edit again.
+                let mut theirs = ScribeConfig::default();
+                theirs.terminal.smart_selection.rules.truncate(2);
+                if let Some(rule) = theirs.terminal.smart_selection.rules.first_mut() {
+                    "Mine".clone_into(&mut rule.name);
+                }
+                let asked_again = settings
+                    .refuse_edit_against_fallback(move || Ok(theirs))
+                    .expect("the edit was made against values that were never theirs");
+                assert_eq!(asked_again, super::EDIT_AGAINST_FALLBACK_STATUS);
+                assert!(!settings.showing_fallback());
+                let adopted = &settings.config.terminal.smart_selection.rules;
+                assert_eq!(adopted.len(), 2);
+                assert_eq!(adopted.first().map(|rule| rule.name.as_str()), Some("Mine"));
+
+                // From here the copy is the user's, and edits go through
+                // without the file being consulted for this again.
+                assert!(
+                    settings
+                        .refuse_edit_against_fallback(|| panic!("a fresh copy is not re-checked"))
+                        .is_none()
+                );
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#An edit against the fallback is never written]]
+    #[gpui::test]
+    fn every_commit_is_stopped_before_the_write_path_while_the_fallback_shows(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                settings.config = crate::config::fail_closed_config();
+                settings.config_copy = super::ConfigCopy::Fallback;
+
+                // A key the write path itself would refuse, so this test can
+                // never write a config whichever way the guard behaves.
+                assert!(!settings.commit("nonexistent.key", json!(true), window_cx));
+
+                // The guard answered, not the write path: which of its two
+                // answers depends on whether this machine's config loads.
+                let status = settings.status.clone().unwrap_or_default();
+                assert!(!status.contains("unhandled settings key"), "{status}");
+                if settings.showing_fallback() {
+                    assert!(status.starts_with("Not saved: config.toml still cannot be read"));
+                } else {
+                    assert_eq!(status, super::EDIT_AGAINST_FALLBACK_STATUS);
+                }
+            })
+            .expect("settings window");
+    }
+
+    /// The keybindings page as it reads today: every action under its section
+    /// heading, in the order shown.
+    const KEYBINDINGS_PAGE: &[(&str, &[&str])] = &[
+        (
+            "Tabs",
+            &[
+                "new_tab",
+                "new_claude_tab",
+                "new_claude_resume_tab",
+                "new_codex_tab",
+                "new_codex_resume_tab",
+                "new_pi_tab",
+                "close_tab",
+                "next_tab",
+                "prev_tab",
+                "select_tab_1",
+                "select_tab_2",
+                "select_tab_3",
+                "select_tab_4",
+                "select_tab_5",
+                "select_tab_6",
+                "select_tab_7",
+                "select_tab_8",
+                "select_tab_9",
+            ],
+        ),
+        (
+            "Panes",
+            &[
+                "split_vertical",
+                "split_horizontal",
+                "close_pane",
+                "cycle_pane",
+                "focus_left",
+                "focus_right",
+                "focus_up",
+                "focus_down",
+                "equalize",
+            ],
+        ),
+        (
+            "Workspaces",
+            &[
+                "workspace_split_vertical",
+                "workspace_split_horizontal",
+                "workspace_focus_left",
+                "workspace_focus_right",
+                "workspace_focus_up",
+                "workspace_focus_down",
+            ],
+        ),
+        ("Clipboard", &["copy", "paste"]),
+        (
+            "Navigation",
+            &[
+                "scroll_up",
+                "scroll_down",
+                "scroll_top",
+                "scroll_bottom",
+                "find",
+                "jump_to_failure",
+                "prompt_jump_up",
+                "prompt_jump_down",
+            ],
+        ),
+        (
+            "Application",
+            &["zoom_in", "zoom_out", "zoom_reset", "command_palette", "settings", "new_window"],
+        ),
+        (
+            "Terminal editing",
+            &[
+                "word_left",
+                "word_right",
+                "delete_word_backward",
+                "delete_word_backward_ctrl",
+                "delete_word_forward",
+                "line_start",
+                "line_end",
+            ],
+        ),
+    ];
+
+    /// The order and the grouping of the keybindings page are its layout, so
+    /// they are written out above; a change to how the list is built must
+    /// reproduce them.
+    // @lat: [[test#GPUI Settings Window#The keybindings page lists every action under its section]]
+    #[test]
+    fn the_keybindings_page_keeps_its_sections_and_order() {
+        let page: Vec<(&str, &str)> = crate::settings::model::keybinding_actions()
+            .into_iter()
+            .map(|action| (super::control_section(SettingsPage::Keybindings, action), action))
+            .collect();
+        let expected: Vec<(&str, &str)> = KEYBINDINGS_PAGE
+            .iter()
+            .flat_map(|(section, actions)| actions.iter().map(move |action| (*section, *action)))
+            .collect();
+        assert_eq!(page, expected);
+
+        // And the page offers exactly the actions the config file can hold.
+        let mut offered: Vec<String> =
+            page.iter().map(|(_, action)| (*action).to_owned()).collect();
+        offered.sort();
+        let config = serde_json::to_value(ScribeConfig::default().keybindings).expect("serialize");
+        let mut held: Vec<String> =
+            config.as_object().expect("a table of actions").keys().cloned().collect();
+        held.sort();
+        assert_eq!(offered, held);
+    }
+
+    // @lat: [[test#GPUI Settings Window#Server actions run off the UI thread#A result does not replace a newer message]]
+    #[gpui::test]
+    fn a_toggle_flipped_during_a_keystore_probe_is_answered_by_that_probe(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::settings::model::ENV_PERSISTENCE_KEY;
+        use crate::settings::server_action::EnvPreflightOutcome;
+        use scribe_common::protocol::PreflightError;
+
+        settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                // The manual "Check keystore availability" probe is in flight.
+                let probe = super::ServerAction::keystore_probe();
+                settings.actions.begin(&probe).expect("nothing is running yet");
+
+                // Turning env persistence on now starts no second probe and is
+                // not swallowed: it waits for the one that is running.
+                settings.enable_env_persistence(ENV_PERSISTENCE_KEY, window_cx);
+                assert_eq!(settings.env_enable_waiting.as_deref(), Some(ENV_PERSISTENCE_KEY));
+                assert_eq!(settings.status.as_deref(), Some(probe.pending.as_str()));
+
+                // The probe fails. The user is told about the toggle they
+                // flipped, not about a check they could run.
+                let locked = EnvPreflightOutcome::Err(PreflightError::KeychainLocked);
+                let report = settings.finish_keystore_probe(None, &locked, window_cx);
+                assert_eq!(
+                    report.as_deref(),
+                    Some("Environment persistence stays off — the login keychain is locked")
+                );
+                assert!(settings.env_enable_waiting.is_none());
+
+                // With no toggle waiting, the manual check reports as itself.
+                let refused = EnvPreflightOutcome::Err(PreflightError::KeystoreAccessDenied);
+                let manual = settings.finish_keystore_probe(None, &refused, window_cx);
+                assert_eq!(
+                    manual.as_deref(),
+                    Some("Keystore preflight failed — keystore access was denied")
+                );
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Server actions run off the UI thread#A result does not replace a newer message]]
+    #[gpui::test]
+    fn a_page_change_keeps_the_pending_line_of_an_action_still_running(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        settings_window(cx)
+            .update(cx, |settings, _window, _window_cx| {
+                let check = super::ServerAction::for_key(super::CHECK_FOR_UPDATES_ACTION)
+                    .expect("a server-backed action");
+                settings.actions.begin(&check).expect("nothing is running yet");
+                settings.status = Some(check.pending.clone());
+
+                settings.show_page(SettingsPage::Keybindings);
+                assert_eq!(settings.status.as_deref(), Some(check.pending.as_str()));
+
+                // Once it has finished, the line is an ordinary one again.
+                settings.actions.finish(check.kind);
+                settings.show_page(SettingsPage::Appearance);
+                assert!(settings.status.is_none());
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Leaving a page#Every way off a page clears the same things]]
+    #[gpui::test]
+    fn a_click_and_a_search_leave_a_page_in_the_same_state(cx: &mut gpui::TestAppContext) {
+        let clean = format!(
+            "{:?}",
+            (
+                SettingsPage::Keybindings,
+                None::<String>,
+                None::<&str>,
+                None::<&str>,
+                "",
+                false,
+                None::<String>,
+                None::<String>,
+                None::<String>,
+                0_usize,
+                false,
+            )
+        );
+
+        let clicked = settings_window(cx)
+            .update(cx, |settings, window, window_cx| {
+                litter_with_transients(settings);
+                settings.select_page(SettingsPage::Keybindings, window, window_cx);
+                transient_state(settings)
+            })
+            .expect("settings window");
+        assert_eq!(clicked, clean);
+
+        let searched = settings_window(cx)
+            .update(cx, |settings, _window, window_cx| {
+                litter_with_transients(settings);
+                // A query the Colors page does not match and Keybindings does.
+                settings.search_query = "keybindings".to_owned();
+                settings.align_page_to_search(window_cx);
+                transient_state(settings)
+            })
+            .expect("settings window");
+        assert_eq!(searched, clean);
+    }
+
+    // @lat: [[test#GPUI Settings Window#Leaving a page#Escape closes the menu's preview with it]]
+    #[gpui::test]
+    fn escape_closes_a_choice_menu_together_with_its_preview(cx: &mut gpui::TestAppContext) {
+        settings_window(cx)
+            .update(cx, |settings, window, window_cx| {
+                settings.page = SettingsPage::Colors;
+                settings.toggle_choice_menu(
+                    "theme.preset",
+                    &[("custom", "Custom")],
+                    window,
+                    window_cx,
+                );
+                assert_eq!(settings.choice_menu.open_key(), Some("theme.preset"));
+                // The pointer rests on a preset row: the page previews it.
+                settings.hover_preview(&scribe_common::theme::minimal_dark(), true, window_cx);
+                settings.choice_menu.set_highlight(Some("custom".to_owned()));
+                assert!(settings.choice_menu.preview().is_some());
+
+                // Escape with an empty filter closes the menu. The row under
+                // the pointer is removed with it and sends no hover-leave, so
+                // the close itself has to drop the preview.
+                assert!(settings.dismiss_transient_state(window_cx));
+                assert!(!settings.choice_menu.is_open());
+                assert!(
+                    settings.choice_menu.preview().is_none(),
+                    "the hovered preset is still previewed"
+                );
+                assert!(settings.choice_menu.highlight().is_none());
+                assert!(settings.active_input.is_none());
+            })
+            .expect("settings window");
+    }
+
+    // @lat: [[test#GPUI Settings Window#Shared numeric ranges#A step never moves against its direction]]
+    #[test]
+    fn a_step_from_outside_the_range_never_moves_against_its_direction() {
+        let range = (8.0, 32.0);
+        // Inside the range a step is a clamped step.
+        assert!((super::stepped_value(14.0, 1.0, range) - 15.0).abs() < f64::EPSILON);
+        assert!((super::stepped_value(32.0, 1.0, range) - 32.0).abs() < f64::EPSILON);
+        assert!((super::stepped_value(8.0, -1.0, range) - 8.0).abs() < f64::EPSILON);
+        // Above it, `+` stays put instead of dropping to the maximum, and `−`
+        // steps down.
+        assert!((super::stepped_value(60.0, 1.0, range) - 60.0).abs() < f64::EPSILON);
+        assert!((super::stepped_value(60.0, -1.0, range) - 59.0).abs() < f64::EPSILON);
+        // Below it, the mirror image.
+        assert!((super::stepped_value(2.0, -1.0, range) - 2.0).abs() < f64::EPSILON);
+        assert!((super::stepped_value(2.0, 1.0, range) - 3.0).abs() < f64::EPSILON);
+    }
+
+    // @lat: [[test#GPUI Settings Window#Saved geometry round trips]]
+    #[test]
+    fn the_geometry_a_close_saves_is_one_the_next_open_accepts() {
+        let display = size(px(1920.0), px(1080.0));
+        let resized = size(px(1180.4), px(801.6));
+
+        let saved = super::settings_geometry(resized, Some(point(px(-12.0), px(48.0))));
+        assert_eq!((saved.width, saved.height), (1180, 802));
+        assert_eq!(saved.origin(), Some((-12, 48)));
+        assert!(super::saved_settings_geometry_fits(saved, display));
+
+        // Wayland reports no origin, so none is recorded and the size still is.
+        let hidden = super::settings_geometry(resized, None);
+        assert_eq!(hidden.origin(), None);
+        assert!(super::saved_settings_geometry_fits(hidden, display));
     }
 
     // @lat: [[test#GPUI Settings Window#Scrollbar gestures map back onto the scroller]]
@@ -9545,7 +10712,11 @@ mod tests {
             SettingsFocusTarget::WorkspaceRootRemove { index: 1, root: String::from("/srv/work") };
 
         assert!(focus_targets_match(&first, &same));
-        assert!(!focus_targets_match(&first, &next));
+        assert!(focus_targets_match(&first, &next), "a path keeps its target on any row");
+        assert!(!focus_targets_match(
+            &first,
+            &SettingsFocusTarget::WorkspaceRootRemove { index: 0, root: String::from("/srv/next") },
+        ));
         assert!(focus_targets_match(
             &SettingsFocusTarget::WorkspaceRootInput,
             &SettingsFocusTarget::WorkspaceRootInput,

@@ -6,8 +6,19 @@ else
     ETC_DIR="/etc/scribe"
 fi
 
+# preinst may leave a backup (or an interrupted temporary copy) in /run.
+purge_client_stash() {
+    local dir="$1"
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ] || return 0
+    rm -f -- "$dir/client-binary" "$dir"/client-binary.?????? 2>/dev/null || true
+    rmdir -- "$dir" 2>/dev/null || true
+}
+
 case "$1" in
     purge)
+        case "$PACKAGE_NAME" in
+            scribe|scribe-dev) purge_client_stash "/run/${PACKAGE_NAME}-upgrade" ;;
+        esac
         # Clean up config directory. Guard against symlink substitution:
         # only remove if it is a real directory, not a symlink.
         if [ -d "$ETC_DIR" ] && [ ! -L "$ETC_DIR" ]; then

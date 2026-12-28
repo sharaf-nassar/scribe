@@ -214,13 +214,49 @@ fn u32_to_f32(value: u32) -> f32 {
 pub struct PreeditMachine {
     preedit: Option<PreeditState>,
     anchor: (usize, usize),
+    /// The grid and eviction count the rows above already account for.
+    settled: Option<(u64, u64)>,
 }
 
 impl PreeditMachine {
     /// Create an idle machine anchored at the grid origin.
     #[must_use]
     pub const fn new() -> Self {
-        Self { preedit: None, anchor: (0, 0) }
+        Self { preedit: None, anchor: (0, 0), settled: None }
+    }
+
+    /// Move the anchor and an in-flight composition past the rows `grid` has
+    /// evicted, given its running count `rows`.
+    ///
+    /// Absolute rows count from the oldest surviving scrollback row, so each
+    /// row evicted from a full ring lowers them by one. Without this a
+    /// composition held while output streams is drawn that many rows too low.
+    /// The first count seen, and a count from another grid (the focus moved),
+    /// only set the baseline; an older count is ignored. A composition whose
+    /// row was itself evicted is dropped. Returns `true` when the composition
+    /// changed.
+    pub fn settle_evictions(&mut self, grid: u64, rows: u64) -> bool {
+        let dropped = match self.settled {
+            Some((seen_grid, seen)) if seen_grid == grid => {
+                if rows <= seen {
+                    return false;
+                }
+                rows - seen
+            }
+            _ => 0,
+        };
+        self.settled = Some((grid, rows));
+        let dropped = usize::try_from(dropped).unwrap_or(usize::MAX);
+        self.anchor.0 = self.anchor.0.saturating_sub(dropped);
+        let Some(state) = self.preedit.as_mut() else { return false };
+        if dropped == 0 {
+            return false;
+        }
+        match state.start_row.checked_sub(dropped) {
+            Some(row) => state.start_row = row,
+            None => self.preedit = None,
+        }
+        true
     }
 
     /// Record the focused pane's current cursor cell as the composition anchor.
@@ -315,6 +351,12 @@ impl Ime {
     /// Record the focused pane's cursor cell as the next composition anchor.
     pub const fn set_anchor(&mut self, row: usize, col: usize) {
         self.machine.set_anchor(row, col);
+    }
+
+    /// Move the anchor and an in-flight composition past rows the focused
+    /// pane's grid evicted. See [`PreeditMachine::settle_evictions`].
+    pub fn settle_evictions(&mut self, grid: u64, rows: u64) -> bool {
+        self.machine.settle_evictions(grid, rows)
     }
 
     /// The active composition, if any.
@@ -465,6 +507,33 @@ mod tests {
             display_offset: 0,
             viewport_top_abs_row: 100,
         }
+    }
+
+    // @lat: [[client#GPUI Client Spike#GPUI IME Composition#A composition follows its row through evictions]]
+    #[test]
+    fn a_composition_follows_its_row_through_evictions() {
+        let mut machine = PreeditMachine::new();
+        // The paint pass settles, then anchors, every frame.
+        machine.settle_evictions(1, 100);
+        machine.set_anchor(40, 3);
+        assert!(machine.mark("\u{3042}", None));
+        assert_eq!(machine.preedit().map(|state| state.start_row), Some(40));
+
+        // Five rows leave the full ring while the composition is held.
+        assert!(machine.settle_evictions(1, 105));
+        assert_eq!(machine.preedit().map(|state| state.start_row), Some(35));
+        // The same count again, and an older one, change nothing.
+        assert!(!machine.settle_evictions(1, 105));
+        assert!(!machine.settle_evictions(1, 102));
+        assert_eq!(machine.preedit().map(|state| state.start_row), Some(35));
+
+        // Another pane's grid counts from its own zero: only the baseline moves.
+        assert!(!machine.settle_evictions(2, 7));
+        assert_eq!(machine.preedit().map(|state| state.start_row), Some(35));
+
+        // The row itself leaves the ring: nothing is left to draw over.
+        assert!(machine.settle_evictions(2, 50));
+        assert!(machine.preedit().is_none());
     }
 
     // @lat: [[client#GPUI Client Spike#GPUI IME Composition#Preedit Overlay Geometry]]

@@ -22,8 +22,7 @@ review evidence, not a conclusion.
 - Consequence: the single rightsholder of the shared core can grant a dual
   license or an App Store exception for that code today. Any later outside
   contribution to `scribe-remote-core` or `apps/mobile` needs an explicit
-  license grant (DCO plus a stated relicensing right, or a CLA) or the option
-  closes.
+  license grant (a stated relicensing right, or a CLA) or the option closes.
 
 ## Dependency inventory
 
@@ -94,9 +93,9 @@ App Store Connect record yet):
    for everyone; the permission lets anyone, not only the rightsholder,
    publish builds through Apple's and similar channels while the source
    stays available under the GPL. `CONTRIBUTING.md` keeps it valid as
-   contributions arrive: a sign-off certifying the Developer Certificate of
-   Origin, contributions to the two directories licensed with the
-   exception, and no code from other GPL projects there. A dual license or
+   contributions arrive: contributions to the two directories are licensed
+   with the exception, and no code from other GPL projects goes there. (A
+   sign-off rule was dropped on 2026-12-26.) A dual license or
    a contributor agreement was not needed, because no right to relicense is
    being kept. Every commit touching the two directories is the
    rightsholder's; the four outside commits in the repository touch
